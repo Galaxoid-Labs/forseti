@@ -187,3 +187,126 @@ _read_block_from_disk :: proc(cs: ^Chain_State, entry: ^Block_Index_Entry) -> (b
 	}
 	return blk, .None
 }
+
+// Is `e` the block `anc` or one of its descendants?
+_descends_from :: proc(e: ^Block_Index_Entry, anc: ^Block_Index_Entry) -> bool {
+	return e.height >= anc.height && block_index_get_ancestor(e, anc.height) == anc
+}
+
+// Make the durable tip match the active chain after blocks were disconnected
+// outside the normal sync flow.
+_flush_after_manual_reorg :: proc(cs: ^Chain_State) {
+	coins_cache_flush_join(&cs.coins)
+	tip_hash, tip_height := chain_tip(cs)
+	dc_blob := dc_flush_blob(cs, context.temp_allocator)
+	if ferr := coins_cache_flush(&cs.coins, tip_hash, tip_height, dc_blob); ferr != .None {
+		log.errorf("Flush after manual chain change failed at height %d: %v", tip_height, ferr)
+		return
+	}
+	cs.last_flush_height = tip_height
+}
+
+// invalidateblock: permanently mark a block (and everything built on it)
+// invalid, as if it had failed validation. If it is on the active chain, the
+// chain is rolled back to its parent, and the node then moves to the best
+// remaining chain it has data for. Undone by reconsider_block.
+// Caller holds the node lock.
+invalidate_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_Error {
+	if target == nil || target.height == 0 {
+		return .Invalid_Prev_Block // the genesis block cannot be invalidated
+	}
+
+	// Roll the active chain back to the parent, newest block first.
+	on_active := target.height < len(cs.active_chain) && cs.active_chain[target.height] == target.hash
+	disconnected := 0
+	if on_active {
+		for len(cs.active_chain) - 1 >= target.height {
+			entry, found := cs.block_index.entries[cs.active_chain[len(cs.active_chain) - 1]]
+			if !found {
+				return .Invalid_Prev_Block
+			}
+			block, rerr := _read_block_from_disk(cs, entry)
+			if rerr != .None {
+				log.errorf("invalidateblock: cannot read block %d to disconnect it: %v", entry.height, rerr)
+				return rerr
+			}
+			if derr := disconnect_block(cs, &block, entry); derr != .None {
+				log.errorf("invalidateblock: disconnect failed at height %d: %v", entry.height, derr)
+				return derr
+			}
+			disconnected += 1
+		}
+	}
+
+	// Mark the block and all of its descendants, durably.
+	marked := 0
+	for _, e in cs.block_index.entries {
+		if !_descends_from(e, target) {
+			continue
+		}
+		e.status += {.Failed}
+		e.status -= {.Valid_Chain}
+		rec := block_index_to_record(e)
+		storage.index_db_put(&cs.index_db, rec)
+		marked += 1
+	}
+	log.warnf("invalidateblock: %02x%02x%02x%02x... at height %d marked invalid (%d block(s) marked, %d disconnected)",
+		target.hash[31], target.hash[30], target.hash[29], target.hash[28], target.height, marked, disconnected)
+
+	// Move to the best chain that is left.
+	_recompute_best_header(cs)
+	if aerr := activate_best_chain(cs, allow_tie = true); aerr != .None {
+		log.warnf("invalidateblock: could not activate the next-best chain: %v", aerr)
+	}
+	for {
+		n, cerr := connect_pending_blocks(cs)
+		if n == 0 || cerr != .None {
+			break
+		}
+	}
+	if on_active {
+		_flush_after_manual_reorg(cs)
+	}
+	return .None
+}
+
+// reconsiderblock: remove the invalid mark from a block, its ancestors and
+// its descendants, and let the best chain win again. A block that really is
+// invalid simply fails validation again when it is reconnected.
+// Caller holds the node lock.
+reconsider_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_Error {
+	if target == nil {
+		return .Invalid_Prev_Block
+	}
+	cleared := 0
+	clear_mark :: proc(cs: ^Chain_State, e: ^Block_Index_Entry) -> int {
+		if .Failed not_in e.status {
+			return 0
+		}
+		e.status -= {.Failed}
+		rec := block_index_to_record(e)
+		storage.index_db_put(&cs.index_db, rec)
+		return 1
+	}
+	for a := target.prev; a != nil; a = a.prev {
+		cleared += clear_mark(cs, a)
+	}
+	for _, e in cs.block_index.entries {
+		if _descends_from(e, target) {
+			cleared += clear_mark(cs, e)
+		}
+	}
+	log.infof("reconsiderblock: %02x%02x%02x%02x... at height %d — %d invalid mark(s) removed", target.hash[31], target.hash[30], target.hash[29], target.hash[28], target.height, cleared)
+
+	_recompute_best_header(cs)
+	if aerr := activate_best_chain(cs, allow_tie = true); aerr != .None {
+		log.warnf("reconsiderblock: could not activate the best chain: %v", aerr)
+	}
+	for {
+		n, cerr := connect_pending_blocks(cs)
+		if n == 0 || cerr != .None {
+			break
+		}
+	}
+	return .None
+}

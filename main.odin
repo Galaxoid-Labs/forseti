@@ -150,6 +150,7 @@ CLI_Config :: struct {
 	zmq_rawblock:  string `args:"name=zmqpubrawblock" usage:"ZMQ publish raw blocks (tcp://ip:port)."`,
 	zmq_rawtx:     string `args:"name=zmqpubrawtx" usage:"ZMQ publish raw transactions (tcp://ip:port)."`,
 	zmq_sequence:  string `args:"name=zmqpubsequence" usage:"ZMQ publish sequence events (tcp://ip:port)."`,
+	rest:          bool   `args:"name=rest" usage:"Serve the unauthenticated REST interface (GET /rest/...) on the RPC port, like Core's -rest (default: 0)."`,
 
 	// Drivechain (BIP 300/301)
 	drivechain: string `args:"name=drivechain" usage:"BIP 300/301 as the CUSF enforcer defines it: off (default), track, or enforce.\ntrack: follow sidechains, withdrawal bundles and treasuries without\nrejecting anything (zero risk).\nenforce: additionally reject blocks violating BIP300/301 rules.\nActive on eCash mainnet from block 973728 and on test networks (incl.\necash-signet) from genesis; never on Bitcoin mainnet.\nWARNING: enforce is a CUSF-style voluntary soft fork — where miners do\nnot follow these rules, a violating block would be rejected by this node\nbut accepted by everyone else, forking this node off the network."`,
@@ -581,6 +582,11 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 	if "zmqpubsequence" not_in cli_seen {
 		if val, found := _ini_get(&m, cfg.network, "zmqpubsequence"); found {
 			cfg.zmq_sequence = strings.clone(val)
+		}
+	}
+	if "rest" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "rest"); found {
+			cfg.rest = val == "1" || val == "true" || val == "yes"
 		}
 	}
 	if "v2transport" not_in cli_seen {
@@ -1140,6 +1146,19 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		srv = new(rpc.RPC_Server)
 		rpc.rpc_server_init(srv, cs, nil, params, rpc_port, data_dir = cfg.data_dir, rpc_user = cfg.rpc_user, rpc_password = cfg.rpc_password, warmup = true, dbcache_mb = cfg.db_cache_mb, prune_mb = cfg.prune_mb)
 
+		srv.rest_enabled = cfg.rest
+		{
+			types := make([dynamic]string)
+			addrs := make([dynamic]string)
+			if cfg.zmq_hashblock != "" { append(&types, "pubhashblock"); append(&addrs, cfg.zmq_hashblock) }
+			if cfg.zmq_hashtx    != "" { append(&types, "pubhashtx");    append(&addrs, cfg.zmq_hashtx) }
+			if cfg.zmq_rawblock  != "" { append(&types, "pubrawblock");  append(&addrs, cfg.zmq_rawblock) }
+			if cfg.zmq_rawtx     != "" { append(&types, "pubrawtx");     append(&addrs, cfg.zmq_rawtx) }
+			if cfg.zmq_sequence  != "" { append(&types, "pubsequence");  append(&addrs, cfg.zmq_sequence) }
+			srv.zmq_types = types[:]
+			srv.zmq_addrs = addrs[:]
+		}
+
 		if !rpc.rpc_server_configure_network(srv, cfg.rpc_bind, cfg.rpc_allow_ips[:]) {
 			return
 		}
@@ -1414,6 +1433,17 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 				if len(topics) > 0 {
 					cm.zmq = zmqpkg.setup(topics[:], eps[:])
 					cm.sync_mgr.zmq = cm.zmq
+					// `sequence` block events come from the chain itself, so
+					// reorgs and locally mined blocks are reported too.
+					cs.block_event_user = cm.zmq
+					cs.block_event = proc(user: rawptr, hash: chain.Hash256, connected: bool) {
+						z := cast(^zmqpkg.Node)user
+						if connected {
+							zmqpkg.notify_block_connect(z, hash)
+						} else {
+							zmqpkg.notify_block_disconnect(z, hash)
+						}
+					}
 				}
 			}
 

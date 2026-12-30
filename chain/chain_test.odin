@@ -2769,3 +2769,75 @@ test_ecash_next_work_required :: proc(t: ^testing.T) {
 	testing.expect_value(t, get_next_work_required(&cs, &entries[2303], 0), entries[2303].bits)
 	testing.expect_value(t, get_next_work_required(&cs, &entries[2879], 0), entries[2879].bits) // no ASERT, no 288 retarget
 }
+
+// invalidateblock rolls the chain back to the parent and keeps the node off
+// that block; reconsiderblock brings the chain back. Block events are
+// reported for every disconnect and reconnect.
+_Test_Events :: struct {
+	connected:    int,
+	disconnected: int,
+}
+
+@(test)
+test_invalidate_and_reconsider_block :: proc(t: ^testing.T) {
+	dir := make_test_dir("invalidate")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params, dc_mode = .Track)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	events: _Test_Events
+	cs.block_event_user = &events
+	cs.block_event = proc(user: rawptr, hash: Hash256, connected: bool) {
+		ev := cast(^_Test_Events)user
+		if connected { ev.connected += 1 } else { ev.disconnected += 1 }
+	}
+
+	hashes: [6]Hash256
+	prev_hash := HASH_ZERO
+	for i in 0 ..< 6 {
+		// Block 4 carries a sidechain proposal, so the drivechain state must
+		// follow the chain down and back up.
+		block := i == 4 ? make_dc_block(i, prev_hash, &params, [][]byte{_dc_m1_payload(3)}) : make_chain_block(i, prev_hash, &params)
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&block.header)
+		hashes[i] = prev_hash
+	}
+	testing.expect_value(t, events.connected, 6)
+	testing.expect_value(t, len(cs.dc_state.proposals), 1)
+	utxos_before := cs.coins.stat_count
+
+	target := cs.block_index.entries[hashes[3]]
+	testing.expect_value(t, invalidate_block(&cs, target), Chain_Error.None)
+	tip_hash, tip_height := chain_tip(&cs)
+	testing.expect_value(t, tip_height, 2)
+	testing.expect_value(t, tip_hash, hashes[2])
+	testing.expect_value(t, events.disconnected, 3)
+	testing.expect_value(t, len(cs.dc_state.proposals), 0)
+	for i in 3 ..= 5 {
+		e := cs.block_index.entries[hashes[i]]
+		testing.expect(t, .Failed in e.status && .Valid_Chain not_in e.status, "block and descendants marked invalid")
+	}
+	testing.expect(t, .Failed not_in cs.block_index.entries[hashes[2]].status, "parent untouched")
+	testing.expect_value(t, cs.block_index.best_header.hash, hashes[2])
+	// The invalid branch is not picked up again by the normal connect path.
+	n, _ := connect_pending_blocks(&cs)
+	testing.expect_value(t, n, 0)
+	// Genesis cannot be invalidated.
+	testing.expect(t, invalidate_block(&cs, cs.block_index.entries[hashes[0]]) != .None, "genesis refused")
+
+	testing.expect_value(t, reconsider_block(&cs, target), Chain_Error.None)
+	tip_hash, tip_height = chain_tip(&cs)
+	testing.expect_value(t, tip_height, 5)
+	testing.expect_value(t, tip_hash, hashes[5])
+	testing.expect_value(t, events.connected, 9)
+	testing.expect_value(t, len(cs.dc_state.proposals), 1)
+	testing.expect_value(t, cs.coins.stat_count, utxos_before)
+	for i in 3 ..= 5 {
+		e := cs.block_index.entries[hashes[i]]
+		testing.expect(t, .Failed not_in e.status && .Valid_Chain in e.status, "marks removed, back on the chain")
+	}
+}

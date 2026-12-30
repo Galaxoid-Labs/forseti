@@ -73,6 +73,11 @@ Chain_State :: struct {
 	halt_error:  Chain_Error, // why
 	recovery_failed: bool, // crash recovery could not reconcile — refuse to run
 	// BIP300/301 drivechain (off = zero-cost, no state touched)
+	// Optional observer of every block connected to / disconnected from the
+	// active chain (ZMQ `sequence`). Called with the node lock held, after the
+	// chain has changed; must not call back into the chain.
+	block_event:      proc(user: rawptr, hash: Hash256, connected: bool),
+	block_event_user: rawptr,
 	dc_mode:  drivechain.Mode,
 	dc_params: drivechain.Params,
 	dc_state: drivechain.State,
@@ -842,6 +847,9 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 	storage.index_db_put(&cs.index_db, rec)
 
 	append(&cs.active_chain, entry.hash)
+	if cs.block_event != nil {
+		cs.block_event(cs.block_event_user, entry.hash, true)
+	}
 
 	// 9. Build and store BIP158 compact block filter (if enabled).
 	if cs.filter_db != nil {
@@ -1000,6 +1008,9 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 	entry.status -= {.Valid_Chain}
 
 	pop(&cs.active_chain)
+	if cs.block_event != nil {
+		cs.block_event(cs.block_event_user, entry.hash, false)
+	}
 
 	return .None
 }
@@ -1503,6 +1514,18 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 
 		// O(1) child lookup via by_prev index.
 		next_entry := cs.block_index.by_prev[tip_hash]
+		// by_prev remembers one child per block. If that child was marked
+		// invalid (invalidateblock, or a failed reorg branch), follow the
+		// best header's path instead when it runs through this tip.
+		if next_entry != nil && .Failed in next_entry.status {
+			next_entry = nil
+			tip_height := len(cs.active_chain) - 1
+			if bh := cs.block_index.best_header; bh != nil && bh.height > tip_height {
+				if a := block_index_get_ancestor(bh, tip_height + 1); a != nil && a.prev_hash == tip_hash && .Failed not_in a.status {
+					next_entry = a
+				}
+			}
+		}
 		if next_entry == nil || .Valid_Chain in next_entry.status {
 			return connected, .None
 		}

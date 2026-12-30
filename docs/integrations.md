@@ -145,7 +145,7 @@ electrs \
 # REST: curl http://127.0.0.1:3000/blocks/tip/height
 ```
 
-The RPCs Esplora calls are all covered (forseti implements 87/94 Core v30
+The RPCs Esplora calls are all covered (forseti implements 89/95 Core v30
 non-wallet RPCs). The mempool/tx shapes it parses strictly — `getrawmempool
 verbose`, `getrawtransaction`'s `hex` field, and `chainwork` on
 `getblock`/`getblockheader` — are all present. Esplora indexes from blk files,
@@ -203,6 +203,45 @@ at both via its `mempool-config.json`:
 > end-to-end yet. The only known degradation is the package-broadcast endpoint
 > (`POST /txs/package`, needs `submitpackage` — not implemented). Validate a
 > specific build with the regtest playbook below.
+
+## CUSF enforcer (BIP300/301, eCash)
+
+The [CUSF enforcer](https://github.com/LayerTwo-Labs/bip300301_enforcer) runs
+against Forseti in place of Bitcoin Core / the eCash node. It needs an
+unpruned node with the transaction index, REST and the ZMQ `sequence`
+publisher:
+
+```bash
+./forseti --network=ecash-signet --datadir=~/ecash-signet \
+          --txindex --rest=1 --zmqpubsequence=tcp://127.0.0.1:29000
+
+bip300301_enforcer --data-dir ~/enforcer \
+          --node-rpc-addr 127.0.0.1:38332 \
+          --node-rpc-cookie-path ~/ecash-signet/.cookie
+```
+
+The enforcer finds the ZMQ endpoint through `getzmqnotifications`, checks
+`getnetworkinfo` (version 300000 is accepted), `getblockchaininfo`,
+`getindexinfo`, `getchainstates`, syncs headers over REST and blocks over
+JSON-RPC, and on signet reads the challenge from `getblocktemplate`.
+
+On each new block it reads the ZMQ `sequence` event and fetches the block
+with `getblock <hash> 2`; it vetoes a block with `invalidateblock`.
+
+Verified 2026-12-29 with enforcer `b743632aed` in validator mode (no wallet,
+no mempool, no block-template server) on the eCash Signet: all startup checks
+pass, 5,417 blocks sync in under 2 s, its sidechain and treasury state is
+identical to Forseti's own `--drivechain` state, and it follows an eight-block
+rollback and reconnect (forced with `invalidateblock` / `reconsiderblock`)
+through the ZMQ events without error. The enforcer picks its fork
+from the node's user agent (`/eCash…` or `/Satoshi:…`); Forseti's is neither,
+so it assumes Bitcoin parameters on test networks and requires `--fork=ecash`
+on eCash mainnet. Not yet exercised: `--enable-mempool`,
+`--enable-block-template-server` and `--enable-wallet`.
+
+Forseti's own `--drivechain=enforce` applies the same block rules, so the
+enforcer is only needed for what Forseti does not do: the sidechain-facing
+API, mining and the wallet.
 
 ## Testing integrations on regtest
 

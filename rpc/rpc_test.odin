@@ -2545,3 +2545,102 @@ test_parse_range_bounds :: proc(t: ^testing.T) {
 	_, _, ok = _parse_range(arr(9, 3))
 	testing.expect(t, !ok, "end before begin")
 }
+
+// A request marked "jsonrpc":"2.0" gets a strict 2.0 reply (Core v28+): the
+// version member and exactly one of result / error. Strict clients (jsonrpsee,
+// used by the CUSF enforcer) fail to parse a success that carries
+// "error":null. Unmarked requests keep the legacy shape with both members.
+@(test)
+test_jsonrpc_v2_response_shape :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "jsonrpc_v2", 3)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+
+	body :: proc(srv: ^RPC_Server, s: string) -> string {
+		return string(_handle_body(srv, transmute([]byte)s))
+	}
+
+	ok2 := body(srv, `{"jsonrpc":"2.0","id":7,"method":"getblockcount","params":[]}`)
+	testing.expect_value(t, ok2, `{"jsonrpc":"2.0","result":2,"id":7}`)
+
+	err2 := body(srv, `{"jsonrpc":"2.0","id":8,"method":"nosuchmethod"}`)
+	testing.expect(t, strings.has_prefix(err2, `{"jsonrpc":"2.0","error":{"code":-32601,`), err2)
+	testing.expect(t, !strings.contains(err2, `"result"`), "no result member on a 2.0 error")
+	testing.expect(t, strings.has_suffix(err2, `,"id":8}`), err2)
+
+	// Legacy: 1.0, or no version at all.
+	testing.expect_value(t, body(srv, `{"jsonrpc":"1.0","id":1,"method":"getblockcount","params":[]}`), `{"result":2,"error":null,"id":1}`)
+	testing.expect_value(t, body(srv, `{"id":"x","method":"getblockcount"}`), `{"result":2,"error":null,"id":"x"}`)
+	legacy_err := body(srv, `{"id":1,"method":"nosuchmethod"}`)
+	testing.expect(t, strings.has_prefix(legacy_err, `{"result":null,"error":{"code":-32601,`), legacy_err)
+
+	// A batch answers each element in its own dialect.
+	batch := body(srv, `[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"id":2,"method":"getblockcount"}]`)
+	testing.expect_value(t, batch, `[{"jsonrpc":"2.0","result":2,"id":1},{"result":2,"error":null,"id":2}]`)
+}
+
+// getchainstates / getzmqnotifications: what a Core client probes at startup.
+@(test)
+test_getchainstates_and_zmqnotifications :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "chainstates", 4)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+
+	resp := _handle_getchainstates(srv, nil)
+	_, has_err := resp.error.?
+	testing.expect(t, !has_err, "getchainstates succeeds")
+	obj := resp.result.(json.Object)
+	testing.expect_value(t, obj["headers"].(json.Integer), json.Integer(3))
+	states := obj["chainstates"].(json.Array)
+	testing.expect_value(t, len(states), 1)
+	state := states[0].(json.Object)
+	testing.expect_value(t, state["blocks"].(json.Integer), json.Integer(3))
+	testing.expect_value(t, state["validated"].(json.Boolean), json.Boolean(true))
+	_, has_snapshot := state["snapshot_blockhash"]
+	testing.expect(t, !has_snapshot, "no assumeutxo snapshot")
+	tip_hash, _ := chain.chain_tip(cs)
+	testing.expect_value(t, string(state["bestblockhash"].(json.String)), _hash_to_hex(tip_hash))
+
+	none := _handle_getzmqnotifications(srv, nil)
+	testing.expect_value(t, len(none.result.(json.Array)), 0)
+	srv.zmq_types = []string{"pubsequence"}
+	srv.zmq_addrs = []string{"tcp://127.0.0.1:29000"}
+	one := _handle_getzmqnotifications(srv, nil).result.(json.Array)
+	testing.expect_value(t, len(one), 1)
+	note := one[0].(json.Object)
+	testing.expect_value(t, string(note["type"].(json.String)), "pubsequence")
+	testing.expect_value(t, string(note["address"].(json.String)), "tcp://127.0.0.1:29000")
+	srv.zmq_types = nil
+	srv.zmq_addrs = nil
+}
+
+// REST helpers: request-line parsing, extension split, and header bytes read
+// straight from the block file (they must hash to the block's hash).
+@(test)
+test_rest_helpers :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "rest", 4)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+
+	m, target, ok := _http_request_line("GET /rest/headers/00ab.bin?count=5 HTTP/1.1\r\nHost: x\r\nAccept: */*")
+	testing.expect(t, ok, "request line parses")
+	testing.expect_value(t, m, "GET")
+	testing.expect_value(t, target, "/rest/headers/00ab.bin?count=5")
+	m, _, ok = _http_request_line("POST / HTTP/1.1\nHost: x")
+	testing.expect(t, ok && m == "POST", "LF-only request line")
+	_, _, ok = _http_request_line("garbage")
+	testing.expect(t, !ok, "malformed request line")
+
+	name, ext, eok := _rest_split_ext("abcd.hex")
+	testing.expect(t, eok && name == "abcd" && ext == "hex", "extension split")
+	_, _, eok = _rest_split_ext("abcd.xml")
+	testing.expect(t, !eok, "unknown format")
+	_, _, eok = _rest_split_ext("abcd")
+	testing.expect(t, !eok, "no format")
+
+	for h in 0 ..= 3 {
+		hash := cs.active_chain[h]
+		entry := cs.block_index.entries[hash]
+		raw, rok := _rest_header_bytes(srv, entry)
+		testing.expect(t, rok, "header bytes available")
+		testing.expect_value(t, len(raw), 80)
+		testing.expect_value(t, crypto.sha256d(raw), hash)
+	}
+}

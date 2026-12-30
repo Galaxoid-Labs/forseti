@@ -48,6 +48,9 @@ RPC_Server :: struct {
 	// by rpc_server_set_ready once fully initialized); read atomically by the
 	// per-connection dispatchers via the canonical `shared` server.
 	warmup:       bool,
+	rest_enabled: bool,     // --rest: serve GET /rest/… without authentication (Core's -rest)
+	zmq_types:    []string, // configured ZMQ publishers, for getzmqnotifications ("pubhashblock", …)
+	zmq_addrs:    []string,
 	dbcache_mb:   int, // shown in the warmup status (chainstate budget not read yet)
 	prune_mb:     int, // shown in the warmup status (chain.prune_target not read yet)
 }
@@ -346,6 +349,12 @@ _serve_connection :: proc(data: rawptr) {
 		if !shared.running {
 			return
 		}
+		// REST (GET /rest/…) is a separate, unauthenticated interface; when it
+		// is disabled the answer is 404, never an auth challenge.
+		if method, target, rl_ok := _http_request_line(head.headers); rl_ok && method == "GET" && strings.has_prefix(target, "/rest/") {
+			_serve_rest(&local, client, target)
+			return
+		}
 		// Authenticate from the headers alone, BEFORE reading the body: an
 		// unauthenticated client must not be able to make us buffer 32 MiB.
 		if len(shared.rpc_user) > 0 && !_check_auth(&local, _parse_authorization(head.headers)) {
@@ -430,7 +439,7 @@ _dispatch_formatted :: proc(srv: ^RPC_Server, req: RPC_Request) -> []byte {
 		defer chain.node_unlock()
 	}
 	resp := _dispatch_method(srv, req)
-	return _format_response(resp, context.temp_allocator)
+	return _format_response(resp, context.temp_allocator, req.v2)
 }
 
 // --- HTTP request limits (shared by the JSON-RPC and Esplora servers) ---
@@ -755,8 +764,16 @@ _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 		return _handle_createmultisig(srv, req.params)
 	case "getindexinfo":
 		return _handle_getindexinfo(srv, req.params)
+	case "getchainstates":
+		return _handle_getchainstates(srv, req.params)
+	case "getzmqnotifications":
+		return _handle_getzmqnotifications(srv, req.params)
 	case "pruneblockchain":
 		return _handle_pruneblockchain(srv, req.params)
+	case "invalidateblock":
+		return _handle_invalidateblock(srv, req.params, true)
+	case "reconsiderblock":
+		return _handle_invalidateblock(srv, req.params, false)
 	case "preciousblock":
 		return _handle_preciousblock(srv, req.params)
 	case "addnode":

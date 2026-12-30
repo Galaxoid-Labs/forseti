@@ -85,6 +85,10 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 		obj["time"] = json.Value(json.Integer(i64(tip_entry.timestamp)))
 		obj["mediantime"] = json.Value(json.Integer(i64(_get_median_time(srv, tip_entry))))
 		obj["chainwork"] = json.Value(json.String(_bytes_to_hex(tip_entry.chain_work[:])))
+		// Core v29+: the tip's compact target and its expansion.
+		tip_target := consensus.bits_to_target(tip_entry.bits)
+		obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", tip_entry.bits)))
+		obj["target"] = json.Value(json.String(_bytes_to_hex(tip_target[:])))
 	} else {
 		obj["difficulty"] = json.Value(json.Float(0.0))
 		obj["time"] = json.Value(json.Integer(0))
@@ -298,7 +302,8 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	for i in 0 ..< len(block.txs) {
 		tx := block.txs[i]
 		if verbosity >= 2 {
-			tx_arr[i] = json.Value(_decode_tx_to_json(&tx, srv.params))
+			// Core includes each transaction's raw hex at verbosity 2.
+			tx_arr[i] = json.Value(_tx_to_json(&tx, nil, srv.params))
 		} else {
 			txid := wire.tx_id(&tx)
 			tx_arr[i] = json.Value(json.String(_hash_to_hex(txid)))
@@ -1358,7 +1363,7 @@ _services_to_names :: proc(services: u64) -> json.Array {
 // this to pick RPC schemas — bitcoincore-rpc treats version < 190000 as
 // Bitcoin 0.18 and demands the legacy softforks array + bip9_softforks map.
 // Report the Core version whose RPC surface we mirror.
-CORE_COMPAT_VERSION :: 280000
+CORE_COMPAT_VERSION :: 300000
 
 _handle_getnetworkinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	obj := make(json.Object, 12, context.temp_allocator)
@@ -1993,6 +1998,9 @@ RPC_METHODS := [?]string{
 	"getdescriptoractivity",
 	"getdescriptorinfo",
 	"getdifficulty",
+	"getchainstates",
+	"invalidateblock",
+	"reconsiderblock",
 	"getindexinfo",
 	"getmemoryinfo",
 	"getmempoolancestors",
@@ -2172,13 +2180,29 @@ _handle_getmininginfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	entry, found := srv.chain.block_index.entries[tip_hash]
 	if found {
 		obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
+		// Core v29+: the tip's target, and what the next block must meet.
+		tip_target := consensus.bits_to_target(entry.bits)
+		obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
+		obj["target"] = json.Value(json.String(_bytes_to_hex(tip_target[:])))
+		now := u32(time.to_unix_seconds(time.now()))
+		next_bits := chain.get_next_work_required(srv.chain, entry, max(now, chain.get_median_time_past(entry) + 1))
+		next_target := consensus.bits_to_target(next_bits)
+		next := make(json.Object, 4, context.temp_allocator)
+		next["height"] = json.Value(json.Integer(i64(height + 1)))
+		next["bits"] = json.Value(json.String(fmt.tprintf("%08x", next_bits)))
+		next["difficulty"] = json.Value(json.Float(consensus.get_difficulty(next_bits)))
+		next["target"] = json.Value(json.String(_bytes_to_hex(next_target[:])))
+		obj["next"] = json.Value(next)
 	} else {
 		obj["difficulty"] = json.Value(json.Float(0.0))
+	}
+	if srv.params.signet_challenge_len > 0 {
+		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
 	}
 
 	obj["networkhashps"] = json.Value(json.Float(_estimate_hashps(srv, 120, -1)))
 	obj["pooledtx"] = json.Value(json.Integer(mempool.mempool_count(srv.mp)))
-	obj["chain"] = json.Value(json.String(srv.params.name))
+	obj["chain"] = json.Value(json.String(_bip70_chain_name(srv.params.name)))
 	obj["warnings"] = json.Value(json.String(""))
 
 	return _make_result(json.Value(obj), srv._current_id)
@@ -3262,6 +3286,45 @@ _handle_getindexinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	return _make_result(json.Value(obj), srv._current_id)
 }
 
+// getchainstates: Core reports one entry per chainstate (two while an
+// assumeutxo snapshot is being background-validated). Forseti has exactly
+// one, fully validated from genesis.
+_handle_getchainstates :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	info := _handle_getblockchaininfo(srv, nil)
+	src, _ := info.result.(json.Object)
+	state := make(json.Object, 9, context.temp_allocator)
+	for key in ([]string{"blocks", "bestblockhash", "bits", "target", "difficulty", "verificationprogress"}) {
+		if v, ok := src[key]; ok {
+			state[key] = v
+		}
+	}
+	state["coins_db_cache_bytes"] = json.Value(json.Integer(8 * 1024 * 1024))
+	state["coins_tip_cache_bytes"] = json.Value(json.Integer(i64(srv.chain.coins.budget)))
+	state["validated"] = json.Value(json.Boolean(true))
+	states := make(json.Array, 0, 1, context.temp_allocator)
+	append(&states, json.Value(state))
+	obj := make(json.Object, 2, context.temp_allocator)
+	if v, ok := src["headers"]; ok {
+		obj["headers"] = v
+	}
+	obj["chainstates"] = json.Value(states)
+	return _make_result(json.Value(obj), srv._current_id)
+}
+
+// getzmqnotifications: the active ZMQ publishers.
+_handle_getzmqnotifications :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	target := srv.shared != nil ? srv.shared : srv
+	out := make(json.Array, 0, len(target.zmq_types), context.temp_allocator)
+	for t, i in target.zmq_types {
+		obj := make(json.Object, 3, context.temp_allocator)
+		obj["type"] = json.Value(json.String(t))
+		obj["address"] = json.Value(json.String(target.zmq_addrs[i]))
+		obj["hwm"] = json.Value(json.Integer(1000))
+		append(&out, json.Value(obj))
+	}
+	return _make_result(json.Value(out), srv._current_id)
+}
+
 // --- node-control RPCs (routed through the P2P control queue) ---
 
 _require_cm :: proc(srv: ^RPC_Server) -> (^p2p.Conn_Manager, bool) {
@@ -3285,6 +3348,38 @@ _handle_pruneblockchain :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Internal_Error, "Prune timed out", srv._current_id)
 	}
 	return _make_result(json.Value(json.Integer(w.result)), srv._current_id)
+}
+
+// invalidateblock / reconsiderblock (Core's hidden chain-control RPCs — how
+// an external validator such as the CUSF enforcer vetoes a block). Runs on
+// this RPC thread under the node lock, like the generate* RPCs.
+_handle_invalidateblock :: proc(srv: ^RPC_Server, params: json.Value, invalidate: bool) -> RPC_Response {
+	hash_hex, ok := _get_string_param(params, 0)
+	hash, hash_ok := _hex_to_hash(hash_hex)
+	if !ok || !hash_ok {
+		return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+	}
+	entry, found := srv.chain.block_index.entries[hash]
+	if !found {
+		return _make_error(.Block_Not_Found, "Block not found", srv._current_id)
+	}
+	cerr: chain.Chain_Error
+	if invalidate {
+		if entry.height == 0 {
+			return _make_error(.Misc_Error, "Cannot invalidate the genesis block", srv._current_id)
+		}
+		cerr = chain.invalidate_block(srv.chain, entry)
+	} else {
+		cerr = chain.reconsider_block(srv.chain, entry)
+	}
+	if cerr != .None {
+		return _make_error(.Internal_Error, fmt.tprintf("Chain update failed: %v", cerr), srv._current_id)
+	}
+	mp := srv.shared != nil ? srv.shared.mp : srv.mp
+	if mp != nil {
+		mempool.mempool_update_tip(mp)
+	}
+	return _make_result(json.Value(nil), srv._current_id)
 }
 
 _handle_preciousblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
@@ -3923,6 +4018,13 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	obj["capabilities"] = json.Value(make(json.Array, 0, context.temp_allocator))
 	obj["version"] = json.Value(json.Integer(0x20000000))
 	obj["rules"] = json.Value(rules)
+	if srv.params.signet_challenge_len > 0 {
+		// Core: signet templates carry the challenge the block must satisfy,
+		// and "!signet" marks it a rule the miner must understand.
+		append(&rules, json.Value(json.String("!signet")))
+		obj["rules"] = json.Value(rules)
+		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
+	}
 	obj["vbavailable"] = json.Value(make(json.Object, 0, context.temp_allocator))
 	obj["vbrequired"] = json.Value(json.Integer(0))
 	obj["previousblockhash"] = json.Value(json.String(_hash_to_hex(tip_hash)))

@@ -17,13 +17,28 @@ curl -s -u myuser:mypassword \
 bitcoin-cli -rpcport=18443 getblockchaininfo
 ```
 
-## Bitcoin Core RPC Coverage (87 / 94 non-wallet RPCs, v30)
+## Bitcoin Core RPC Coverage (89 / 95 non-wallet RPCs, v30)
 
-The 7 not covered: `dumptxoutset`/`loadtxoutset`/`getchainstates`/`importmempool` (assumeutxo snapshot machinery), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
+The 6 not covered: `dumptxoutset`/`loadtxoutset`/`importmempool` (assumeutxo snapshot machinery), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
 
 Plus four forseti-specific methods: `getnodestatus` (feeds the GUI/TUI
 dashboards) and the drivechain views `listsidechains`, `getsidechaininfo`,
 and `listwithdrawalstatus` (see below).
+
+**Response format** follows Core v28+: a request carrying `"jsonrpc":"2.0"`
+gets a strict JSON-RPC 2.0 reply (`"jsonrpc":"2.0"` plus exactly one of
+`result` / `error`); any other request gets the legacy shape with both
+members (`"error":null` on success). `getnetworkinfo` reports `version`
+300000 — the Core release whose RPC surface is mirrored.
+
+**REST** (`--rest=1`, Core's `-rest`; unauthenticated, on the RPC port):
+`GET /rest/chaininfo.json`, `/rest/mempool/info.json`,
+`/rest/headers/<hash>.<ext>?count=N` (and the legacy
+`/rest/headers/<count>/<hash>.<ext>`), `/rest/blockhashbyheight/<height>.<ext>`,
+`/rest/block/<hash>.<ext>`, `/rest/block/notxdetails/<hash>.<ext>`, with
+`<ext>` = `bin`, `hex` or `json`. Not served: `tx`, `getutxos`,
+`blockfilter`, `blockfilterheaders`, `mempool/contents`, `deploymentinfo`.
+With REST off every `/rest/` path answers 404, as on Core.
 
 The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are intentionally excluded.
 
@@ -41,7 +56,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getblockhash` | Yes | |
 | `getblockheader` | Yes | |
 | `getblockstats` | Yes | |
-| `getchainstates` | — | assumeutxo (not implemented) |
+| `getchainstates` | Yes | Always one fully validated chainstate (no assumeutxo snapshots) |
 | `getchaintips` | Yes | |
 | `getchaintxstats` | Yes | |
 | `getdeploymentinfo` | Yes | Buried-style (hardcoded activation heights, no versionbits) |
@@ -59,6 +74,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `importmempool` | — | assumeutxo/snapshot-adjacent (not implemented) |
 | `loadtxoutset` | — | assumeutxo (not implemented) |
 | `preciousblock` | Yes | Routed through the P2P control queue |
+| `invalidateblock` / `reconsiderblock` | Yes | Core's hidden chain-control RPCs (not counted in the coverage figure): mark a block and its descendants invalid and roll back to its parent / remove the mark. How an external validator vetoes a block |
 | `pruneblockchain` | Yes | Requires `--prune` mode |
 | `savemempool` | Yes | |
 | `scanblocks` | Yes | BIP158 filter scan (requires `--blockfilterindex`); descriptor expansion |
@@ -152,6 +168,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `estimatesmartfee` | Yes | Confirmation-tracking estimator (Core CBlockPolicyEstimator port, 3 decay horizons, `fee_estimates.dat` persistence); falls back to the mempool floor until it has observed enough history |
 | `getdescriptorinfo` | Yes | Checksum + canonical form; watch-only (xprv/WIF rejected) |
 | `getindexinfo` | Yes | Reports block filter index + txindex |
+| `getzmqnotifications` | Yes | The configured `--zmqpub*` publishers |
 | `signmessagewithprivkey` | Yes | |
 | `validateaddress` | Yes | |
 | `verifymessage` | Yes | |

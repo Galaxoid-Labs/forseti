@@ -90,3 +90,14 @@ test_pub_end_to_end :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, false, "publication never arrived")
 }
+
+// Hashes are published byte-reversed (the order RPCs print), like Core.
+@(test)
+test_hashes_published_in_display_order :: proc(t: ^testing.T) {
+	internal: [32]byte
+	for i in 0 ..< 32 { internal[i] = byte(i) }
+	shown := _display_order(internal)
+	testing.expect_value(t, shown[0], byte(31))
+	testing.expect_value(t, shown[31], byte(0))
+	testing.expect_value(t, _display_order(shown), internal)
+}

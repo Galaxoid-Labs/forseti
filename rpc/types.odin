@@ -28,6 +28,7 @@ RPC_Request :: struct {
 	method: string,
 	params: json.Value,
 	id:     json.Value,
+	v2:     bool, // the request said "jsonrpc":"2.0"
 }
 
 RPC_Response :: struct {
@@ -62,31 +63,50 @@ _request_from_value :: proc(parsed: json.Value) -> (req: RPC_Request, err: RPC_E
 	req.method = method_str
 	req.params = obj["params"] if "params" in obj else json.Value(nil)
 	req.id = obj["id"] if "id" in obj else json.Value(nil)
+	if ver, has_ver := obj["jsonrpc"]; has_ver {
+		if ver_str, ver_is_str := ver.(json.String); ver_is_str && ver_str == "2.0" {
+			req.v2 = true
+		}
+	}
 
 	return req, nil
 }
 
-// Format an RPC_Response as a JSON string.
-_format_response :: proc(resp: RPC_Response, allocator := context.allocator) -> []byte {
+// Format an RPC_Response as a JSON string. Like Bitcoin Core (v28+): a
+// request marked "jsonrpc":"2.0" gets a strict 2.0 reply — the version
+// member, and exactly one of result / error (strict clients such as
+// jsonrpsee reject "error":null). Anything else gets the legacy 1.0 shape
+// with both members.
+_format_response :: proc(resp: RPC_Response, allocator := context.allocator, v2 := false) -> []byte {
 	b := strings.builder_make(0, 256, allocator)
-
-	strings.write_string(&b, `{"result":`)
-
-	// Write result
 	err_val, has_err := resp.error.?
-	if has_err {
-		strings.write_string(&b, "null")
-	} else {
-		_write_json_value(&b, resp.result)
+
+	write_error :: proc(b: ^strings.Builder, e: RPC_Error) {
+		strings.write_string(b, fmt.tprintf(`{{"code":%d,"message":"%s"}}`, i32(e.code), _json_escape(e.message)))
 	}
 
-	strings.write_string(&b, `,"error":`)
-	if has_err {
-		strings.write_byte(&b, '{')
-		strings.write_string(&b, fmt.tprintf(`"code":%d,"message":"%s"`, i32(err_val.code), _json_escape(err_val.message)))
-		strings.write_byte(&b, '}')
+	if v2 {
+		strings.write_string(&b, `{"jsonrpc":"2.0",`)
+		if has_err {
+			strings.write_string(&b, `"error":`)
+			write_error(&b, err_val)
+		} else {
+			strings.write_string(&b, `"result":`)
+			_write_json_value(&b, resp.result)
+		}
 	} else {
-		strings.write_string(&b, "null")
+		strings.write_string(&b, `{"result":`)
+		if has_err {
+			strings.write_string(&b, "null")
+		} else {
+			_write_json_value(&b, resp.result)
+		}
+		strings.write_string(&b, `,"error":`)
+		if has_err {
+			write_error(&b, err_val)
+		} else {
+			strings.write_string(&b, "null")
+		}
 	}
 
 	strings.write_string(&b, `,"id":`)

@@ -76,16 +76,36 @@ shutdown :: proc(z: ^Node) {
 	free(z)
 }
 
-// Block connected at the tip. hash = internal byte order (Core parity).
+// Hashes go out byte-reversed — the order RPCs print and accept — exactly as
+// Bitcoin Core publishes them (zmqpublishnotifier.cpp: data[31 - i] = hash[i]).
+// A subscriber feeds the bytes straight into getblock / getrawtransaction.
+_display_order :: proc(hash: [32]byte) -> (out: [32]byte) {
+	for i in 0 ..< 32 {
+		out[31 - i] = hash[i]
+	}
+	return
+}
+
+// Block connected at the tip. hash = internal byte order.
 notify_block :: proc(z: ^Node, hash: [32]byte, raw_block: []byte) {
 	if z == nil {
 		return
 	}
-	h := hash
+	h := _display_order(hash)
 	notify(z.by_topic[TOPIC_HASHBLOCK], TOPIC_HASHBLOCK, h[:])
 	if len(raw_block) > 0 {
 		notify(z.by_topic[TOPIC_RAWBLOCK], TOPIC_RAWBLOCK, raw_block)
 	}
+}
+
+// `sequence`: a block joined the active chain. Fired for EVERY connected
+// block (sync, reorg branches, generated and submitted blocks), like Core's
+// BlockConnected; hashblock/rawblock above are tip announcements only.
+notify_block_connect :: proc(z: ^Node, hash: [32]byte) {
+	if z == nil {
+		return
+	}
+	h := _display_order(hash)
 	seq_payload: [33]byte
 	copy(seq_payload[:32], h[:])
 	seq_payload[32] = 'C'
@@ -96,7 +116,7 @@ notify_block_disconnect :: proc(z: ^Node, hash: [32]byte) {
 	if z == nil {
 		return
 	}
-	h := hash
+	h := _display_order(hash)
 	seq_payload: [33]byte
 	copy(seq_payload[:32], h[:])
 	seq_payload[32] = 'D'
@@ -108,7 +128,7 @@ notify_tx :: proc(z: ^Node, txid: [32]byte, raw_tx: []byte) {
 	if z == nil {
 		return
 	}
-	t := txid
+	t := _display_order(txid)
 	notify(z.by_topic[TOPIC_HASHTX], TOPIC_HASHTX, t[:])
 	if len(raw_tx) > 0 {
 		notify(z.by_topic[TOPIC_RAWTX], TOPIC_RAWTX, raw_tx)
