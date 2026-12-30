@@ -177,6 +177,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--dbcache=<MB>` | Database cache size in MiB | `450` |
 | `--par=<N>` | Script verification threads (0=auto, 1=serial, 2+=parallel) | `0` |
 | `--assumevalid=<height>` | Skip script verification below height (0=disable) | Network default |
+| `--deprecatedrpc=getblocktemplate` | eCash only: serve `getblocktemplate` to callers that do not acknowledge the `bip300301` rule (the eCash node's switch; for testing) | off |
 | `--minimumchainwork=<hex>` | Blocks are not downloaded until the best header chain carries at least this much work (Core's `-minimumchainwork`; `0` = no minimum). Stops a peer from making a fresh node download and validate a long low-work chain | Core v30's value per network (none on regtest and custom signets) |
 | `--v2transport=<0\|1>` | BIP 324 v2 encrypted P2P transport (automatic v1 fallback) | `1` |
 | `--blockfilterindex=<0\|1>` | Build and serve BIP 157/158 compact block filters for light wallets. Can be enabled on an existing unpruned datadir: the index is built at startup (signet: ~5 min, ~410 MB) | `0` |

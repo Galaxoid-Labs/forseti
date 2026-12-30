@@ -23,6 +23,16 @@ MAX_OP_RETURN_SIZE :: 83                   // Bitcoin Core -datacarriersize defa
 MAX_OP_RETURN_COUNT :: 1                    // -datacarriercount default: max OP_RETURN outputs/tx (1 = pre-Core-v30; v30 relaxed to many)
 
 // Check transaction against standard relay policy.
+// The eCash node's CScript::IsDrivechain: exactly four bytes, the first being
+// OP_DRIVECHAIN (0xb7). A sidechain's treasury output. Its Solver calls this
+// TxoutType::DRIVECHAIN, which makes it standard both to create and to spend;
+// on every Bitcoin network the same bytes are an ordinary non-standard script.
+ECASH_OP_DRIVECHAIN :: 0xb7
+
+is_ecash_drivechain_script :: proc(spk: []byte) -> bool {
+	return len(spk) == 4 && spk[0] == ECASH_OP_DRIVECHAIN
+}
+
 check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_Error {
 	// 1. Version must be in [1, 2]
 	if tx.version < MIN_STANDARD_TX_VERSION || tx.version > MAX_STANDARD_TX_VERSION {
@@ -64,7 +74,10 @@ check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_
 
 		// Must be a standard output type
 		stype := script.classify_script(spk)
-		if stype == .Non_Standard {
+		// eCash: TxoutType::DRIVECHAIN is a standard output type there (the
+		// dust and zero-value rules below still apply to it).
+		is_drivechain := config != nil && config.ecash_drivechain && is_ecash_drivechain_script(spk)
+		if stype == .Non_Standard && !is_drivechain {
 			// Bare multisig is standard up to 3 keys (Core IsStandard), when
 			// -permitbaremultisig allows it at all.
 			_, n_keys, is_multisig := script.match_bare_multisig(spk)
@@ -139,11 +152,14 @@ _is_dust_with_fee :: proc(output: ^wire.Tx_Out, dust_relay_fee: i64) -> bool {
 // Core's AreInputsStandard: every spent output must be a standard type that
 // is spendable today, and a P2SH redeem script may hold at most 15 sigops.
 // spent_outputs[i] is the output input i spends.
-check_inputs_standard :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out) -> bool {
+check_inputs_standard :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out, ecash_drivechain := false) -> bool {
 	for i in 0 ..< len(tx.inputs) {
 		spk := spent_outputs[i].script_pubkey
 		#partial switch script.classify_script(spk) {
 		case .Non_Standard:
+			if ecash_drivechain && is_ecash_drivechain_script(spk) {
+				continue // a known type on eCash (TxoutType::DRIVECHAIN)
+			}
 			// Bare multisig is a known type whatever its size (TxoutType::MULTISIG).
 			if _, _, ok := script.match_bare_multisig(spk); !ok {
 				return false

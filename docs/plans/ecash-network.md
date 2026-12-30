@@ -150,18 +150,24 @@ curl --user __cookie__:$(cut -d: -f2 ~/ecash-signet/.cookie) \
   ~990 ASERT blocks — with zero rejected headers. That height matched what
   v1.4.0 peers advertised.
 
+## Done since the first version (all gated on `--network=ecash`)
+
+- **Relay policy**: a 4-byte OP_DRIVECHAIN script is a standard output and a
+  standard input, as the reference's `TxoutType::DRIVECHAIN` makes it
+  (`mempool.is_ecash_drivechain_script`; dust and zero-value rules still
+  apply), and the RPCs name its type `drivechain`. OP_RETURN and fee defaults
+  are the reference's (`_resolve_relay_defaults`).
+- **Mining**: `getblocktemplate` is refused unless the caller lists the
+  `bip300301` rule (the reference's message; `--deprecatedrpc=getblocktemplate`
+  lifts it) and the template's rules carry `!bip300301`.
+- **Sync progress / ETA** use the reference's `chainTxData`.
+- **Minimum chain work** is the reference's `nMinimumChainWork`.
+
 ## Not done / not verified
 
 - **Block validation past the fork against the real chain.** Coinbase maturity,
   the locktime rule, OP_DRIVECHAIN and the repurpose set are unit-tested only.
   Needs a full sync to 973,728+.
-- **Relay policy**: the reference makes the 4-byte OP_DRIVECHAIN output a
-  standard type and relaxes OP_RETURN limits. Forseti's mempool policy is
-  unchanged, so it may refuse to relay transactions eCash nodes accept (blocks
-  containing them validate fine).
-- **Mining**: `getblocktemplate` does not add the reference's `bip300301` rule
-  string; template difficulty comes from the same `get_next_work_required`.
-- **Sync progress / ETA** use Bitcoin mainnet's transaction-count anchor.
 - **Assumevalid** stays at Bitcoin's height (938,343, below the fork), so every
   post-fork script is verified.
 - **Bootstrapping from an existing Bitcoin datadir** (history up to the fork is

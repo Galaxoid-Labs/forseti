@@ -49,6 +49,7 @@ RPC_Server :: struct {
 	// per-connection dispatchers via the canonical `shared` server.
 	warmup:       bool,
 	rest_enabled: bool,     // --rest: serve GET /rest/… without authentication (Core's -rest)
+	deprecated_gbt: bool,   // --deprecatedrpc=getblocktemplate (eCash: serve templates without the bip300301 rule)
 	zmq_types:    []string, // configured ZMQ publishers, for getzmqnotifications ("pubhashblock", …)
 	zmq_addrs:    []string,
 	dbcache_mb:   int, // shown in the warmup status (chainstate budget not read yet)
@@ -106,6 +107,7 @@ rpc_server_init :: proc(srv: ^RPC_Server, cs: ^chain.Chain_State, mp: ^mempool.M
 	srv.chain = cs
 	srv.mp = mp
 	srv.params = params
+	Ecash_Script_Types = params != nil && params.ecash_rules
 	srv.port = port
 	srv.cm = cm
 	srv.data_dir = data_dir

@@ -1581,6 +1581,25 @@ materialize_block :: proc(cs: ^Chain_State, entry: ^Block_Index_Entry) -> Chain_
 	return .None
 }
 
+// Make the genesis block the tip of an empty chain. The node does this at
+// startup, as Bitcoin Core does: until it did, a fresh node had NO tip until
+// block 1 arrived — getblockcount answered -1, getbestblockhash all zeros and
+// getblockhash 0 an error. Nothing enters the UTXO set (the genesis coinbase
+// is unspendable). Returns true if it changed anything.
+connect_genesis :: proc(cs: ^Chain_State) -> bool {
+	g := cs.block_index.genesis
+	if len(cs.active_chain) != 0 || g == nil || .Failed in g.status {
+		return false
+	}
+	g.status += {.Valid_Chain}
+	if g.num_tx == 0 { g.num_tx = 1 } // its one transaction, the coinbase
+	if g.chain_tx == 0 { g.chain_tx = 1 }
+	append(&cs.active_chain, g.hash)
+	rec := block_index_to_record(g)
+	storage.index_db_put(&cs.index_db, rec)
+	return true
+}
+
 // Try to connect the next block(s) at tip+1. Reads stored blocks from disk.
 // Returns the number of blocks connected and hashes of any blocks that need re-download.
 connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 = nil) -> (connected: int, err: Chain_Error) {
@@ -1613,12 +1632,10 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 		// either already on disk (Has_Data) or staged in RAM (buffered).
 		child := block_index_next(&cs.block_index, genesis_hash, 0)
 		if child != nil && (.Has_Data in child.status || child.buffered) {
-			cs.block_index.genesis.status += {.Valid_Chain}
-			append(&cs.active_chain, genesis_hash)
-			rec := block_index_to_record(cs.block_index.genesis)
-			storage.index_db_put(&cs.index_db, rec)
-			log.infof("Genesis block bootstrapped into active chain")
-			connected += 1
+			if connect_genesis(cs) {
+				log.infof("Genesis block bootstrapped into active chain")
+				connected += 1
+			}
 		}
 	}
 

@@ -4378,6 +4378,7 @@ _is_initial_block_download :: proc(srv: ^RPC_Server) -> bool {
 
 _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	// Template request object (optional): {"rules":["segwit",...], "mode":"template"}
+	has_bip300301 := false
 	if obj, is_obj := params.(json.Array); is_obj && len(obj) > 0 {
 		if req, req_ok := obj[0].(json.Object); req_ok {
 			if mode, has_mode := req["mode"]; has_mode {
@@ -4391,6 +4392,7 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 				if arr, arr_ok := rules.(json.Array); arr_ok {
 					for r in arr {
 						if rs, _ := r.(json.String); rs == "segwit" { has_segwit = true }
+						if rs, _ := r.(json.String); rs == "bip300301" { has_bip300301 = true }
 					}
 				}
 			}
@@ -4398,6 +4400,14 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 				return _make_error(.Invalid_Params, "getblocktemplate must be called with the segwit rule set", srv._current_id)
 			}
 		}
+	}
+
+	// eCash (the eCash node's rule, same message): the template is a plain
+	// layer-1 template without the BIP300/BIP301 commitments, so only a
+	// client that says it adds them — the enforcer — may have it.
+	// --deprecatedrpc=getblocktemplate lifts this, as it does there.
+	if srv.params.ecash_rules && !has_bip300301 && !srv.deprecated_gbt {
+		return _make_error(.Invalid_Parameter, "you should not be calling `getblocktemplate` from this daemon, instead call it from `bip300301_enforcer`", srv._current_id)
 	}
 
 	if srv.params.name != "regtest" && _is_initial_block_download(srv) {
@@ -4471,6 +4481,10 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	rules := make(json.Array, 0, context.temp_allocator)
 	append(&rules, json.Value(json.String("csv")))
 	append(&rules, json.Value(json.String("!segwit")))
+	if srv.params.ecash_rules {
+		// The miner must understand the BIP300/BIP301 commitments.
+		append(&rules, json.Value(json.String("!bip300301")))
+	}
 	if srv.params.signet_challenge_len > 0 {
 		append(&rules, json.Value(json.String("!signet")))
 	}

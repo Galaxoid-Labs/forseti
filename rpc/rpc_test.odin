@@ -3283,3 +3283,74 @@ test_finalizepsbt_verifies_signatures :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// eCash only: a block template goes to callers that acknowledge the
+// bip300301 rule (the enforcer), and says "!bip300301" in its rules.
+@(test)
+test_getblocktemplate_bip300301_rule_on_ecash :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "gbt_ecash", 101)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	request :: proc(names: ..string) -> json.Value {
+		req := make(json.Object, 1, context.temp_allocator)
+		rules := make(json.Array, 0, context.temp_allocator)
+		for n in names {
+			append(&rules, json.Value(json.String(n)))
+		}
+		req["rules"] = json.Value(rules)
+		return _make_params(json.Value(req))
+	}
+	has_rule :: proc(resp: RPC_Response, rule: string) -> bool {
+		obj, ok := resp.result.(json.Object)
+		if !ok { return false }
+		arr, _ := obj["rules"].(json.Array)
+		for r in arr {
+			if s, _ := r.(json.String); string(s) == rule { return true }
+		}
+		return false
+	}
+
+	// Every other network: unchanged.
+	plain := _handle_getblocktemplate(srv, request("segwit"))
+	_, plain_err := plain.error.?
+	testing.expect(t, !plain_err, "no bip300301 requirement off eCash")
+	testing.expect(t, !has_rule(plain, "!bip300301"))
+
+	ecash := params^
+	ecash.ecash_rules = true
+	saved := srv.params
+	srv.params = &ecash
+	defer srv.params = saved
+
+	refused := _handle_getblocktemplate(srv, request("segwit"))
+	e, is_err := refused.error.?
+	testing.expect(t, is_err, "refused without the rule")
+	if is_err {
+		testing.expect_value(t, e.code, RPC_Error_Code.Invalid_Parameter)
+		testing.expect(t, strings.contains(e.message, "bip300301_enforcer"))
+	}
+
+	served := _handle_getblocktemplate(srv, request("segwit", "bip300301"))
+	_, served_err := served.error.?
+	testing.expect(t, !served_err, "served with the rule")
+	testing.expect(t, has_rule(served, "!bip300301"))
+
+	srv.deprecated_gbt = true
+	lifted := _handle_getblocktemplate(srv, request("segwit"))
+	_, lifted_err := lifted.error.?
+	testing.expect(t, !lifted_err, "--deprecatedrpc=getblocktemplate lifts it")
+	testing.expect(t, has_rule(lifted, "!bip300301"))
+}
+
+@(test)
+test_drivechain_script_type_name_only_on_ecash :: proc(t: ^testing.T) {
+	spk := []byte{0xb7, 0x01, 0x00, 0x51}
+	saved := Ecash_Script_Types
+	defer Ecash_Script_Types = saved
+	Ecash_Script_Types = false
+	testing.expect_value(t, _script_type_name(spk), "nonstandard")
+	Ecash_Script_Types = true
+	testing.expect_value(t, _script_type_name(spk), "drivechain")
+	testing.expect_value(t, _script_type_name([]byte{0xb7, 0x01, 0x00}), "nonstandard")
+}

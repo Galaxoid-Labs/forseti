@@ -11,6 +11,7 @@ import "../chain"
 import "../consensus"
 import crypto "../crypto"
 import "../descriptor"
+import "../mempool"
 import "../script"
 import "../storage"
 import "../wire"
@@ -108,7 +109,14 @@ _bare_multisig :: proc(spk: []byte) -> (k: int, keys: [][]byte, ok: bool) {
 }
 
 // Core's script type name (classify_script has no multisig class).
+// Set from the network at server init: on eCash a 4-byte OP_DRIVECHAIN script
+// has its own type name, as in the eCash node (TxoutType::DRIVECHAIN).
+Ecash_Script_Types: bool
+
 _script_type_name :: proc(spk: []byte) -> string {
+	if Ecash_Script_Types && mempool.is_ecash_drivechain_script(spk) {
+		return "drivechain"
+	}
 	stype := script.classify_script(spk)
 	if stype == .Non_Standard {
 		if _, _, ms := _bare_multisig(spk); ms {

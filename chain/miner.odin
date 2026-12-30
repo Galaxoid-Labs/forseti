@@ -22,17 +22,8 @@ Mine_Tx :: struct {
 
 // Mine one block on top of the current tip. Returns the new block hash.
 mine_block :: proc(cs: ^Chain_State, selected: []Mine_Tx, total_fees: i64, coinbase_spk: []byte, max_tries: int) -> (block_hash: Hash256, err: Chain_Error) {
-	// Fresh regtest datadir: genesis exists in the index but is only
-	// connected lazily. Mining block 1 needs it active — bootstrap it.
-	if len(cs.active_chain) == 0 && cs.block_index.genesis != nil {
-		g := cs.block_index.genesis
-		if .Valid_Chain not_in g.status {
-			g.status += {.Valid_Chain}
-			append(&cs.active_chain, g.hash)
-			rec := block_index_to_record(g)
-			storage.index_db_put(&cs.index_db, rec)
-		}
-	}
+	// Fresh datadir whose genesis was not connected at startup (tests).
+	connect_genesis(cs)
 
 	tip_hash, tip_height := chain_tip(cs)
 	tip_entry, tip_found := cs.block_index.entries[tip_hash]

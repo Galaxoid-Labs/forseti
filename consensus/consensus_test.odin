@@ -1164,4 +1164,7 @@ test_minimum_chain_work_constants :: proc(t: ^testing.T) {
 	testing.expect(t, u256_is_zero(REGTEST_PARAMS.minimum_chain_work))
 	// eCash's is above Bitcoin's v30 value and below the work at its fork.
 	testing.expect(t, u256_compare(ECASH_PARAMS.minimum_chain_work, MAINNET_PARAMS.minimum_chain_work) > 0)
+	// eCash carries its own progress anchor; Bitcoin's is untouched.
+	testing.expect_value(t, ECASH_PARAMS.assumed_chain_tx, i64(1_434_982_600))
+	testing.expect_value(t, MAINNET_PARAMS.assumed_chain_tx, i64(1_391_821_549))
 }

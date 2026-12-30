@@ -1762,3 +1762,36 @@ test_policy_matches_core_standardness :: proc(t: ^testing.T) {
 	testing.expect(t, !wit_ok(p2tr, {blob(81), blob(10), blob(33, 0xc0)}), "tapscript item over 80 bytes")
 	testing.expect(t, wit_ok(p2tr, {blob(81), blob(10), blob(33, 0xc2)}), "other leaf versions are not limited")
 }
+
+// eCash: a 4-byte OP_DRIVECHAIN script is a standard output and a standard
+// thing to spend (the eCash node's TxoutType::DRIVECHAIN). Nowhere else.
+@(test)
+test_ecash_drivechain_output_is_standard_only_on_ecash :: proc(t: ^testing.T) {
+	spk := []byte{0xb7, 0x01, 0x00, 0x51}
+	testing.expect(t, is_ecash_drivechain_script(spk))
+	testing.expect(t, !is_ecash_drivechain_script([]byte{0xb7, 0x01, 0x00}))
+	testing.expect(t, !is_ecash_drivechain_script([]byte{0xb4, 0x01, 0x00, 0x51}))
+
+	tx := _make_spend_tx(wire.Outpoint{index = 0}, 100_000, 90_000)
+	tx.inputs[0].previous_output.hash[0] = 1
+	// A second, ordinary output keeps the transaction above the minimum size.
+	outs := make([]wire.Tx_Out, 2, context.temp_allocator)
+	outs[0] = wire.Tx_Out{value = 50_000, script_pubkey = spk}
+	outs[1] = tx.outputs[0]
+	tx.outputs = outs
+
+	bitcoin := mempool_config_default()
+	testing.expect_value(t, check_tx_policy(&tx, &bitcoin), Mempool_Error.Non_Standard)
+	ecash := mempool_config_default()
+	ecash.ecash_drivechain = true
+	testing.expect_value(t, check_tx_policy(&tx, &ecash), Mempool_Error.None)
+
+	// Dust still applies to it.
+	outs[0].value = 100
+	testing.expect_value(t, check_tx_policy(&tx, &ecash), Mempool_Error.Non_Standard)
+
+	// Spending one.
+	spent := []wire.Tx_Out{{value = 50_000, script_pubkey = spk}}
+	testing.expect(t, !check_inputs_standard(&tx, spent))
+	testing.expect(t, check_inputs_standard(&tx, spent, true))
+}

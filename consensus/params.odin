@@ -374,6 +374,11 @@ _init_params :: proc "contextless" () {
 		// The eCash node's nMinimumChainWork (ecash-com/bitcoin master): Bitcoin's
 		// work at block 966,143 — below the fork, so the eCash chain passes it.
 		ECASH_PARAMS.minimum_chain_work = u256_from_hex("0145ec036acc5ba740052af1a0")
+		// The eCash node's chainTxData (getchaintxstats 4096 at block 966,143),
+		// so verificationprogress and the sync ETA match the reference client.
+		ECASH_PARAMS.assumed_chain_tx = 1_434_982_600
+		ECASH_PARAMS.assumed_chain_tx_time = 1_788_925_573
+		ECASH_PARAMS.assumed_tx_rate = 7.851784479579372
 	}
 
 	// Merkle root is Satoshi's coinbase tx for all except testnet4 (BIP94)

@@ -13,6 +13,7 @@ Hash256 :: crypto.Hash256
 Mempool_Config :: struct {
 	max_mempool_mb:          int,    // --maxmempool (default: 300)
 	mempool_expiry_hours:    int,    // --mempoolexpiry (default: 336)
+	ecash_drivechain:        bool,   // derived from the network (eCash): 4-byte OP_DRIVECHAIN scripts are standard
 	limit_ancestor_count:    int,    // --limitancestorcount (default: 25)
 	limit_ancestor_size_kb:  int,    // --limitancestorsize (default: 101)
 	limit_descendant_count:  int,    // --limitdescendantcount (default: 25)
@@ -214,6 +215,7 @@ _mempool_validate_internal :: proc(mp: ^Mempool, tx: ^wire.Tx) -> (
 	}
 
 	// 3. Run standard policy checks
+	mp.config.ecash_drivechain = mp.params != nil && mp.params.ecash_rules
 	policy_err := mp.config.accept_non_std ? Mempool_Error.None : check_tx_policy(tx, &mp.config)
 	if policy_err != .None {
 		return 0, 0, {}, 0, policy_err
@@ -273,7 +275,7 @@ _mempool_validate_internal :: proc(mp: ^Mempool, tx: ^wire.Tx) -> (
 
 	// 5a. Policy on what is being spent (Core's AreInputsStandard,
 	// IsWitnessStandard) and the sigop cost, which needs the spent outputs.
-	if !mp.config.accept_non_std && (!check_inputs_standard(tx, spent_outputs) || !check_witness_standard(tx, spent_outputs)) {
+	if !mp.config.accept_non_std && (!check_inputs_standard(tx, spent_outputs, mp.config.ecash_drivechain) || !check_witness_standard(tx, spent_outputs)) {
 		return 0, 0, {}, 0, .Non_Standard
 	}
 	sigop_cost = consensus.tx_sigop_cost(tx, spent_outputs)

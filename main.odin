@@ -157,6 +157,7 @@ CLI_Config :: struct {
 	zmq_rawblock:  string `args:"name=zmqpubrawblock" usage:"ZMQ publish raw blocks (tcp://ip:port)."`,
 	zmq_rawtx:     string `args:"name=zmqpubrawtx" usage:"ZMQ publish raw transactions (tcp://ip:port)."`,
 	zmq_sequence:  string `args:"name=zmqpubsequence" usage:"ZMQ publish sequence events (tcp://ip:port)."`,
+	deprecated_rpc: string `args:"name=deprecatedrpc" usage:"Re-enable a deprecated RPC behaviour. Only 'getblocktemplate' (eCash: serve block templates to callers that do not acknowledge the bip300301 rule)."`,
 	rest:          bool   `args:"name=rest" usage:"Serve the unauthenticated REST interface (GET /rest/...) on the RPC port, like Core's -rest (default: 0)."`,
 
 	// Drivechain (BIP 300/301)
@@ -428,6 +429,12 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 			if n, parse_ok := strconv.parse_int(val); parse_ok {
 				cfg.par_threads = max(n, 0)
 			}
+		}
+	}
+
+	if "deprecatedrpc" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "deprecatedrpc"); found {
+			cfg.deprecated_rpc = strings.clone(val)
 		}
 	}
 
@@ -1239,6 +1246,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		rpc.rpc_server_init(srv, cs, nil, params, rpc_port, data_dir = cfg.data_dir, rpc_user = cfg.rpc_user, rpc_password = cfg.rpc_password, warmup = true, dbcache_mb = cfg.db_cache_mb, prune_mb = cfg.prune_mb)
 
 		srv.rest_enabled = cfg.rest
+		srv.deprecated_gbt = cfg.deprecated_rpc == "getblocktemplate"
 		{
 			types := make([dynamic]string)
 			addrs := make([dynamic]string)
@@ -1292,6 +1300,10 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		return
 	}
 	defer chain.chain_state_destroy(cs)
+	// A fresh datadir starts AT the genesis block (height 0), like Core.
+	if chain.connect_genesis(cs) {
+		log.info("Genesis block connected")
+	}
 	// Registered AFTER chain_state_destroy so LIFO stops the RPC server BEFORE the
 	// chainstate is torn down — an RPC connection thread must never read cs after
 	// it's freed. (The normal shutdown path stops+joins RPC explicitly before any

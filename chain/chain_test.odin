@@ -3377,3 +3377,41 @@ test_recovery_keeps_rolling_utxo_stats :: proc(t: ^testing.T) {
 		testing.expect_value(t, cs.coins.stat_amount, want_amount)
 	}
 }
+
+// A node starts AT its genesis block (Core): before this a fresh node had no
+// tip until block 1 arrived (getblockcount -1, best block hash all zeros).
+@(test)
+test_connect_genesis_gives_a_fresh_node_a_tip :: proc(t: ^testing.T) {
+	dir := make_test_dir("genesis_tip")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		_, h0 := chain_tip(&cs)
+		testing.expect_value(t, h0, -1)
+		testing.expect(t, connect_genesis(&cs), "connected")
+		testing.expect(t, !connect_genesis(&cs), "only once")
+		tip, h := chain_tip(&cs)
+		testing.expect_value(t, h, 0)
+		testing.expect(t, tip == cs.block_index.genesis.hash, "tip is the genesis block")
+		testing.expect_value(t, cs.block_index.genesis.chain_tx, i64(1))
+		testing.expect_value(t, len(cs.coins.cache), 0) // nothing enters the UTXO set
+
+		// Mining continues from it.
+		spk := []byte{0x51}
+		_, merr := mine_block(&cs, nil, 0, spk, 1_000_000)
+		testing.expect_value(t, merr, Chain_Error.None)
+		_, h = chain_tip(&cs)
+		testing.expect_value(t, h, 1)
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		defer chain_state_destroy(&cs)
+		_, h := chain_tip(&cs)
+		testing.expect_value(t, h, 1)
+		testing.expect(t, cs.active_chain[0] == cs.block_index.genesis.hash)
+	}
+}
