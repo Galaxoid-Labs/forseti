@@ -206,5 +206,21 @@ if ((Test-Path (Join-Path $Lib 'rocksdb.lib')) -and (Test-Path (Join-Path $Lib '
     Copy-BuiltLibrary $dir @('rocksdb.lib') 'rocksdb.lib'
 }
 
+# Every library must ask for the static C runtime (LIBCMT), the one Odin links.
+# Print what each one asks for, including Odin's own raylib/raygui.
+Write-Host '=== C runtime requested by each library ==='
+$vendorRay = Join-Path (& odin root) 'vendor\raylib\windows'
+$crtLibs = @(Get-ChildItem $Lib -Filter *.lib) +
+           @(Get-ChildItem $vendorRay -Filter *.lib -ErrorAction SilentlyContinue |
+             Where-Object { $_.Name -notlike '*dll.lib' })
+foreach ($l in $crtLibs) {
+    $dirs = & dumpbin /nologo /directives $l.FullName |
+        Select-String -Pattern '/DEFAULTLIB:"?([A-Za-z0-9_.]+)"?' -AllMatches |
+        ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value.ToUpper() } |
+        Sort-Object -Unique
+    Write-Host ("{0,-16} {1}" -f $l.Name, ($dirs -join ' '))
+}
+
 Write-Host '=== All dependencies built ==='
+
 Get-ChildItem $Lib | Format-Table Name, Length

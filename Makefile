@@ -13,7 +13,9 @@ ifeq ($(UNAME_S),Darwin)
     CXX_LINK := -lc++ $(ZSTD_PREFIX)/lib/libzstd.a
 else
     # -l:libzstd.a forces the static archive (in the default lib search path).
-    CXX_LINK := -lstdc++ -l:libzstd.a -lpthread -ldl
+    # -L deps/lib: libraygui.a, built by deps/raygui-linux.sh when the Odin
+    # toolchain ships none for Linux.
+    CXX_LINK := -L$(CURDIR)/deps/lib -lstdc++ -l:libzstd.a -lpthread -ldl
 endif
 
 all: deps build
@@ -21,7 +23,8 @@ all: deps build
 deps:
 	git submodule update --init --recursive
 	./deps/build.sh
-	./deps/raylib-arm64.sh   # arm64 Linux: build vendored raylib/raygui (no-op elsewhere)
+	./deps/raylib-arm64.sh   # arm64 Linux, Odin before dev-2026-11: build vendored raylib/raygui
+	./deps/raygui-linux.sh   # Linux, Odin dev-2026-11+: build raygui (no-op elsewhere)
 
 build: deps
 	odin build . -out:forseti -o:speed -extra-linker-flags:"$(CXX_LINK)"

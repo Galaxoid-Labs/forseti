@@ -23,6 +23,10 @@ function Invoke-Odin {
     }
 }
 
+# Everything is linked against the static C runtime. A library that also names
+# the DLL runtime (MSVCRT/UCRT) would define the CRT twice, so those are dropped.
+$LinkFlags = '-extra-linker-flags:/NODEFAULTLIB:msvcrt /NODEFAULTLIB:msvcprt /NODEFAULTLIB:ucrt /NODEFAULTLIB:vcruntime'
+
 function Build-Deps {
     & git submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) { throw 'git submodule update failed' }
@@ -31,12 +35,12 @@ function Build-Deps {
 
 switch ($Task) {
     'deps'  { Build-Deps }
-    'build' { Build-Deps; Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed') }
-    'gui'   { Build-Deps; Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed') }
+    'build' { Build-Deps; Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed', $LinkFlags) }
+    'gui'   { Build-Deps; Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed', $LinkFlags) }
     'all'   {
         Build-Deps
-        Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed')
-        Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed')
+        Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed', $LinkFlags)
+        Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed', $LinkFlags)
     }
     'test'  {
         Build-Deps
@@ -45,7 +49,7 @@ switch ($Task) {
         foreach ($pkg in 'crypto', 'wire', 'script', 'consensus', 'storage', 'chain', 'p2p',
                          'mempool', 'rpc', 'zmq', 'drivechain', 'descriptor', 'psbt', 'tui') {
             Write-Host "=== odin test $pkg ==="
-            Invoke-Odin @('test', $pkg, "-out:$out\$pkg.exe", '-define:ODIN_TEST_THREADS=1')
+            Invoke-Odin @('test', $pkg, "-out:$out\$pkg.exe", '-define:ODIN_TEST_THREADS=1', $LinkFlags)
         }
     }
 }
