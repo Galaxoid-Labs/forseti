@@ -29,6 +29,7 @@ Control_Action :: enum {
 	Submit_Header, // submitheader: header-only acceptance into the block index
 	Get_Block_From_Peer, // getblockfrompeer: send a getdata(block) to one peer
 	Ping_All,            // ping RPC: queue a ping to every peer (sockets belong to the P2P thread)
+	Announce_Block,      // generate* RPCs: relay an already-connected block (by hash) to peers
 }
 
 // Completion record for a control request whose caller may give up waiting
@@ -114,6 +115,7 @@ Conn_Manager :: struct {
 	event_loop_mu:      sync.Mutex,
 	// Pre-configured peer address (from --connect), connected during conn_manager_run.
 	connect_address:    string,
+	last_connect_retry: i64, // unix ts of the last --connect redial
 	connect_port:       int,
 	// Periodic timer state.
 	last_ping_check:    i64,
@@ -195,7 +197,12 @@ conn_manager_init :: proc(cm: ^Conn_Manager, cs: ^chain.Chain_State, params: ^co
 	case wire.TESTNET4_MAGIC: cm.default_port = DEFAULT_PORT_TESTNET4
 	case wire.SIGNET_MAGIC:   cm.default_port = DEFAULT_PORT_SIGNET
 	case wire.REGTEST_MAGIC:  cm.default_port = DEFAULT_PORT_REGTEST
-	case:                     cm.default_port = DEFAULT_PORT_MAINNET
+	case:
+		cm.default_port = DEFAULT_PORT_MAINNET
+		// Signets other than Bitcoin's default one have a derived magic.
+		if params.signet_challenge_len > 0 {
+			cm.default_port = params.ecash_rules ? DEFAULT_PORT_ECASH_SIGNET : DEFAULT_PORT_SIGNET
+		}
 	}
 
 	cm.peers = make(map[Peer_Id]^Peer, 256)
@@ -330,6 +337,9 @@ conn_manager_discover_peers :: proc(cm: ^Conn_Manager) {
 		seeds = s[:]
 	case wire.TESTNET4_MAGIC:
 		s := TESTNET4_SEEDS
+		seeds = s[:]
+	case consensus.ECASH_SIGNET_MAGIC:
+		s := ECASH_SIGNET_SEEDS
 		seeds = s[:]
 	case wire.SIGNET_MAGIC:
 		s := SIGNET_SEEDS
@@ -564,12 +574,15 @@ _on_periodic_timer :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
 	}
 
 	// Start inbound listener once we're in sync (deferred from startup to avoid IBD overhead).
-	if !cm.listening && cm.sync_mgr.state == .In_Sync {
+	// Also when there is nobody at all to sync from: on a network without
+	// seeds (a custom signet) the first node can only ever be reached inbound,
+	// and waiting for In_Sync would mean never listening.
+	if !cm.listening && (cm.sync_mgr.state == .In_Sync || len(cm.peers) == 0) {
 		_conn_manager_start_listener(cm)
 	}
 
 	// Block-relay slots + feelers.
-	if cm.network_active {
+	if cm.network_active && len(cm.connect_address) == 0 {
 		_topology_tick(cm, now)
 	}
 
@@ -728,7 +741,9 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 
 	// Anchors first: redial last session's block-relay peers (file is
 	// consumed on read).
-	anchors_connect(cm)
+	if len(cm.connect_address) == 0 {
+		anchors_connect(cm)
+	}
 
 	// If --connect was specified, add peer now (event loop is ready).
 	if len(cm.connect_address) > 0 {
@@ -749,7 +764,7 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 			break
 		}
 	}
-	if len(cm.peers) == 0 || (only_anchors && len(cm.peers) > 0 && len(cm.connect_address) == 0) {
+	if len(cm.connect_address) == 0 && (len(cm.peers) == 0 || only_anchors) {
 		conn_manager_discover_peers(cm)
 
 		connected := 0
@@ -768,7 +783,8 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 
 		// Under a proxy, discover_peers dials the seed hostnames directly
 		// (async, already in cm.peers) instead of filling the addr manager.
-		if connected == 0 && len(cm.peers) == 0 && !cm.listening {
+		// Nothing to dial is only fatal if nobody can dial us either.
+		if connected == 0 && len(cm.peers) == 0 && !cm.listening && cm.max_inbound == 0 {
 			log.warn("No peers available. Exiting.")
 			sync.mutex_lock(&cm.event_loop_mu)
 			cm.event_loop = nil
@@ -1021,6 +1037,22 @@ _drain_control_queue :: proc(cm: ^Conn_Manager) {
 			for _, peer in cm.peers {
 				if peer.state == .Active {
 					peer_send_ping(peer)
+				}
+			}
+		case .Announce_Block:
+			// The block was mined and connected by an RPC thread; peers hear
+			// about it from here because sockets belong to this thread. Only
+			// the current tip is worth announcing — a burst of generated
+			// blocks relays each as it is drained, in order.
+			entry, known := cm.chain.block_index.entries[req.hash]
+			if known && .Valid_Chain in entry.status && .Has_Data in entry.status {
+				loc := storage.Block_Location {
+					file_num    = entry.file_num,
+					data_offset = entry.data_offset,
+					data_size   = entry.data_size,
+				}
+				if blk, rerr := storage.block_db_read(&cm.chain.block_db, loc, context.temp_allocator); rerr == .None {
+					_announce_block(&cm.sync_mgr, 0, &blk, req.hash, &cm.peers)
 				}
 			}
 		case .Submit_Block:
@@ -1946,6 +1978,21 @@ _conn_manager_v2_fallback :: proc(cm: ^Conn_Manager, peer: ^Peer) {
 
 // Try to connect a replacement peer when a slot opens.
 _conn_manager_replace_peer :: proc(cm: ^Conn_Manager) {
+	// --connect means that peer and nobody else (Core's -connect): never fall
+	// back to the address manager or DNS — the option is used to talk only to
+	// a trusted node, or on a private network (a custom signet) where public
+	// seeds point at a different chain. Redial it when it drops, at most
+	// every CONNECT_ONLY_RETRY_SECS.
+	if len(cm.connect_address) > 0 {
+		now := time.to_unix_seconds(time.now())
+		if !_conn_manager_already_connected(cm, cm.connect_address) && now - cm.last_connect_retry >= CONNECT_ONLY_RETRY_SECS {
+			cm.last_connect_retry = now
+			if conn_manager_add_peer(cm, cm.connect_address, cm.connect_port, .Manual) == .None {
+				log.infof("Reconnecting to manual peer %s:%d", cm.connect_address, cm.connect_port)
+			}
+		}
+		return
+	}
 	if _count_outbound_peers(cm) >= cm.max_outbound {
 		return
 	}

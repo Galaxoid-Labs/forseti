@@ -1408,6 +1408,8 @@ _bip70_chain_name :: proc(name: string) -> string {
 		return "main"
 	case "testnet3":
 		return "test"
+	case "ecash-signet", "ecash-refsignet":
+		return "signet"
 	}
 	return name // signet, regtest, testnet4 match already
 }
@@ -3525,16 +3527,28 @@ _handle_getnodeaddresses :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 // deterministic harnesses).
 _generate_mutex: sync.Mutex
 
+// Built-in mining: regtest, and signets with the trivial OP_TRUE challenge
+// (no block signature to produce) — a self-contained private test network.
+// Signet's proof-of-work limit needs ~5 million hashes per block on average
+// (regtest: 2), so the regtest default of a million tries would mostly fail.
+_default_max_tries :: proc(srv: ^RPC_Server) -> int {
+	return 1_000_000 if srv.params.name == "regtest" else 400_000_000
+}
+
+_can_generate :: proc(srv: ^RPC_Server) -> bool {
+	return srv.params.name == "regtest" || consensus.signet_is_trivial(srv.params)
+}
+
 _handle_generatetoaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	if srv.params.name != "regtest" {
-		return _make_error(.Internal_Error, "generatetoaddress is regtest-only", srv._current_id)
+	if !_can_generate(srv) {
+		return _make_error(.Internal_Error, "generatetoaddress needs regtest or an OP_TRUE signet (--signetchallenge=51)", srv._current_id)
 	}
 	nblocks, n_ok := _get_int_param(params, 0)
 	addr, addr_ok := _get_string_param(params, 1)
 	if !n_ok || nblocks < 1 || nblocks > 10_000 || !addr_ok {
 		return _make_error(.Invalid_Params, "Usage: generatetoaddress nblocks \"address\" [maxtries]", srv._current_id)
 	}
-	max_tries := 1_000_000
+	max_tries := _default_max_tries(srv)
 	if mt, mt_ok := _get_int_param(params, 2); mt_ok {
 		max_tries = mt
 	}
@@ -3543,6 +3557,14 @@ _handle_generatetoaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 		return _make_error(.Invalid_Params, "Invalid address", srv._current_id)
 	}
 	return _generate_blocks(srv, nblocks, spk, max_tries)
+}
+
+// Relay a block this node just mined. Without it the generate* RPCs built a
+// chain no peer ever heard about (only submitblock announced).
+_announce_generated :: proc(srv: ^RPC_Server, hash: wire.Hash256) {
+	if srv.cm != nil {
+		p2p.conn_manager_control(srv.cm, p2p.Control_Request{action = .Announce_Block, hash = hash})
+	}
 }
 
 // Shared mining loop for generatetoaddress/generatetodescriptor.
@@ -3570,21 +3592,22 @@ _generate_blocks :: proc(srv: ^RPC_Server, nblocks: int, spk: []byte, max_tries:
 			// every BDK-built tx) were wrongly rejected as Non_Final.
 			mempool.mempool_update_tip(srv.mp)
 		}
+		_announce_generated(srv, hash)
 		append(&hashes, json.Value(json.String(_hash_to_hex(hash))))
 	}
 	return _make_result(json.Value(hashes), srv._current_id)
 }
 
 _handle_generatetodescriptor :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	if srv.params.name != "regtest" {
-		return _make_error(.Internal_Error, "generatetodescriptor is regtest-only", srv._current_id)
+	if !_can_generate(srv) {
+		return _make_error(.Internal_Error, "generatetodescriptor needs regtest or an OP_TRUE signet (--signetchallenge=51)", srv._current_id)
 	}
 	nblocks, n_ok := _get_int_param(params, 0)
 	desc_str, d_ok := _get_string_param(params, 1)
 	if !n_ok || nblocks < 1 || nblocks > 10_000 || !d_ok {
 		return _make_error(.Invalid_Params, "Usage: generatetodescriptor nblocks \"descriptor\" [maxtries]", srv._current_id)
 	}
-	max_tries := 1_000_000
+	max_tries := _default_max_tries(srv)
 	if mt, mt_ok := _get_int_param(params, 2); mt_ok {
 		max_tries = mt
 	}
@@ -4058,8 +4081,8 @@ _handle_prioritisetransaction :: proc(srv: ^RPC_Server, params: json.Value) -> R
 // generateblock (regtest): mine one block containing the given txs — raw
 // hex or mempool txids — to an address.
 _handle_generateblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	if srv.params.name != "regtest" {
-		return _make_error(.Internal_Error, "generateblock is regtest-only", srv._current_id)
+	if !_can_generate(srv) {
+		return _make_error(.Internal_Error, "generateblock needs regtest or an OP_TRUE signet (--signetchallenge=51)", srv._current_id)
 	}
 	addr, addr_ok := _get_string_param(params, 0)
 	if !addr_ok {
@@ -4110,13 +4133,17 @@ _handle_generateblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	sync.mutex_lock(&_generate_mutex)
 	defer sync.mutex_unlock(&_generate_mutex)
 
-	hash, merr := chain.mine_block(srv.chain, selected[:], total_fees, spk, 1_000_000)
+	hash, merr := chain.mine_block(srv.chain, selected[:], total_fees, spk, _default_max_tries(srv))
 	if merr != .None {
 		return _make_error(.Internal_Error, fmt.tprintf("mining failed: %v", merr), srv._current_id)
 	}
-	for sel in selected {
-		mempool.mempool_remove(srv.mp, sel.txid)
+	if srv.mp != nil {
+		for sel in selected {
+			mempool.mempool_remove(srv.mp, sel.txid)
+		}
+		mempool.mempool_update_tip(srv.mp)
 	}
+	_announce_generated(srv, hash)
 	obj := make(json.Object, 1, context.temp_allocator)
 	obj["hash"] = json.Value(json.String(_hash_to_hex(hash)))
 	return _make_result(json.Value(obj), srv._current_id)

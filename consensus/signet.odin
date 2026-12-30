@@ -7,62 +7,75 @@ import "../wire"
 // BIP325 signet header bytes that identify the signet commitment.
 SIGNET_HEADER :: [4]byte{0xec, 0xc7, 0xda, 0xa2}
 
-// Scan an OP_RETURN scriptPubKey for a signet commitment push.
-// Returns the solution data (bytes after the signet header), the start position
-// of the push opcode, and the end position (exclusive) of the push data.
-// This allows the caller to strip just the signet section while keeping other pushes.
-_parse_signet_commitment :: proc(spk: []byte) -> (solution: []byte, push_start: int, push_end: int, ok: bool) {
-	if len(spk) < 2 || spk[0] != 0x6a { // OP_RETURN
-		return nil, 0, 0, false
-	}
-
-	pos := 1
-	for pos < len(spk) {
+// Port of Bitcoin Core's FetchAndClearCommitmentSection (signet.cpp), which
+// defines consensus on every signet. Walks the witness-commitment output's
+// script op by op; the FIRST push that starts with the signet header AND
+// carries data after it is the signet section: the data is the solution and
+// only the 4 header bytes stay. The script is rebuilt as Core rebuilds it —
+// every non-empty push re-encoded with the shortest push opcode, every other
+// op (including an empty push) kept as its single opcode byte, and anything
+// after a truncated push dropped — because the rebuilt coinbase is what the
+// signature commits to. When no section is found the script is left as is.
+_signet_fetch_and_clear :: proc(spk: []byte) -> (solution: []byte, replacement: []byte, found: bool) {
+	out := make([dynamic]byte, 0, len(spk) + 8, context.temp_allocator)
+	pos := 0
+	walk: for pos < len(spk) {
 		op := spk[pos]
-		data_start: int
-		data_len: int
-
-		if op >= 0x01 && op <= 0x4b {
-			// Direct push (1-75 bytes)
-			data_len = int(op)
-			data_start = pos + 1
-		} else if op == 0x4c {
-			// OP_PUSHDATA1
-			if pos + 1 >= len(spk) {
-				break
+		pos += 1
+		data: []byte
+		if op <= 0x4e { // a push
+			n := 0
+			switch op {
+			case 0x4c:
+				if len(spk) - pos < 1 { break walk }
+				n = int(spk[pos])
+				pos += 1
+			case 0x4d:
+				if len(spk) - pos < 2 { break walk }
+				n = int(spk[pos]) | int(spk[pos + 1]) << 8
+				pos += 2
+			case 0x4e:
+				if len(spk) - pos < 4 { break walk }
+				n = int(spk[pos]) | int(spk[pos + 1]) << 8 | int(spk[pos + 2]) << 16 | int(spk[pos + 3]) << 24
+				pos += 4
+			case:
+				n = int(op)
 			}
-			data_len = int(spk[pos + 1])
-			data_start = pos + 2
-		} else if op == 0x4d {
-			// OP_PUSHDATA2
-			if pos + 2 >= len(spk) {
-				break
-			}
-			data_len = int(spk[pos + 1]) | (int(spk[pos + 2]) << 8)
-			data_start = pos + 3
-		} else {
-			break // Unknown opcode
+			if n > len(spk) - pos { break walk }
+			data = spk[pos:pos + n]
+			pos += n
 		}
-
-		if data_start + data_len > len(spk) {
-			break
+		if len(data) == 0 {
+			append(&out, op)
+			continue
 		}
-
-		// Check if this push starts with the signet header
-		if data_len >= 4 &&
-		   spk[data_start] == SIGNET_HEADER[0] && spk[data_start + 1] == SIGNET_HEADER[1] &&
-		   spk[data_start + 2] == SIGNET_HEADER[2] && spk[data_start + 3] == SIGNET_HEADER[3] {
-			return spk[data_start + 4 : data_start + data_len], pos, data_start + data_len, true
+		if !found && len(data) > 4 &&
+		   data[0] == SIGNET_HEADER[0] && data[1] == SIGNET_HEADER[1] &&
+		   data[2] == SIGNET_HEADER[2] && data[3] == SIGNET_HEADER[3] {
+			solution = data[4:]
+			data = data[:4]
+			found = true
 		}
-
-		// Advance past this push
-		pos = data_start + data_len
+		switch n := len(data); {
+		case n < 0x4c:
+			append(&out, byte(n))
+		case n <= 0xff:
+			append(&out, 0x4c, byte(n))
+		case n <= 0xffff:
+			append(&out, 0x4d, byte(n), byte(n >> 8))
+		case:
+			append(&out, 0x4e, byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24))
+		}
+		append(&out, ..data)
 	}
-
-	return nil, 0, 0, false
+	if !found {
+		return nil, spk, false
+	}
+	return solution, out[:], true
 }
 
-// BIP325: Validate signet block signature.
+// BIP325: Validate signet block signature (Core's SignetTxs::Create +
+// CheckSignetBlockSolution).
 check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consensus_Error {
 	if len(block.txs) == 0 {
 		return .Bad_Signet_Signature
@@ -70,38 +83,29 @@ check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consens
 
 	coinbase := block.txs[0]
 
-	// 1. Find signet commitment: scan coinbase outputs in reverse
-	commitment_idx := -1
-	solution_data: []byte
-	signet_push_start: int
-	signet_push_end: int
-	for i := len(coinbase.outputs) - 1; i >= 0; i -= 1 {
-		sol, ps, pe, ok := _parse_signet_commitment(coinbase.outputs[i].script_pubkey)
-		if ok {
-			commitment_idx = i
-			solution_data = sol
-			signet_push_start = ps
-			signet_push_end = pe
-			break
-		}
-	}
-
+	// 1. The signet section lives in the witness-commitment output, which is
+	//    therefore required.
+	commitment_idx := witness_commitment_index(block)
 	if commitment_idx < 0 {
 		return .Bad_Signet_Signature
 	}
+	original_spk := coinbase.outputs[commitment_idx].script_pubkey
+	solution_data, stripped_spk, has_solution := _signet_fetch_and_clear(original_spk)
 
-	// 2. Parse solution: scriptSig then witness stack
-	r := wire.reader_init(solution_data)
-
-	// Read scriptSig (CompactSize-prefixed bytes)
-	sol_script_sig, sig_err := wire.read_var_bytes(&r)
-	if sig_err != .None {
-		return .Bad_Signet_Signature
-	}
-
-	// Read witness stack
+	// 2. Parse the solution: scriptSig, then the witness stack — both present,
+	//    nothing after them. No section at all means an empty solution, which
+	//    only a trivial challenge (OP_TRUE) accepts.
+	sol_script_sig: []byte
 	sol_witness: [][]byte
-	if wire.reader_remaining(&r) > 0 {
+	if has_solution {
+		r := wire.reader_init(solution_data)
+
+		sig_err: wire.Wire_Error
+		sol_script_sig, sig_err = wire.read_var_bytes(&r)
+		if sig_err != .None {
+			return .Bad_Signet_Signature
+		}
+
 		witness_count_val, wc_err := wire.read_compact_size(&r)
 		if wc_err != .None {
 			return .Bad_Signet_Signature
@@ -123,22 +127,15 @@ check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consens
 			}
 			sol_witness[i] = item
 		}
+		if wire.reader_remaining(&r) > 0 {
+			return .Bad_Signet_Signature // extraneous data
+		}
 	}
 
 	// 3. Compute signet block_data: raw serialization of header fields
 	//    (version || prev_hash || signet_merkle_root || timestamp)
 	//    Excludes bits and nonce so miners can grind without re-signing.
-
-	// Build stripped scriptPubKey: replace the signet commitment push with just the
-	// 4-byte header (no solution data), keeping the rest of the output (e.g. witness
-	// commitment) intact. This matches Bitcoin Core's FetchAndClearCommitmentSection.
-	original_spk := coinbase.outputs[commitment_idx].script_pubkey
-	signet_header_push := [5]byte{0x04, SIGNET_HEADER[0], SIGNET_HEADER[1], SIGNET_HEADER[2], SIGNET_HEADER[3]}
-	stripped_len := signet_push_start + 5 + (len(original_spk) - signet_push_end)
-	stripped_spk := make([]byte, stripped_len, context.temp_allocator)
-	copy(stripped_spk, original_spk[:signet_push_start])
-	copy(stripped_spk[signet_push_start:], signet_header_push[:])
-	copy(stripped_spk[signet_push_start + 5:], original_spk[signet_push_end:])
+	//    The merkle root is taken over the coinbase with the solution removed.
 
 	// Temporarily swap coinbase output scriptPubKey
 	block.txs[0].outputs[commitment_idx].script_pubkey = stripped_spk
@@ -264,4 +261,98 @@ check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consens
 	}
 
 	return .None
+}
+
+
+// --- Signet network identity ---
+
+// A signet's message-start bytes: the first four bytes of
+// sha256d(serialized challenge script) (BIP325). eCash tags the hash with the
+// string "ecash" first, so an eCash signet can never share a peer network with
+// the Bitcoin signet that uses the same challenge
+// (ecash-com/bitcoin kernel/chainparams.cpp SigNetParams).
+signet_magic :: proc(challenge: []byte, ecash: bool) -> u32 {
+	buf := make([dynamic]byte, 0, len(challenge) + 16, context.temp_allocator)
+	put_compact :: proc(buf: ^[dynamic]byte, n: int) {
+		if n < 0xfd {
+			append(buf, byte(n))
+		} else {
+			append(buf, 0xfd, byte(n), byte(n >> 8))
+		}
+	}
+	if ecash {
+		tag := "ecash"
+		put_compact(&buf, len(tag))
+		append(&buf, tag)
+	}
+	put_compact(&buf, len(challenge))
+	append(&buf, ..challenge)
+	h := crypto.sha256d(buf[:])
+	return u32(h[0]) | u32(h[1]) << 8 | u32(h[2]) << 16 | u32(h[3]) << 24
+}
+
+// eCash Signet — the public test network of the eCash project (published at
+// drivechain.dev/config as "eCash Signet"). It is NOT a fork and does NOT use
+// eCash mainnet's rules: it is a custom Bitcoin signet (own challenge, the
+// standard BIP325 magic derivation, port 38333) whose nodes run stock Bitcoin
+// Core, with BIP300/301 enforced on top by a CUSF enforcer — which is what
+// Forseti's --drivechain=track|enforce implements. In particular there is no
+// replay-protection locktime here: nLockTime 499,999,998 is an ordinary,
+// never-reachable height lock, exactly as on Bitcoin.
+// The chain is young, so no assumevalid: every script is verified.
+ECASH_SIGNET_CHALLENGE :: [22]byte {
+	0x00, 0x14, 0x42, 0x01, 0x6c, 0x7b, 0xe2, 0x9d, 0xcc, 0x0f, 0x97,
+	0x7f, 0x93, 0xe7, 0x0f, 0xb5, 0xac, 0xcc, 0xbb, 0x90, 0xbd, 0x2c,
+}
+ECASH_SIGNET_MAGIC :: u32(0xC3205685) // bytes 85 56 20 c3
+
+ecash_signet_params :: proc() -> Chain_Params {
+	p := SIGNET_PARAMS
+	challenge := ECASH_SIGNET_CHALLENGE
+	set_signet_challenge(&p, challenge[:]) // derives the magic, clears assumevalid + progress anchor
+	p.name = "ecash-signet"
+	return p
+}
+
+// What the eCash reference client (ecash-com/bitcoin master) runs with
+// -signet: Bitcoin signet's genesis and default challenge, eCash mainnet's
+// height-independent rules (replay-protection locktime 499,999,998,
+// OP_DRIVECHAIN 0xb7, repurpose set), an "ecash"-tagged magic and port 38533.
+// No public network uses this; it exists for private test networks of the
+// mainnet rules (combine with --signetchallenge). None of mainnet's
+// height-based fork rules apply (EcashHeight is 0 off mainnet).
+ecash_ref_signet_params :: proc() -> Chain_Params {
+	p := SIGNET_PARAMS
+	p.name = "ecash-refsignet"
+	p.ecash_rules = true
+	p.assumevalid_height = 0
+	p.assumed_chain_tx = 0
+	p.assumed_chain_tx_time = 0
+	p.assumed_tx_rate = 0
+	p.network_magic = signet_magic(p.signet_challenge[:p.signet_challenge_len], true)
+	return p
+}
+
+// A signet whose challenge is the single opcode OP_TRUE needs no block
+// signature: anyone may mine it. Used for private test networks.
+signet_is_trivial :: proc(p: ^Chain_Params) -> bool {
+	return p.signet_challenge_len == 1 && p.signet_challenge[0] == 0x51
+}
+
+// Replace a signet's challenge script (Core's -signetchallenge) and re-derive
+// the magic. A custom signet is a different chain from the default one, so
+// assumevalid and the progress anchor are cleared.
+set_signet_challenge :: proc(p: ^Chain_Params, challenge: []byte) -> bool {
+	if p.signet_challenge_len == 0 || len(challenge) == 0 || len(challenge) > len(p.signet_challenge) {
+		return false
+	}
+	p.signet_challenge = {}
+	copy(p.signet_challenge[:], challenge)
+	p.signet_challenge_len = len(challenge)
+	p.network_magic = signet_magic(challenge, p.ecash_rules)
+	p.assumevalid_height = 0
+	p.assumed_chain_tx = 0
+	p.assumed_chain_tx_time = 0
+	p.assumed_tx_rate = 0
+	return true
 }

@@ -4,6 +4,7 @@ import crypto "../crypto"
 import "../wire"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:log"
 import "core:testing"
 
 // --- Helpers ---
@@ -1002,4 +1003,153 @@ test_ecash_tx_rules :: proc(t: ^testing.T) {
 	other := first
 	other[0] ~= 1
 	testing.expect(t, !is_ecash_repurpose_tx(&ECASH_PARAMS, other), "unlisted txid")
+}
+
+// Signet magic derivation: reproduces Bitcoin signet's well-known magic, and
+// the eCash-tagged value for the same challenge (computed independently:
+// sha256d("\x05ecash" || compactsize || challenge)[:4] = b3 9e 00 26).
+@(test)
+test_ecash_signet_identity :: proc(t: ^testing.T) {
+	btc := &SIGNET_PARAMS
+	ch := btc.signet_challenge[:btc.signet_challenge_len]
+	testing.expect_value(t, signet_magic(ch, false), u32(0x40CF030A))
+	testing.expect_value(t, signet_magic(ch, false), btc.network_magic)
+	testing.expect_value(t, signet_magic(ch, true), u32(0x26009EB3))
+
+	// The public eCash Signet: published magic 85 56 20 c3 from the published
+	// challenge, by the plain BIP325 derivation; Bitcoin rules, no eCash flag.
+	live := ecash_signet_params()
+	live_ch := ECASH_SIGNET_CHALLENGE
+	testing.expect_value(t, live.network_magic, ECASH_SIGNET_MAGIC)
+	testing.expect_value(t, signet_magic(live_ch[:], false), ECASH_SIGNET_MAGIC)
+	testing.expect_value(t, live.signet_challenge_len, 22)
+	testing.expect(t, live.genesis_hash == btc.genesis_hash, "signet genesis")
+	testing.expect(t, !live.ecash_rules, "no eCash mainnet rules on the public signet")
+	testing.expect(t, .Ecash not_in get_script_flags(1, &live), "no eCash script flag")
+	testing.expect_value(t, live.assumevalid_height, 0)
+	replay := wire.Tx{version = 2, inputs = []wire.Tx_In{{sequence = 0}}, locktime = ECASH_REPLAY_LOCKTIME}
+	testing.expect(t, !is_tx_final(&replay, 6000, 1_800_000_000, live.ecash_rules), "the mainnet replay locktime is NOT final on the signet")
+	main_net := &ECASH_PARAMS
+	testing.expect(t, is_tx_final(&replay, 990_000, 1_800_000_000, main_net.ecash_rules), "but it is on eCash mainnet")
+
+	p := ecash_ref_signet_params()
+	testing.expect_value(t, p.network_magic, u32(0x26009EB3))
+	testing.expect(t, p.genesis_hash == btc.genesis_hash, "same genesis as Bitcoin signet")
+	testing.expect(t, p.ecash_rules, "height-independent eCash rules apply")
+	testing.expect(t, p.ecash_height == 0 && p.ecash_asert_height == 0 && p.ecash_maturity_height == 0, "no mainnet fork heights")
+	testing.expect_value(t, p.assumevalid_height, 0)
+	testing.expect_value(t, coinbase_maturity(&p, 5_000_000), 100)
+	testing.expect_value(t, retarget_interval_at(&p, 5_000_000), 2016)
+	testing.expect(t, .Ecash in get_script_flags(1, &p), "eCash script flag")
+
+	// Custom challenge (OP_TRUE): new magic on both flavours, assumevalid cleared.
+	custom := []byte{0x51}
+	testing.expect(t, set_signet_challenge(&p, custom), "custom challenge accepted")
+	testing.expect_value(t, p.signet_challenge_len, 1)
+	testing.expect_value(t, p.network_magic, signet_magic(custom, true))
+	q := SIGNET_PARAMS
+	testing.expect(t, set_signet_challenge(&q, custom), "custom Bitcoin signet")
+	testing.expect(t, q.network_magic != p.network_magic && q.network_magic != SIGNET_PARAMS.network_magic, "three distinct networks")
+	testing.expect_value(t, q.assumevalid_height, 0)
+	// Not a signet → refused; oversized → refused.
+	m := MAINNET_PARAMS
+	testing.expect(t, !set_signet_challenge(&m, custom), "mainnet has no challenge")
+	big := make([]byte, 129, context.temp_allocator)
+	testing.expect(t, !set_signet_challenge(&p, big), "challenge too long")
+}
+
+// Signet commitment parsing, against Core's FetchAndClearCommitmentSection.
+@(test)
+test_signet_fetch_and_clear :: proc(t: ^testing.T) {
+	eq :: proc(a, b: []byte) -> bool {
+		if len(a) != len(b) { return false }
+		for x, i in a { if x != b[i] { return false } }
+		return true
+	}
+	wc := make([dynamic]byte, context.temp_allocator) // OP_RETURN push36 aa21a9ed + 32 zero bytes
+	append(&wc, 0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed)
+	for _ in 0 ..< 32 { append(&wc, 0) }
+
+	// No signet section: unchanged, not found.
+	sol, rep, found := _signet_fetch_and_clear(wc[:])
+	testing.expect(t, !found && eq(rep, wc[:]) && sol == nil, "no section")
+
+	// Header + 2 solution bytes: solution extracted, push shrinks to the header.
+	a := make([dynamic]byte, context.temp_allocator)
+	append(&a, ..wc[:]); append(&a, 0x06, 0xec, 0xc7, 0xda, 0xa2, 0x00, 0x00)
+	sol, rep, found = _signet_fetch_and_clear(a[:])
+	want := make([dynamic]byte, context.temp_allocator)
+	append(&want, ..wc[:]); append(&want, 0x04, 0xec, 0xc7, 0xda, 0xa2)
+	testing.expect(t, found && eq(sol, []byte{0, 0}) && eq(rep, want[:]), "section stripped")
+
+	// The header alone (no data after it) is NOT a signet section.
+	b := make([dynamic]byte, context.temp_allocator)
+	append(&b, ..wc[:]); append(&b, 0x04, 0xec, 0xc7, 0xda, 0xa2)
+	_, rep, found = _signet_fetch_and_clear(b[:])
+	testing.expect(t, !found && eq(rep, b[:]), "bare header does not count")
+
+	// Only the first section counts; a second one stays whole.
+	c := make([dynamic]byte, context.temp_allocator)
+	append(&c, ..a[:]); append(&c, 0x05, 0xec, 0xc7, 0xda, 0xa2, 0x77)
+	sol, rep, found = _signet_fetch_and_clear(c[:])
+	want2 := make([dynamic]byte, context.temp_allocator)
+	append(&want2, ..want[:]); append(&want2, 0x05, 0xec, 0xc7, 0xda, 0xa2, 0x77)
+	testing.expect(t, found && eq(sol, []byte{0, 0}) && eq(rep, want2[:]), "first section only")
+
+	// Rebuilt the way Core rebuilds it: a PUSHDATA1 push is re-encoded as a
+	// direct push, an empty push keeps only its opcode, non-push ops pass
+	// through, and bytes after a truncated push are dropped.
+	d := []byte{0x6a, 0x4c, 0x06, 0xec, 0xc7, 0xda, 0xa2, 0xaa, 0xbb, 0x4c, 0x02, 0x11, 0x22, 0x4c, 0x00, 0x00, 0x51, 0x05, 0x01}
+	sol, rep, found = _signet_fetch_and_clear(d)
+	testing.expect(t, found && eq(sol, []byte{0xaa, 0xbb}), "PUSHDATA1 section")
+	testing.expect(t, eq(rep, []byte{0x6a, 0x04, 0xec, 0xc7, 0xda, 0xa2, 0x02, 0x11, 0x22, 0x4c, 0x00, 0x51}), "Core's re-encoding")
+}
+
+// Block-level signet rule for blocks WITHOUT a signet section: valid only when
+// the challenge accepts an empty solution (OP_TRUE), and only with a witness
+// commitment output to carry it. Core allows this; Forseti used to reject it.
+@(test)
+test_signet_block_without_solution :: proc(t: ^testing.T) {
+	context.logger = log.nil_logger()
+	crypto.init_secp256k1()
+	defer crypto.destroy_secp256k1()
+
+	wc := make([]byte, 38, context.temp_allocator)
+	copy(wc, []byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed})
+	cb := wire.Tx {
+		version = 2,
+		inputs  = []wire.Tx_In{{previous_output = {index = 0xffffffff}, script_sig = []byte{0x51, 0x00}, sequence = 0xffffffff}},
+		outputs = []wire.Tx_Out{{value = 50, script_pubkey = []byte{0x51}}, {value = 0, script_pubkey = wc}},
+	}
+	block := wire.Block{header = {version = 0x20000000, timestamp = 1_700_000_000}, txs = []wire.Tx{cb}}
+
+	trivial := ecash_ref_signet_params()
+	testing.expect(t, set_signet_challenge(&trivial, []byte{0x51}), "OP_TRUE challenge")
+	testing.expect(t, signet_is_trivial(&trivial), "trivial")
+	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.None)
+
+	// The default challenge (a 1-of-2 multisig) is not satisfied by nothing.
+	signed := ecash_ref_signet_params()
+	testing.expect(t, !signet_is_trivial(&signed), "default challenge needs signatures")
+	testing.expect_value(t, check_signet_block(&block, &signed), Consensus_Error.Bad_Signet_Signature)
+
+	// A section holding an explicit empty solution (empty scriptSig, empty stack) is the same thing.
+	wc2 := make([dynamic]byte, context.temp_allocator)
+	append(&wc2, ..wc); append(&wc2, 0x06, 0xec, 0xc7, 0xda, 0xa2, 0x00, 0x00)
+	cb.outputs[1].script_pubkey = wc2[:]
+	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.None)
+	// scriptSig only, witness stack missing → unparseable. Trailing bytes → invalid.
+	wc3 := make([dynamic]byte, context.temp_allocator)
+	append(&wc3, ..wc); append(&wc3, 0x05, 0xec, 0xc7, 0xda, 0xa2, 0x00)
+	cb.outputs[1].script_pubkey = wc3[:]
+	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.Bad_Signet_Signature)
+	wc4 := make([dynamic]byte, context.temp_allocator)
+	append(&wc4, ..wc); append(&wc4, 0x07, 0xec, 0xc7, 0xda, 0xa2, 0x00, 0x00, 0x99)
+	cb.outputs[1].script_pubkey = wc4[:]
+	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.Bad_Signet_Signature)
+
+	// No witness commitment output at all → invalid even for OP_TRUE.
+	cb.outputs = cb.outputs[:1]
+	block.txs[0] = cb
+	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.Bad_Signet_Signature)
 }

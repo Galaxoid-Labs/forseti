@@ -41,7 +41,8 @@ testnet3. 378 tests across 13 packages.
 - **eCash (ECX)** — `--network=ecash` follows the eCash hard fork of Bitcoin
   (its own peer network, fork difficulty reset, ASERT, and the rest of that
   chain's rules). Header chain verified live; full block validation past the
-  fork is not yet verified — see `docs/plans/ecash-network.md`
+  fork is not yet verified. `--network=ecash-signet` follows the public eCash
+  Signet (fully validated). See `docs/plans/ecash-network.md`
 - **Dashboards** — instant-start GUI window (raylib), SSH-friendly TUI
   (ncurses), and a standalone remote client (`forseti-gui`)
 - **First-run setup wizard** (`--wizard`) — a `menuconfig`-style ncurses flow

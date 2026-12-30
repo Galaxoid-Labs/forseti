@@ -152,7 +152,8 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, or `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir — see `docs/plans/ecash-network.md`) | `regtest` |
+| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir), `ecash-signet` (the public eCash Signet — a custom Bitcoin signet, P2P 38333, RPC 38332) or `ecash-refsignet` (private networks of eCash mainnet rules) — see `docs/plans/ecash-network.md` | `regtest` |
+| `--signetchallenge=<hex>` | Custom signet challenge script for the signet networks. No seeds: `--connect` the nodes. `51` (OP_TRUE) needs no block signatures and enables the `generate*` RPCs | network default |
 | `--wizard` | Interactive first-run setup: write a `forseti.conf`, then exit (see above) | — |
 | `--daemon` | Run in the background: fork, detach from the terminal, log to `<datadir>/debug.log`. Prints the PID and exits. Mutually exclusive with `--gui`/`--tui` | foreground |
 | `--gui` | GUI dashboard window (raylib; node stays headless without it) | headless |
@@ -165,7 +166,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--rpcbind=<addr>` | Bind RPC to an address (e.g. `0.0.0.0` for a trusted LAN); non-loopback requires `--rpcallowip` | `127.0.0.1` |
 | `--rpcallowip=<ip[/nn]>` | Allow RPC from an IPv4 address/CIDR, repeatable (loopback always allowed) | — |
 | `--server=<0\|1>` | Enable/disable RPC server | `1` |
-| `--connect=<ip:port>` | Connect to a specific peer | DNS discovery |
+| `--connect=<ip:port>` | Connect to this peer ONLY (no DNS seeds, no other outbound; redialed if it drops; inbound off) | DNS discovery |
 | `--p2p-port=<port>` | P2P listen port | Network default |
 | `--no-p2p` | Disable P2P (RPC-only mode) | `false` |
 | `--maxconnections=<N>` | Total peer connections (8 outbound + N-9 inbound) | `125` |

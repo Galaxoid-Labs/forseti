@@ -92,7 +92,8 @@ Filter_Index_Flag :: distinct bool
 // --flag=value). Field order is the --help order; the usage tags ARE the
 // help text, so parse behavior and documentation cannot drift apart.
 CLI_Config :: struct {
-	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, or ecash (the ECX fork of Bitcoin; use a separate datadir) (default: regtest)."`,
+	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, ecash (the ECX fork of Bitcoin; use a separate datadir), ecash-signet (the public eCash Signet: a custom Bitcoin signet, pair with --drivechain), or ecash-refsignet (private nets of eCash mainnet rules) (default: regtest)."`,
+	signet_challenge: string `args:"name=signetchallenge" usage:"Signet challenge script (hex) for a custom signet; for --network=signet, ecash-signet or ecash-refsignet. Custom signets have no seeds: use --connect."`,
 	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data)."`,
 
 	// RPC
@@ -313,6 +314,11 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 		}
 	}
 
+	if "signetchallenge" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "signetchallenge"); found {
+			cfg.signet_challenge = strings.clone(val)
+		}
+	}
 	if "connect" not_in cli_seen {
 		if val, found := _ini_get(&m, cfg.network, "connect"); found {
 			cfg.connect = strings.clone(val)
@@ -677,6 +683,12 @@ _select_params :: proc(network: string) -> (params: ^consensus.Chain_Params, rpc
 	case "signet":
 		params^ = consensus.SIGNET_PARAMS
 		return params, 38332, true
+	case "ecash-signet":
+		params^ = consensus.ecash_signet_params()
+		return params, 38332, true
+	case "ecash-refsignet":
+		params^ = consensus.ecash_ref_signet_params()
+		return params, 38532, true
 	case "regtest":
 		params^ = consensus.REGTEST_PARAMS
 		return params, 18443, true
@@ -685,6 +697,15 @@ _select_params :: proc(network: string) -> (params: ^consensus.Chain_Params, rpc
 	log.errorf("Unknown network: %s", network)
 	free(params)
 	return nil, 0, false
+}
+
+_hex_nibble :: proc(c: u8) -> int {
+	switch c {
+	case '0' ..= '9': return int(c - '0')
+	case 'a' ..= 'f': return int(c - 'a') + 10
+	case 'A' ..= 'F': return int(c - 'A') + 10
+	}
+	return -1
 }
 
 // Parse "ip:port" into address and port components.
@@ -855,14 +876,19 @@ main :: proc() {
 	// with the network it is started on.
 	{
 		marker_path := fmt.tprintf("%s/network", cfg.data_dir)
+		// A custom signet is its own chain: the challenge is part of the identity.
+		network_id := cfg.network
+		if cfg.signet_challenge != "" {
+			network_id = fmt.tprintf("%s:%s", cfg.network, strings.to_lower(cfg.signet_challenge, context.temp_allocator))
+		}
 		if existing, rerr := os.read_entire_file(marker_path, context.temp_allocator); rerr == nil {
 			recorded := strings.trim_space(string(existing))
-			if recorded != "" && recorded != cfg.network {
-				fmt.eprintfln("Error: datadir %s belongs to network '%s', not '%s'. Use a separate --datadir for each network.", cfg.data_dir, recorded, cfg.network)
+			if recorded != "" && recorded != network_id {
+				fmt.eprintfln("Error: datadir %s belongs to network '%s', not '%s'. Use a separate --datadir for each network.", cfg.data_dir, recorded, network_id)
 				return
 			}
 		} else {
-			_ = os.write_entire_file(marker_path, transmute([]byte)cfg.network)
+			_ = os.write_entire_file(marker_path, transmute([]byte)network_id)
 		}
 	}
 
@@ -997,6 +1023,26 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	if !params_ok {
 		return
 	}
+	if cfg.signet_challenge != "" {
+		hex := cfg.signet_challenge
+		challenge := make([]byte, len(hex) / 2, context.temp_allocator)
+		hex_ok := len(hex) % 2 == 0 && len(hex) > 0
+		for i := 0; hex_ok && i < len(challenge); i += 1 {
+			hi, lo := _hex_nibble(hex[2 * i]), _hex_nibble(hex[2 * i + 1])
+			hex_ok = hi >= 0 && lo >= 0
+			challenge[i] = u8(hi << 4 | lo)
+		}
+		if params.signet_challenge_len == 0 {
+			log.error("--signetchallenge only applies to the signet networks")
+			return
+		}
+		if !hex_ok || !consensus.set_signet_challenge(params, challenge) {
+			log.error("--signetchallenge must be a hex script of 1..128 bytes")
+			return
+		}
+		log.infof("Custom signet challenge (%d bytes); no DNS seeds — use --connect", len(challenge))
+	}
+	log.infof("Network magic: %02x %02x %02x %02x", u8(params.network_magic), u8(params.network_magic >> 8), u8(params.network_magic >> 16), u8(params.network_magic >> 24))
 
 	rpc_port := default_rpc_port
 	if cfg.rpc_port != 0 {

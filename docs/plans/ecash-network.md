@@ -65,6 +65,74 @@ Notes:
   The reference client contains no M1–M6 / escrow / withdrawal rules;
   `--drivechain` remains a separate, optional overlay.
 
+## eCash Signet — `--network=ecash-signet`
+
+```
+./forseti --network=ecash-signet --datadir=~/ecash-signet
+```
+
+The project's public test network ("eCash Signet" at `drivechain.dev/config`).
+**It does not use eCash mainnet's rules.** It is a custom Bitcoin signet whose
+nodes run stock Bitcoin Core (30.2 at the time of writing); BIP300/301 is
+enforced on top by a separate CUSF enforcer.
+
+| | eCash Signet | eCash mainnet |
+|---|---|---|
+| Consensus | Bitcoin signet rules (BIP325) | the fork rules above |
+| Challenge | `001442016c7be29dcc0f977f93e70fb5acccbb90bd2c` | — |
+| Magic | `85 56 20 c3` (plain BIP325 derivation) | `ec a5 dc b7` |
+| P2P / RPC port | 38333 / 38332 | 8533 / 8532 |
+| Seed | `node.signet.drivechain.info` | five DNS seeds |
+| **Replay-protection locktime** | **none** — `nLockTime = 499,999,998` is an ordinary height lock that can never be mined | `499,999,998` is always final |
+| `0xb7` in a script | OP_NOP8 (Bitcoin) | OP_DRIVECHAIN |
+
+The replay locktime differs between every eCash network, so never carry it
+from one to another:
+
+| Network | Value |
+|---|---|
+| eCash mainnet (`master`, `mainnet-bridge`) | 499,999,998 (`LOCKTIME_THRESHOLD - 2`) |
+| alphanet / betanet (pre-launch test forks, not supported by Forseti) | 499,999,999 (`LOCKTIME_THRESHOLD - 1`) |
+| eCash Signet | none (nothing to replay against — it is not a fork) |
+
+Verified live: a fresh node synced and fully validated the whole chain (5,410
+blocks, 42,105 transactions, every script, every block signature) with no
+rejects; block hashes match the project's explorer.
+
+**Drivechain tracking does NOT work on this network yet.** The chain carries
+sidechain proposals, acks, BMM commitments and escrow outputs, but
+`--drivechain=track|enforce` recognises none of them (`listsidechains` is
+empty; eight sidechains were proposed). The enforcer
+(`LayerTwo-Labs/bip300301_enforcer`) has moved on from what `drivechain/`
+implements: M1 is `slot, version(1 byte), title length, title, description,
+hashID1, hashID2`; the M2 tag is `d6 e1 c5 df`; M4 has tagged encodings; and
+the escrow opcode on this signet changed from `0xb4` to `0xb7` around block
+5,245. Forseti follows the chain exactly as the network's own Bitcoin Core
+nodes do — without the drivechain overlay.
+
+### Private networks
+
+- `--signetchallenge=<hex>` (with `signet`, `ecash-signet` or
+  `ecash-refsignet`) selects a custom signet; the magic is derived from the
+  challenge, there are no seeds (`--connect` the nodes to each other), and the
+  datadir records the challenge.
+- `--network=ecash-refsignet` is what the eCash reference client runs with
+  `-signet`: eCash mainnet's height-independent rules (replay locktime
+  499,999,998, OP_DRIVECHAIN `0xb7`, repurpose set) on a signet, with an
+  `"ecash"`-tagged magic and ports 38533 / 38532. No public network uses it.
+- With the challenge `51` (OP_TRUE) no block signature is needed, and the
+  `generatetoaddress` / `generatetodescriptor` / `generateblock` RPCs work, so
+  two commands give a private network of the mainnet rules:
+
+  ```
+  ./forseti --network=ecash-refsignet --signetchallenge=51 --datadir=a
+  ./forseti --network=ecash-refsignet --signetchallenge=51 --datadir=b --rpcport=38542 --connect=127.0.0.1:38533
+  ```
+
+  Verified this way: a mined block containing a transaction with the replay
+  locktime and a spend of a 4-byte OP_DRIVECHAIN output was accepted by both
+  nodes — the first run of those rules through real block validation.
+
 ## Verification
 
 - **ASERT**: the reference's own unit vectors (`pow_tests.cpp`

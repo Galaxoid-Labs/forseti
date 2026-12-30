@@ -66,7 +66,12 @@ ECASH_SEEDS :: [5]string{
 	"seed.ecash.eu.com",
 }
 
+// The public eCash Signet has one published node (drivechain.dev/config).
+ECASH_SIGNET_SEEDS :: [1]string{"node.signet.drivechain.info"}
+
 DEFAULT_PORT_ECASH    :: 8533
+DEFAULT_PORT_ECASH_SIGNET :: 38533
+CONNECT_ONLY_RETRY_SECS :: 10 // redial interval for a dropped --connect peer
 DEFAULT_PORT_MAINNET  :: 8333
 DEFAULT_PORT_TESTNET3 :: 18333
 DEFAULT_PORT_TESTNET4 :: 48333
