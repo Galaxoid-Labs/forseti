@@ -1739,6 +1739,42 @@ test_utxo_stats_coinbase_overwrite :: proc(t: ^testing.T) {
 
 // --- transaction index ---
 
+// --txindex switched on for a datadir synced from peers: the genesis block
+// was never downloaded, so it has no block-file record. Catch-up must skip it
+// instead of refusing to build the index.
+@(test)
+test_tx_index_catchup_without_genesis_data :: proc(t: ^testing.T) {
+	dir := make_test_dir("txindex_nogen")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	prev_hash := HASH_ZERO
+	cb2: Hash256
+	for i in 0 ..< 4 {
+		block := make_chain_block(i, prev_hash, &params)
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&block.header)
+		if i == 2 { cb2 = wire.tx_id(&block.txs[0]) }
+	}
+	genesis := cs.block_index.entries[cs.active_chain[0]]
+	genesis.status -= {.Has_Data}
+
+	tdb := new(storage.Tx_Index_DB)
+	tdb_result, tdb_err := storage.tx_index_db_open(dir)
+	testing.expect_value(t, tdb_err, storage.Storage_Error.None)
+	tdb^ = tdb_result
+	cs.tx_index = tdb
+	testing.expect(t, tx_index_catchup(&cs), "catch-up succeeds without genesis block data")
+	_, _, h, found := tx_index_lookup(&cs, cb2)
+	testing.expect(t, found, "later blocks are indexed")
+	testing.expect_value(t, h, 2)
+}
+
 @(test)
 test_tx_index :: proc(t: ^testing.T) {
 	dir := make_test_dir("txindex")

@@ -68,6 +68,12 @@ tx_index_catchup :: proc(cs: ^Chain_State) -> bool {
 	for h in start ..= tip_height {
 		entry, found := cs.block_index.entries[cs.active_chain[h]]
 		if !found || .Has_Data not_in entry.status {
+			// Genesis is not in the block files when it was never downloaded
+			// (a datadir synced from peers), and its coinbase is not a
+			// retrievable transaction on Core either — nothing to index.
+			if h == 0 {
+				continue
+			}
 			log.errorf("txindex: block %d unavailable (pruned?) — cannot build index", h)
 			return false
 		}
