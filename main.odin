@@ -136,12 +136,12 @@ CLI_Config :: struct {
 	limit_ancestor_size_kb:   int          `args:"name=limitancestorsize" usage:"Max ancestor chain size in kvB (default: 101)."`,
 	limit_descendant_count:   int          `args:"name=limitdescendantcount" usage:"Max unconfirmed descendant count (default: 25)."`,
 	limit_descendant_size_kb: int          `args:"name=limitdescendantsize" usage:"Max descendant chain size in kvB (default: 101)."`,
-	min_relay_tx_fee:         Fee_Rate_Btc `args:"name=minrelaytxfee" usage:"Minimum relay fee rate in BTC/kvB (default: 0.00001000)."`,
-	incremental_relay_fee:    Fee_Rate_Btc `args:"name=incrementalrelayfee" usage:"Fee rate increment for RBF in BTC/kvB (default: 0.00001000)."`,
+	min_relay_tx_fee:         Fee_Rate_Btc `args:"name=minrelaytxfee" usage:"Minimum relay fee rate in BTC/kvB (default: 0.00001000; eCash network 0.00000100)."`,
+	incremental_relay_fee:    Fee_Rate_Btc `args:"name=incrementalrelayfee" usage:"Fee rate increment for RBF in BTC/kvB (default: 0.00001000; eCash network 0.00000100)."`,
 	dust_relay_fee:           Fee_Rate_Btc `args:"name=dustrelayfee" usage:"Dust threshold fee rate in BTC/kvB (default: 0.00003000)."`,
 	datacarrier:              bool         `args:"name=datacarrier" usage:"Allow OP_RETURN outputs (default: 1)."`,
-	datacarrier_size:         int          `args:"name=datacarriersize" usage:"Max OP_RETURN script size (default: 83)."`,
-	datacarrier_count:        int          `args:"name=datacarriercount" usage:"Max OP_RETURN outputs per tx (default: 1 = pre-v30 single; raise to allow multiple)."`,
+	datacarrier_size:         int          `args:"name=datacarriersize" usage:"Max OP_RETURN script size (default: 83; eCash network 100000)."`,
+	datacarrier_count:        int          `args:"name=datacarriercount" usage:"Max OP_RETURN outputs per tx (default: 1 = pre-v30 single; raise to allow multiple; eCash network unlimited)."`,
 	permit_bare_multisig:     bool         `args:"name=permitbaremultisig" usage:"Allow bare multisig outputs (default: 1)."`,
 	blocks_only:              bool         `args:"name=blocksonly" usage:"Disable tx relay, only sync blocks (default: 0)."`,
 	persist_mempool:          bool         `args:"name=persistmempool" usage:"Save/load mempool on shutdown/startup (default: 1)."`,
@@ -198,6 +198,20 @@ _custom_flag_setter :: proc(
 }
 
 // Parse the command line. Prints usage and exits on --help or bad input.
+// Relay-policy settings left unset on the command line and in the config file.
+// Bitcoin networks keep Forseti's conservative policy (pre-v30 Core: 1 sat/vB
+// minimum, one OP_RETURN of at most 83 bytes). The eCash node is Bitcoin Core
+// with its stock policy, so on --network=ecash ONLY the defaults are Core's
+// (0.1 sat/vB, OP_RETURN up to 100,000 bytes, any number of them) — a drop-in
+// node has to relay what its peers relay.
+_resolve_relay_defaults :: proc(cfg: ^CLI_Config) {
+	ecash := cfg.network == "ecash"
+	if cfg.min_relay_tx_fee < 0 { cfg.min_relay_tx_fee = ecash ? 100 : 1000 }
+	if cfg.incremental_relay_fee < 0 { cfg.incremental_relay_fee = ecash ? 100 : 1000 }
+	if cfg.datacarrier_size < 0 { cfg.datacarrier_size = ecash ? 100_000 : 83 }
+	if cfg.datacarrier_count < 0 { cfg.datacarrier_count = ecash ? max(int) : 1 }
+}
+
 // cli_seen records which flag names appeared, so the config file only fills
 // in what the CLI left unset (CLI > config file > defaults).
 _parse_cli :: proc() -> (cfg: CLI_Config, cli_seen: map[string]bool) {
@@ -214,12 +228,13 @@ _parse_cli :: proc() -> (cfg: CLI_Config, cli_seen: map[string]bool) {
 		limit_ancestor_size_kb   = 101,
 		limit_descendant_count   = 25,
 		limit_descendant_size_kb = 101,
-		min_relay_tx_fee         = 1000,
-		incremental_relay_fee    = 1000,
+		// -1 = not set: resolved by _resolve_relay_defaults once the network is known.
+		min_relay_tx_fee         = -1,
+		incremental_relay_fee    = -1,
 		dust_relay_fee           = 3000,
 		datacarrier              = true,
-		datacarrier_size         = 83,
-		datacarrier_count        = 1,
+		datacarrier_size         = -1,
+		datacarrier_count        = -1,
 		permit_bare_multisig     = true,
 		persist_mempool          = true,
 		server                   = true,
@@ -785,6 +800,7 @@ main :: proc() {
 
 	// Load config file (CLI flags take precedence).
 	_load_config_file(fmt.tprintf("%s/forseti.conf", cfg.data_dir), &cfg, cli_seen)
+	_resolve_relay_defaults(&cfg)
 
 	if cfg.gui && cfg.tui {
 		fmt.eprintln("Error: --gui and --tui are mutually exclusive")

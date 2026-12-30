@@ -94,6 +94,10 @@
 # mempoolfullrbf = 1
 # blocksonly = 0              # disable tx relay, only sync blocks
 # persistmempool = 1
+# Relay policy. The values shown are the defaults on Bitcoin networks. On
+# network = ecash the defaults are Bitcoin Core's, which the eCash node uses:
+# minrelaytxfee/incrementalrelayfee 0.00000100, datacarriersize 100000 and no
+# limit on the number of OP_RETURN outputs.
 # minrelaytxfee = 0.00001000
 # incrementalrelayfee = 0.00001000
 # dustrelayfee = 0.00003000

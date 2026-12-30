@@ -776,9 +776,15 @@ _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 	// Named parameters → the positional array the handlers read.
 	req := req
 	if positional, perr := _positional_params(req.method, req.params); perr != "" {
-		return _make_error(.Invalid_Params, perr, srv._current_id)
+		return _make_error(.Invalid_Parameter, perr, srv._current_id)
 	} else {
 		req.params = positional
+	}
+
+	// Core checks the number and JSON types of the arguments before the
+	// method runs.
+	if code, message, args_ok := _check_args(req.method, req.params); !args_ok {
+		return _make_error(code, message, srv._current_id)
 	}
 
 	switch req.method {

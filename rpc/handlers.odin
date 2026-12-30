@@ -82,7 +82,7 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 	// Difficulty, time, and cumulative work from tip block
 	tip_entry, tip_found := srv.chain.block_index.entries[tip_hash]
 	if tip_found {
-		obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(tip_entry.bits)))
+		obj["difficulty"] = _double(consensus.get_difficulty(tip_entry.bits))
 		obj["time"] = json.Value(json.Integer(i64(tip_entry.timestamp)))
 		obj["mediantime"] = json.Value(json.Integer(i64(_get_median_time(srv, tip_entry))))
 		obj["chainwork"] = json.Value(json.String(_bytes_to_hex(tip_entry.chain_work[:])))
@@ -91,7 +91,7 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 		obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", tip_entry.bits)))
 		obj["target"] = json.Value(json.String(_bytes_to_hex(tip_target[:])))
 	} else {
-		obj["difficulty"] = json.Value(json.Float(0.0))
+		obj["difficulty"] = _double(0.0)
 		obj["time"] = json.Value(json.Integer(0))
 		obj["mediantime"] = json.Value(json.Integer(0))
 		zero_work: [32]byte
@@ -99,12 +99,8 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 	}
 	obj["size_on_disk"] = json.Value(json.Integer(chain.disk_usage(srv.chain)))
 
-	// Verification progress: blocks / headers (0.0 to 1.0)
-	if header_height > 0 {
-		obj["verificationprogress"] = json.Value(json.Float(chain.verification_progress(srv.chain, time.to_unix_seconds(time.now()))))
-	} else {
-		obj["verificationprogress"] = json.Value(json.Float(0.0))
-	}
+	// Core's GuessVerificationProgress (transactions connected / estimated total).
+	obj["verificationprogress"] = _double(chain.guess_verification_progress(srv.chain, tip_found ? tip_entry : nil, time.to_unix_seconds(time.now())))
 
 	// Initial block download: consider IBD if headers are significantly ahead of blocks
 	obj["initialblockdownload"] = json.Value(json.Boolean(header_height - height > 24))
@@ -116,16 +112,6 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
 	}
 	obj["warnings"] = json.Value(make(json.Array, 0, context.temp_allocator)) // an array since Core v28
-
-	// Softforks (Bitcoin Core format)
-	softforks := make(json.Object, 6, context.temp_allocator)
-	softforks["bip34"] = json.Value(_make_buried_softfork(srv.params.bip34_height, height))
-	softforks["bip66"] = json.Value(_make_buried_softfork(srv.params.bip66_height, height))
-	softforks["bip65"] = json.Value(_make_buried_softfork(srv.params.bip65_height, height))
-	softforks["csv"] = json.Value(_make_buried_softfork(srv.params.csv_height, height))
-	softforks["segwit"] = json.Value(_make_buried_softfork(srv.params.segwit_height, height))
-	softforks["taproot"] = json.Value(_make_buried_softfork(srv.params.taproot_height, height))
-	obj["softforks"] = json.Value(softforks)
 
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -290,7 +276,7 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
 	blk_target := consensus.bits_to_target(entry.bits)
 	obj["target"] = json.Value(json.String(_bytes_to_hex(blk_target[:])))
-	obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
+	obj["difficulty"] = _double(consensus.get_difficulty(entry.bits))
 	obj["chainwork"] = json.Value(json.String(_bytes_to_hex(entry.chain_work[:])))
 	obj["nTx"] = json.Value(json.Integer(len(block.txs)))
 
@@ -841,19 +827,8 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_result(json.Value(obj), srv._current_id)
 	}
 
-	// Fast path ("none" only): rolling stats maintained by the coins cache.
-	// Instant, but cannot say how many transactions the outputs belong to.
-	if !want_hash && !want_muhash && srv.chain.coins.stats_valid {
-		tip_hash, height := chain.chain_tip(srv.chain)
-		obj := make(json.Object, 8, context.temp_allocator)
-		obj["height"] = json.Value(json.Integer(height))
-		obj["bestblock"] = json.Value(json.String(_hash_to_hex(tip_hash)))
-		obj["txouts"] = json.Value(json.Integer(srv.chain.coins.stat_count))
-		obj["total_amount"] = json.Value(json.Float(_satoshi_to_btc(srv.chain.coins.stat_amount)))
-		obj["disk_size"] = json.Value(json.Integer(srv.chain.coins.stat_count * 100))
-		return _make_result(json.Value(obj), srv._current_id)
-	}
-
+	// No shortcut for "none": like Core it scans the set (bogosize and the
+	// transaction count come only from a scan), unless the index answered above.
 	// Full scan. Flush first (Core does too) so the database alone is the
 	// UTXO set at the tip.
 	if !chain.flush_chainstate(srv.chain) {
@@ -1261,15 +1236,6 @@ _satoshi_to_btc :: proc(satoshi: i64) -> f64 {
 	return f64(satoshi) / 100_000_000.0
 }
 
-// Build a buried softfork object matching Bitcoin Core's format.
-_make_buried_softfork :: proc(activation_height: int, current_height: int) -> json.Object {
-	obj := make(json.Object, 3, context.temp_allocator)
-	obj["type"] = json.Value(json.String("buried"))
-	obj["active"] = json.Value(json.Boolean(current_height >= activation_height))
-	obj["height"] = json.Value(json.Integer(activation_height))
-	return obj
-}
-
 // Block size excluding witness data.
 _get_block_stripped_size :: proc(block: ^wire.Block) -> int {
 	size := wire.BLOCK_HEADER_SIZE
@@ -1332,7 +1298,7 @@ _decode_tx_to_json :: proc(tx: ^wire.Tx, params: ^consensus.Chain_Params, spent:
 			inp["txid"] = json.Value(json.String(_hash_to_hex(tx.inputs[i].previous_output.hash)))
 			inp["vout"] = json.Value(json.Integer(i64(tx.inputs[i].previous_output.index)))
 			sig_obj := make(json.Object, 2, context.temp_allocator)
-			sig_obj["asm"] = json.Value(json.String(script.script_to_asm(tx.inputs[i].script_sig)))
+			sig_obj["asm"] = json.Value(json.String(_script_asm(tx.inputs[i].script_sig, true)))
 			sig_obj["hex"] = json.Value(json.String(_bytes_to_hex(tx.inputs[i].script_sig)))
 			inp["scriptSig"] = json.Value(sig_obj)
 			if show_prevout && i < len(spent) {
@@ -1459,7 +1425,7 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
 	hdr_target := consensus.bits_to_target(entry.bits)
 	obj["target"] = json.Value(json.String(_bytes_to_hex(hdr_target[:])))
-	obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
+	obj["difficulty"] = _double(consensus.get_difficulty(entry.bits))
 	obj["chainwork"] = json.Value(json.String(_bytes_to_hex(entry.chain_work[:])))
 	obj["nTx"] = json.Value(json.Integer(n_tx))
 
@@ -1486,10 +1452,10 @@ _handle_getdifficulty :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	tip_hash, _ := chain.chain_tip(srv.chain)
 	entry, found := srv.chain.block_index.entries[tip_hash]
 	if !found {
-		return _make_result(json.Value(json.Float(0.0)), srv._current_id)
+		return _make_result(_double(0.0), srv._current_id)
 	}
 	diff := consensus.get_difficulty(entry.bits)
-	return _make_result(json.Value(json.Float(diff)), srv._current_id)
+	return _make_result(_double(diff), srv._current_id)
 }
 
 // --- getconnectioncount ---
@@ -1547,7 +1513,7 @@ _handle_getpeerinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respons
 		if peer.last_pong > peer.last_ping && peer.last_ping > 0 {
 			ping_time = f64(peer.last_pong - peer.last_ping)
 		}
-		obj["pingtime"] = json.Value(json.Float(ping_time))
+		obj["pingtime"] = _double(ping_time)
 
 		arr[i] = json.Value(obj)
 		i += 1
@@ -1783,7 +1749,7 @@ _handle_decodescript :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	// Segwit form: P2WPKH for a compressed-key pk/pkh script, P2WSH for
 	// other scripts whose keys (if any) are compressed.
 	segwit_spk: []byte
-	segwit_inner_multisig := false
+	segwit_is_wsh := false
 	#partial switch stype {
 	case .P2PK:
 		key := raw[1:len(raw) - 1]
@@ -1809,7 +1775,7 @@ _handle_decodescript :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 			}
 		}
 		if compressed {
-			segwit_inner_multisig = is_multisig
+			segwit_is_wsh = true
 			h := crypto.sha256_hash(raw)
 			segwit_spk = make([]byte, 34, context.temp_allocator)
 			segwit_spk[0] = 0x00
@@ -1819,14 +1785,10 @@ _handle_decodescript :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	}
 	if segwit_spk != nil {
 		seg := _spk_json(segwit_spk, srv.params)
-		if segwit_inner_multisig {
+		if segwit_is_wsh {
 			// The witness script is known here, so Core describes it.
-			inner := _infer_descriptor(raw, srv.params)
-			if cut := strings.last_index_byte(inner, '#'); cut > 0 {
-				body := fmt.tprintf("wsh(%s)", inner[:cut])
-				if sum, sum_ok := descriptor.checksum_create(body); sum_ok {
-					seg["desc"] = json.Value(json.String(fmt.tprintf("%s#%s", body, sum)))
-				}
+			if wsh := _wsh_descriptor(raw); wsh != "" {
+				seg["desc"] = json.Value(json.String(wsh))
 			}
 		}
 		if a, a_ok := _script_to_address(p2sh_script(segwit_spk), srv.params); a_ok {
@@ -2040,7 +2002,7 @@ _handle_getchaintxstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		obj["window_interval"] = json.Value(json.Integer(window_interval))
 		if window_interval > 0 {
 			txrate := f64(window_tx_count) / f64(window_interval)
-			obj["txrate"] = json.Value(json.Float(txrate))
+			obj["txrate"] = _double(txrate)
 		}
 	}
 
@@ -2583,7 +2545,7 @@ _get_method_help :: proc(method: string) -> string {
 	case "getprioritisedtransactions": return "getprioritisedtransactions\nReturns a map of all fee deltas set via prioritisetransaction, keyed by txid (with in_mempool and modified_fee)."
 	case "getaddrmaninfo":              return "getaddrmaninfo\nReturns per-network address counts from the address manager. forseti has no new/tried split, so all are reported as new."
 	case "gettxspendingprevout":        return "gettxspendingprevout [{\"txid\":\"hex\",\"vout\":n},...]\nScans the mempool to see if any transaction spends the given outputs; returns spendingtxid when found."
-	case "getdeploymentinfo":           return "getdeploymentinfo ( \"blockhash\" )\nReturns soft-fork deployment status at the tip (or given block). forseti uses hardcoded activation heights, so all deployments are reported as buried."
+	case "getdeploymentinfo":           return "getdeploymentinfo ( \"blockhash\" )\nReturns soft-fork deployment status at the tip (or given block), in Core's format: buried deployments by height, version-bits deployments (taproot) with their BIP9 state."
 	case "getblockfrompeer":            return "getblockfrompeer \"blockhash\" peer_id\nRequests a block from a connected peer by nodeid (header must already be known). Returns an empty object; the block arrives asynchronously."
 	case "scanblocks":                  return "scanblocks \"action\" ( [scanobjects] start_height stop_height \"filtertype\" )\nUses BIP157 block filters (requires --blockfilterindex) to return blocks that may contain scriptPubKeys matching the given descriptors."
 	case "getdescriptoractivity":       return "getdescriptoractivity ( [blockhashes] [scanobjects] include_mempool )\nReturns spend/receive activity for the given descriptors within the given blocks (uses undo data for spends) and optionally the mempool."
@@ -2622,7 +2584,7 @@ _handle_getmininginfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 
 	entry, found := srv.chain.block_index.entries[tip_hash]
 	if found {
-		obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
+		obj["difficulty"] = _double(consensus.get_difficulty(entry.bits))
 		// Core v29+: the tip's target, and what the next block must meet.
 		tip_target := consensus.bits_to_target(entry.bits)
 		obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
@@ -2633,17 +2595,17 @@ _handle_getmininginfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 		next := make(json.Object, 4, context.temp_allocator)
 		next["height"] = json.Value(json.Integer(i64(height + 1)))
 		next["bits"] = json.Value(json.String(fmt.tprintf("%08x", next_bits)))
-		next["difficulty"] = json.Value(json.Float(consensus.get_difficulty(next_bits)))
+		next["difficulty"] = _double(consensus.get_difficulty(next_bits))
 		next["target"] = json.Value(json.String(_bytes_to_hex(next_target[:])))
 		obj["next"] = json.Value(next)
 	} else {
-		obj["difficulty"] = json.Value(json.Float(0.0))
+		obj["difficulty"] = _double(0.0)
 	}
 	if srv.params.signet_challenge_len > 0 {
 		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
 	}
 
-	obj["networkhashps"] = json.Value(json.Float(_estimate_hashps(srv, 120, -1)))
+	obj["networkhashps"] = _double(_estimate_hashps(srv, 120, -1))
 	obj["pooledtx"] = json.Value(json.Integer(mempool.mempool_count(srv.mp)))
 	obj["chain"] = json.Value(json.String(_bip70_chain_name(srv.params.name)))
 	// Template selection has no fee floor of its own beyond a non-negative fee.
@@ -2666,7 +2628,7 @@ _handle_getnetworkhashps :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	if h_ok { height = h }
 
 	hashps := _estimate_hashps(srv, nblocks, height)
-	return _make_result(json.Value(json.Float(hashps)), srv._current_id)
+	return _make_result(_double(hashps), srv._current_id)
 }
 
 // Estimate network hash rate over nblocks ending at height.
@@ -2758,111 +2720,37 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Invalid_Params, "Missing address parameter", srv._current_id)
 	}
 
+	// Core's DecodeDestination decides validity and the error text.
+	dest, err_msg, err_locs := _decode_destination(addr_str, srv.params)
 	obj := make(json.Object, 8, context.temp_allocator)
-	// Core's reply for an invalid address: no "address", an error string.
-	// The error strings follow Core's DecodeDestination. (Core also locates
-	// the wrong characters of a Bech32 string; error_locations stays empty.)
-	invalid :: proc(srv: ^RPC_Server, addr: string) -> RPC_Response {
-		bad := make(json.Object, 3, context.temp_allocator)
-		bad["isvalid"] = json.Value(json.Boolean(false))
-		bad["error_locations"] = json.Value(make(json.Array, 0, context.temp_allocator))
-		hrp := srv.params.bech32_hrp
-		msg: string
-		if _, _, b58_ok := crypto.base58check_decode(addr); b58_ok {
-			msg = "Invalid or unsupported Base58-encoded address." // another network's prefix
-		} else if len(addr) >= len(hrp) && strings.equal_fold(addr[:len(hrp)], hrp) {
-			msg = "Invalid Bech32 checksum"
-			if _, _, _, _, dec_ok := crypto.bech32_decode(addr); dec_ok {
-				msg = "Invalid Bech32 address program size or version"
-			}
-		} else {
-			base58_chars := true
-			for ch in addr {
-				if !strings.contains_rune("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", ch) {
-					base58_chars = false
-					break
-				}
-			}
-			msg = base58_chars ? "Invalid checksum or length of Base58 address (P2PKH or P2SH)" : "Invalid or unsupported Segwit (Bech32) or Base58 encoding."
+	if dest.kind == .None {
+		obj["isvalid"] = json.Value(json.Boolean(false))
+		locs := make(json.Array, len(err_locs), context.temp_allocator)
+		for loc, i in err_locs {
+			locs[i] = json.Value(json.Integer(i64(loc)))
 		}
-		bad["error"] = json.Value(json.String(msg))
-		return _make_result(json.Value(bad), srv._current_id)
-	}
-	obj["address"] = json.Value(json.String(addr_str))
-
-	// Try bech32 first
-	hrp, ver, prog, prog_len, bech_ok := crypto.bech32_decode(addr_str)
-	if bech_ok {
-		// Verify HRP matches network
-		if hrp != srv.params.bech32_hrp {
-			return invalid(srv, addr_str)
-		}
-
-		obj["isvalid"] = json.Value(json.Boolean(true))
-		obj["iswitness"] = json.Value(json.Boolean(true))
-		obj["witness_version"] = json.Value(json.Integer(ver))
-		obj["witness_program"] = json.Value(json.String(_bytes_to_hex(prog[:prog_len])))
-
-		// Build scriptPubKey: OP_n <push prog_len> <program>
-		spk := make([]byte, 2 + prog_len, context.temp_allocator)
-		if ver == 0 {
-			spk[0] = 0x00 // OP_0
-		} else {
-			spk[0] = u8(0x50 + ver) // OP_1..OP_16
-		}
-		spk[1] = u8(prog_len)
-		copy(spk[2:], prog[:prog_len])
-		obj["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(spk)))
-
-		// Core: P2WPKH is not a script; P2WSH and taproot are; unknown
-		// witness versions say nothing.
-		if ver == 0 {
-			obj["isscript"] = json.Value(json.Boolean(prog_len == 32))
-		} else if ver == 1 && prog_len == 32 {
-			obj["isscript"] = json.Value(json.Boolean(true))
-		}
-
+		obj["error_locations"] = json.Value(locs)
+		obj["error"] = json.Value(json.String(err_msg))
 		return _make_result(json.Value(obj), srv._current_id)
 	}
 
-	// Try base58check
-	version, payload, b58_ok := crypto.base58check_decode(addr_str)
-	if b58_ok {
-		// Check version matches network
-		is_p2pkh := version == srv.params.p2pkh_prefix
-		is_p2sh := version == srv.params.p2sh_prefix
-		if !is_p2pkh && !is_p2sh {
-			return invalid(srv, addr_str)
-		}
-
-		obj["isvalid"] = json.Value(json.Boolean(true))
-		obj["iswitness"] = json.Value(json.Boolean(false))
-		obj["isscript"] = json.Value(json.Boolean(is_p2sh))
-
-		if is_p2pkh {
-			// OP_DUP OP_HASH160 <20> <hash> OP_EQUALVERIFY OP_CHECKSIG
-			spk := make([]byte, 25, context.temp_allocator)
-			spk[0] = 0x76  // OP_DUP
-			spk[1] = 0xa9  // OP_HASH160
-			spk[2] = 0x14  // push 20
-			copy(spk[3:23], payload[:])
-			spk[23] = 0x88 // OP_EQUALVERIFY
-			spk[24] = 0xac // OP_CHECKSIG
-			obj["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(spk)))
-		} else {
-			// OP_HASH160 <20> <hash> OP_EQUAL
-			spk := make([]byte, 23, context.temp_allocator)
-			spk[0] = 0xa9  // OP_HASH160
-			spk[1] = 0x14  // push 20
-			copy(spk[2:22], payload[:])
-			spk[22] = 0x87 // OP_EQUAL
-			obj["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(spk)))
-		}
-
-		return _make_result(json.Value(obj), srv._current_id)
+	obj["isvalid"] = json.Value(json.Boolean(true))
+	// The canonical spelling (lower case, no surrounding spaces).
+	obj["address"] = json.Value(json.String(_destination_address(dest, srv.params)))
+	obj["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(_destination_script(dest))))
+	is_witness := dest.kind != .PKH && dest.kind != .SH
+	obj["iswitness"] = json.Value(json.Boolean(is_witness))
+	#partial switch dest.kind {
+	case .PKH, .Witness_V0_Keyhash:
+		obj["isscript"] = json.Value(json.Boolean(false))
+	case .SH, .Witness_V0_Scripthash, .Taproot, .Anchor:
+		obj["isscript"] = json.Value(json.Boolean(true))
 	}
-
-	return invalid(srv, addr_str)
+	if is_witness && dest.kind != .Anchor {
+		obj["witness_version"] = json.Value(json.Integer(i64(dest.version)))
+		obj["witness_program"] = json.Value(json.String(_bytes_to_hex(dest.program)))
+	}
+	return _make_result(json.Value(obj), srv._current_id)
 }
 
 // --- savemempool ---
@@ -4517,9 +4405,28 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	bits := chain.get_next_work_required(srv.chain, tip_entry, cur_time)
 	target := consensus.bits_to_target(bits)
 
+	// Core: "csv", "!segwit" (a rule the miner must understand), "!signet" on
+	// signets, then every active version-bits deployment by name; deployments
+	// still being signalled go in vbavailable with their bit.
 	rules := make(json.Array, 0, context.temp_allocator)
-	for r in ([]string{"csv", "segwit", "taproot"}) {
-		append(&rules, json.Value(json.String(r)))
+	append(&rules, json.Value(json.String("csv")))
+	append(&rules, json.Value(json.String("!segwit")))
+	if srv.params.signet_challenge_len > 0 {
+		append(&rules, json.Value(json.String("!signet")))
+	}
+	vbavailable := make(json.Object, 2, context.temp_allocator)
+	{
+		deps := chain.bip9_deployments(srv.params)
+		slice.sort_by(deps, proc(a, b: chain.Bip9_Deployment) -> bool { return a.name < b.name })
+		for &dep in deps {
+			cache := make(chain.Bip9_Cache, 16, context.temp_allocator)
+			#partial switch chain.bip9_state_for(tip_entry, &dep, &cache) {
+			case .Started, .Locked_In:
+				vbavailable[dep.name] = json.Value(json.Integer(i64(dep.bit)))
+			case .Active:
+				append(&rules, json.Value(json.String(dep.name)))
+			}
+		}
 	}
 	mutable := make(json.Array, 0, context.temp_allocator)
 	for m in ([]string{"time", "transactions", "prevblock"}) {
@@ -4527,17 +4434,16 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	}
 
 	obj := make(json.Object, 20, context.temp_allocator)
-	obj["capabilities"] = json.Value(make(json.Array, 0, context.temp_allocator))
-	obj["version"] = json.Value(json.Integer(0x20000000))
+	caps := make(json.Array, 1, context.temp_allocator)
+	caps[0] = json.Value(json.String("proposal"))
+	obj["capabilities"] = json.Value(caps)
+	obj["version"] = json.Value(json.Integer(i64(chain.compute_block_version(tip_entry, srv.params))))
 	obj["rules"] = json.Value(rules)
 	if srv.params.signet_challenge_len > 0 {
-		// Core: signet templates carry the challenge the block must satisfy,
-		// and "!signet" marks it a rule the miner must understand.
-		append(&rules, json.Value(json.String("!signet")))
-		obj["rules"] = json.Value(rules)
+		// Core: signet templates carry the challenge the block must satisfy.
 		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
 	}
-	obj["vbavailable"] = json.Value(make(json.Object, 0, context.temp_allocator))
+	obj["vbavailable"] = json.Value(vbavailable)
 	obj["vbrequired"] = json.Value(json.Integer(0))
 	obj["previousblockhash"] = json.Value(json.String(_hash_to_hex(tip_hash)))
 	obj["transactions"] = json.Value(txs_json)

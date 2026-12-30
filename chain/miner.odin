@@ -110,7 +110,7 @@ mine_block :: proc(cs: ^Chain_State, selected: []Mine_Tx, total_fees: i64, coinb
 
 	block := wire.Block{
 		header = wire.Block_Header{
-			version     = 0x20000000,
+			version     = compute_block_version(tip_entry, cs.params), // Core's ComputeBlockVersion
 			prev_hash   = tip_hash,
 			merkle_root = merkle,
 			timestamp   = timestamp,

@@ -28,34 +28,80 @@ _parse_hash_arg :: proc(srv: ^RPC_Server, s: string, name: string) -> (hash: Has
 	return h, {}, true
 }
 
-// A bare multisig script: OP_k <key>... OP_n OP_CHECKMULTISIG.
+// A bare multisig script, by Core's MatchMultisig: <k> <key>... <n>
+// OP_CHECKMULTISIG with 1 <= k <= n <= 20, the counts as OP_n or minimal
+// number pushes, and every key 33 bytes (02/03) or 65 bytes (04/06/07).
 _bare_multisig :: proc(spk: []byte) -> (k: int, keys: [][]byte, ok: bool) {
 	n := len(spk)
-	if n < 3 || spk[n - 1] != 0xae {
+	if n < 1 || spk[n - 1] != 0xae {
 		return
 	}
-	small :: proc(op: byte) -> (int, bool) {
+	// One script element; data is set for pushes.
+	get_op :: proc(spk: []byte, pos: ^int) -> (op: byte, data: []byte, ok: bool) {
+		if pos^ >= len(spk) { return }
+		op = spk[pos^]
+		pos^ += 1
+		if op > 0x4e { return op, nil, true }
+		size := 0
+		switch {
+		case op < 0x4c:
+			size = int(op)
+		case op == 0x4c:
+			if pos^ + 1 > len(spk) { return }
+			size = int(spk[pos^])
+			pos^ += 1
+		case op == 0x4d:
+			if pos^ + 2 > len(spk) { return }
+			size = int(spk[pos^]) | int(spk[pos^ + 1]) << 8
+			pos^ += 2
+		case:
+			if pos^ + 4 > len(spk) { return }
+			size = int(spk[pos^]) | int(spk[pos^ + 1]) << 8 | int(spk[pos^ + 2]) << 16 | int(spk[pos^ + 3]) << 24
+			pos^ += 4
+		}
+		if size < 0 || pos^ + size > len(spk) { return }
+		data = spk[pos^:pos^ + size]
+		pos^ += size
+		return op, data, true
+	}
+	number :: proc(op: byte, data: []byte, lo, hi: int) -> (int, bool) {
+		v: i64
 		if op >= 0x51 && op <= 0x60 {
-			return int(op) - 0x50, true
+			v = i64(op) - 0x50
+		} else if op > 0x00 && op <= 0x4e {
+			if !_ms_minimal_push(data, op) { return 0, false }
+			num, num_ok := _ms_number(Ms_Op{op, data})
+			if !num_ok { return 0, false }
+			v = num
+		} else {
+			return 0, false
 		}
-		return 0, false
+		if v < i64(lo) || v > i64(hi) { return 0, false }
+		return int(v), true
 	}
-	required, k_ok := small(spk[0])
-	total, n_ok := small(spk[n - 2])
-	if !k_ok || !n_ok {
-		return
-	}
-	list := make([dynamic][]byte, 0, total, context.temp_allocator)
-	pos := 1
-	for pos < n - 2 {
-		l := int(spk[pos])
-		if (l != 33 && l != 65) || pos + 1 + l > n - 2 {
-			return
+	valid_key_size :: proc(d: []byte) -> bool {
+		if len(d) == 0 { return false }
+		switch d[0] {
+		case 2, 3: return len(d) == 33
+		case 4, 6, 7: return len(d) == 65
 		}
-		append(&list, spk[pos + 1:pos + 1 + l])
-		pos += 1 + l
+		return false
 	}
-	if len(list) != total || required > total || total == 0 {
+
+	pos := 0
+	op, data, got := get_op(spk, &pos)
+	if !got { return }
+	required, k_ok := number(op, data, 1, 20)
+	if !k_ok { return }
+	list := make([dynamic][]byte, 0, 20, context.temp_allocator)
+	for {
+		op, data, got = get_op(spk, &pos)
+		if !got { return }
+		if !valid_key_size(data) { break }
+		append(&list, data)
+	}
+	total, n_ok := number(op, data, required, 20)
+	if !n_ok || len(list) != total || pos + 1 != n {
 		return
 	}
 	return required, list[:], true
@@ -69,6 +115,9 @@ _script_type_name :: proc(spk: []byte) -> string {
 			return "multisig"
 		}
 	}
+	if len(spk) == 4 && spk[0] == 0x51 && spk[1] == 0x02 && spk[2] == 0x4e && spk[3] == 0x73 {
+		return "anchor" // pay-to-anchor
+	}
 	return script.script_type_name(stype)
 }
 
@@ -80,7 +129,10 @@ _infer_descriptor :: proc(spk: []byte, params: ^consensus.Chain_Params) -> strin
 	stype := script.classify_script(spk)
 	#partial switch stype {
 	case .P2PK:
-		body = fmt.tprintf("pk(%s)", _bytes_to_hex(spk[1:len(spk) - 1]))
+		// Core describes the key unless it is a hybrid (06/07) one.
+		if spk[1] != 0x06 && spk[1] != 0x07 {
+			body = fmt.tprintf("pk(%s)", _bytes_to_hex(spk[1:len(spk) - 1]))
+		}
 	case .P2TR:
 		// rawtr() only for a key that is on the curve; otherwise Core falls
 		// back to addr().
@@ -88,7 +140,12 @@ _infer_descriptor :: proc(spk: []byte, params: ^consensus.Chain_Params) -> strin
 			body = fmt.tprintf("rawtr(%s)", _bytes_to_hex(spk[2:34]))
 		}
 	case .Non_Standard:
-		if k, keys, ms := _bare_multisig(spk); ms {
+		// Core describes the keys only when none is a hybrid (06/07) key.
+		k, keys, ms := _bare_multisig(spk)
+		for key in keys {
+			if key[0] == 6 || key[0] == 7 { ms = false }
+		}
+		if ms {
 			b := strings.builder_make(context.temp_allocator)
 			fmt.sbprintf(&b, "multi(%d", k)
 			for key in keys {
@@ -167,16 +224,101 @@ _script_wrappable :: proc(spk: []byte) -> bool {
 	return ok
 }
 
-// Script assembly, with Core's "[error]" marker where a push runs past the end.
-_script_asm :: proc(spk: []byte) -> string {
-	parsed, ok := _script_walk(spk)
-	if ok {
-		return script.script_to_asm(spk)
+// Core's ScriptToAsmStr: pushes of up to four bytes print as numbers, longer
+// ones as hex, and a push running past the end as "[error]". With
+// sighash_decode (scriptSig), a DER signature's hash-type byte is written out
+// as "[ALL]" and so on.
+_script_asm :: proc(spk: []byte, sighash_decode := false) -> string {
+	b := strings.builder_make(0, len(spk) * 3, context.temp_allocator)
+	unspendable := len(spk) > 10_000 || (len(spk) > 0 && spk[0] == 0x6a)
+	pos := 0
+	for pos < len(spk) {
+		if strings.builder_len(b) > 0 {
+			strings.write_byte(&b, ' ')
+		}
+		op := spk[pos]
+		pos += 1
+		if op > 0x4e {
+			switch {
+			case op == 0x4f: strings.write_string(&b, "-1")
+			case op >= 0x51 && op <= 0x60: fmt.sbprintf(&b, "%d", int(op) - 0x50)
+			case:
+				name := script.opcode_name(op)
+				strings.write_string(&b, strings.has_prefix(name, "OP_UNKNOWN") ? "OP_UNKNOWN" : name)
+			}
+			continue
+		}
+		size := 0
+		fits := true
+		switch {
+		case op < 0x4c:
+			size = int(op)
+		case op == 0x4c:
+			if pos + 1 > len(spk) { fits = false; break }
+			size = int(spk[pos])
+			pos += 1
+		case op == 0x4d:
+			if pos + 2 > len(spk) { fits = false; break }
+			size = int(spk[pos]) | int(spk[pos + 1]) << 8
+			pos += 2
+		case:
+			if pos + 4 > len(spk) { fits = false; break }
+			size = int(spk[pos]) | int(spk[pos + 1]) << 8 | int(spk[pos + 2]) << 16 | int(spk[pos + 3]) << 24
+			pos += 4
+		}
+		if !fits || size < 0 || pos + size > len(spk) {
+			strings.write_string(&b, "[error]")
+			break
+		}
+		data := spk[pos:pos + size]
+		pos += size
+		if len(data) <= 4 {
+			// CScriptNum, not required to be minimal.
+			v: i64
+			for byte_val, i in data {
+				v |= i64(byte_val) << uint(8 * i)
+			}
+			if len(data) > 0 && data[len(data) - 1] & 0x80 != 0 {
+				v = -(v & ~(i64(0x80) << uint(8 * (len(data) - 1))))
+			}
+			fmt.sbprintf(&b, "%d", v)
+			continue
+		}
+		if sighash_decode && !unspendable && _is_der_signature(data) {
+			name := ""
+			switch data[len(data) - 1] {
+			case 0x01: name = "ALL"
+			case 0x02: name = "NONE"
+			case 0x03: name = "SINGLE"
+			case 0x81: name = "ALL|ANYONECANPAY"
+			case 0x82: name = "NONE|ANYONECANPAY"
+			case 0x83: name = "SINGLE|ANYONECANPAY"
+			}
+			if name != "" {
+				fmt.sbprintf(&b, "%s[%s]", _bytes_to_hex(data[:len(data) - 1]), name)
+				continue
+			}
+		}
+		strings.write_string(&b, _bytes_to_hex(data))
 	}
-	if parsed == 0 {
-		return "[error]"
-	}
-	return fmt.tprintf("%s [error]", script.script_to_asm(spk[:parsed]))
+	return strings.to_string(b)
+}
+
+// BIP66 strict DER, with the trailing hash-type byte (Core's
+// IsValidSignatureEncoding).
+_is_der_signature :: proc(sig: []byte) -> bool {
+	n := len(sig)
+	if n < 9 || n > 73 { return false }
+	if sig[0] != 0x30 || int(sig[1]) != n - 3 { return false }
+	len_r := int(sig[3])
+	if 5 + len_r >= n { return false }
+	len_s := int(sig[5 + len_r])
+	if len_r + len_s + 7 != n { return false }
+	if sig[2] != 0x02 || len_r == 0 || sig[4] & 0x80 != 0 { return false }
+	if len_r > 1 && sig[4] == 0x00 && sig[5] & 0x80 == 0 { return false }
+	if sig[len_r + 4] != 0x02 || len_s == 0 || sig[len_r + 6] & 0x80 != 0 { return false }
+	if len_s > 1 && sig[len_r + 6] == 0x00 && sig[len_r + 7] & 0x80 == 0 { return false }
+	return true
 }
 
 // Core's ScriptToUniv for a scriptPubKey: asm, desc, hex, address, type.
@@ -238,4 +380,38 @@ _prevout_json :: proc(coin: storage.UTXO_Coin, params: ^consensus.Chain_Params) 
 	obj["value"] = json.Value(json.Float(_satoshi_to_btc(coin.amount)))
 	obj["scriptPubKey"] = json.Value(_spk_json(coin.script, params))
 	return obj
+}
+
+// Core's descriptor for a P2WSH output whose witness script is known:
+// wsh(multi(...)) for a multisig of compressed keys, wsh(<miniscript>) when
+// the script is a sane miniscript, and "" (the caller falls back to addr())
+// otherwise.
+_wsh_descriptor :: proc(witness_script: []byte) -> string {
+	inner: string
+	if k, keys, ms := _bare_multisig(witness_script); ms {
+		compressed := true
+		for key in keys {
+			if len(key) != 33 { compressed = false }
+		}
+		if compressed {
+			b := strings.builder_make(context.temp_allocator)
+			fmt.sbprintf(&b, "multi(%d", k)
+			for key in keys {
+				fmt.sbprintf(&b, ",%s", _bytes_to_hex(key))
+			}
+			strings.write_byte(&b, ')')
+			inner = strings.to_string(b)
+		}
+	}
+	if inner == "" {
+		inner = _miniscript_for(witness_script)
+	}
+	if inner == "" {
+		return ""
+	}
+	body := fmt.tprintf("wsh(%s)", inner)
+	if sum, sum_ok := descriptor.checksum_create(body); sum_ok {
+		return fmt.tprintf("%s#%s", body, sum)
+	}
+	return ""
 }

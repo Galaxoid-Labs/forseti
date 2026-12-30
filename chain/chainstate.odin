@@ -2296,6 +2296,29 @@ verification_progress :: proc(cs: ^Chain_State, now: i64) -> f64 {
 	return min(tx_p, block_ratio)
 }
 
+// Core's ChainstateManager::GuessVerificationProgress, a line port: what
+// getblockchaininfo reports as verificationprogress. (verification_progress
+// above is the dashboard's monotonic variant.)
+guess_verification_progress :: proc(cs: ^Chain_State, entry: ^Block_Index_Entry, now: i64) -> f64 {
+	if entry == nil || entry.chain_tx == 0 { return 0 }
+	p := cs.params
+	block_time := i64(entry.timestamp)
+	best := cs.block_index.best_header
+	if best != nil && abs(now - block_time) <= 2 * 60 * 60 && best.height >= entry.height {
+		// The header chain is known to be recent: count the blocks left
+		// instead of trusting the miner-set timestamp, so the value is
+		// quantized close to 1.0.
+		block_time = now - i64(best.height - entry.height) * i64(p.target_spacing)
+	}
+	total: f64
+	if entry.chain_tx <= p.assumed_chain_tx {
+		total = f64(p.assumed_chain_tx) + f64(now - p.assumed_chain_tx_time) * p.assumed_tx_rate
+	} else {
+		total = f64(entry.chain_tx) + f64(now - block_time) * p.assumed_tx_rate
+	}
+	return min(f64(entry.chain_tx) / total, 1.0)
+}
+
 // Cumulative txs at the current tip (0 if unavailable).
 chain_tx_at_tip :: proc(cs: ^Chain_State) -> i64 {
 	tip_hash, tip_height := chain_tip(cs)

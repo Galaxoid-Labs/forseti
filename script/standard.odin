@@ -59,21 +59,25 @@ classify_script :: proc(s: []byte) -> Script_Type {
 	}
 
 	// P2PK: <33 or 65 byte pubkey> OP_CHECKSIG
-	if n == 35 && s[0] == 0x21 && s[34] == u8(Opcode.OP_CHECKSIG) {
+	// The key's header byte must agree with its length (Core's
+	// CPubKey::ValidSize): 02/03 for 33 bytes, 04/06/07 for 65.
+	if n == 35 && s[0] == 0x21 && s[34] == u8(Opcode.OP_CHECKSIG) && (s[1] == 0x02 || s[1] == 0x03) {
 		return .P2PK
 	}
-	if n == 67 && s[0] == 0x41 && s[66] == u8(Opcode.OP_CHECKSIG) {
+	if n == 67 && s[0] == 0x41 && s[66] == u8(Opcode.OP_CHECKSIG) && (s[1] == 0x04 || s[1] == 0x06 || s[1] == 0x07) {
 		return .P2PK
 	}
 
 	// Null data: OP_RETURN ...
+	// Only pushes may follow (Core's Solver); anything else is non-standard.
 	if n >= 1 && s[0] == u8(Opcode.OP_RETURN) {
-		return .Null_Data
+		return is_push_only(s[1:]) ? .Null_Data : .Non_Standard
 	}
 
-	// Witness programs (unknown versions 2-16)
+	// Any other witness program with a non-zero version: v1 with a program
+	// that is not 32 bytes, and v2-v16. (v0 with another size is non-standard.)
 	ver, _, ok := is_witness_program(s)
-	if ok && ver >= 2 {
+	if ok && ver >= 1 {
 		return .Witness_Unknown
 	}
 

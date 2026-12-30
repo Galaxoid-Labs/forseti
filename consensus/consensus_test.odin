@@ -237,12 +237,13 @@ test_get_script_flags :: proc(t: ^testing.T) {
 	testing.expect(t, .Strict_Enc not_in flags_post, "Strict_Enc is policy, not consensus")
 	testing.expect(t, .Witness_Pub_Key_Compressed not_in flags_post, "Witness_Pub_Key_Compressed is policy, not consensus")
 
-	// Regtest: all flags active at height 0
+	// Regtest: everything is active from the first block after genesis
+	// (Core's regtest heights: BIP34/65/66/CSV = 1, segwit/taproot = 0).
 	regtest := REGTEST_PARAMS
-	flags_reg := get_script_flags(0, &regtest)
-	testing.expect(t, .P2SH in flags_reg, "P2SH active at height 0 on regtest")
-	testing.expect(t, .DER_Sig in flags_reg, "DER_Sig active at height 0 regtest")
-	testing.expect(t, .Witness in flags_reg, "Witness active at height 0 regtest")
+	flags_reg := get_script_flags(1, &regtest)
+	testing.expect(t, .P2SH in flags_reg, "P2SH active at height 1 on regtest")
+	testing.expect(t, .DER_Sig in flags_reg, "DER_Sig active at height 1 regtest")
+	testing.expect(t, .Witness in flags_reg, "Witness active at height 1 regtest")
 
 	// Testnet3: P2SH not active before height 514
 	testnet3 := TESTNET3_PARAMS

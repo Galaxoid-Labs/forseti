@@ -19,6 +19,7 @@ RPC_Error_Code :: enum i32 {
 	Internal_Error   = -32603,
 	// Bitcoin-specific
 	Misc_Error       = -1,
+	Type_Error       = -3, // RPC_TYPE_ERROR: an argument of the wrong JSON type
 	In_Warmup        = -28, // RPC_IN_WARMUP: node still starting up (Core parity)
 	Block_Not_Found  = -5,
 	Invalid_Parameter = -8, // RPC_INVALID_PARAMETER: a well-formed argument with an unacceptable value
@@ -132,6 +133,29 @@ _format_double :: proc(v: f64) -> string {
 	return strings.clone(s, context.temp_allocator)
 }
 
+// A JSON value for a plain double (difficulty, hash rate, progress, ping
+// time): printed with Core's %.16g — "1", "0.05" — where an amount would be
+// "1.00000000". json.Float cannot say which of the two it is, so a double
+// travels as a string with a marker byte that the writer prints raw.
+DOUBLE_MARK :: "\x01"
+
+_double :: proc(v: f64) -> json.Value {
+	return json.Value(json.String(strings.concatenate({DOUBLE_MARK, _format_double(v)}, context.temp_allocator)))
+}
+
+// The number in a value made by _double (or a plain float/integer).
+_double_of :: proc(v: json.Value) -> (f: f64, ok: bool) {
+	#partial switch x in v {
+	case json.Float: return f64(x), true
+	case json.Integer: return f64(x), true
+	case json.String:
+		if len(x) > 1 && x[0] == DOUBLE_MARK[0] {
+			return strconv.parse_f64(x[1:])
+		}
+	}
+	return 0, false
+}
+
 // Write a json.Value to a string builder.
 _write_json_value :: proc(b: ^strings.Builder, val: json.Value) {
 	switch v in val {
@@ -154,7 +178,11 @@ _write_json_value :: proc(b: ^strings.Builder, val: json.Value) {
 			strings.write_string(b, _format_double(f64(v)))
 		}
 	case json.String:
-		strings.write_string(b, fmt.tprintf(`"%s"`, _json_escape(v)))
+		if len(v) > 1 && v[0] == DOUBLE_MARK[0] {
+			strings.write_string(b, v[1:]) // a double, see _double
+		} else {
+			strings.write_string(b, fmt.tprintf(`"%s"`, _json_escape(v)))
+		}
 	case json.Array:
 		strings.write_byte(b, '[')
 		for i in 0 ..< len(v) {

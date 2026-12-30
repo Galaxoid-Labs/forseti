@@ -162,9 +162,10 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid (v30.x): block 4,842,348
 	// = 000000007a61e4230b28ac5cb6b5e5a0130de37ac1faf2f8987d2fa6505b67f4.
 	TESTNET3_PARAMS.assumevalid_height = 4_842_348
-	TESTNET3_PARAMS.assumed_chain_tx = 480_000_000
-	TESTNET3_PARAMS.assumed_chain_tx_time = 1_783_300_000
-	TESTNET3_PARAMS.assumed_tx_rate = 2.0
+	// Core v30 chainTxData (getchaintxstats 4096 at …d45dee34).
+	TESTNET3_PARAMS.assumed_chain_tx = 508_468_699
+	TESTNET3_PARAMS.assumed_chain_tx_time = 1_751_816_758
+	TESTNET3_PARAMS.assumed_tx_rate = 7.172978845985714
 
 	TESTNET4_PARAMS = Chain_Params {
 		name                     = "testnet4",
@@ -192,9 +193,10 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid (v30.x): block 123,613
 	// = 0000000002368b1e4ee27e2e85676ae6f9f9e69579b29093e9a82c170bf7cf8a.
 	TESTNET4_PARAMS.assumevalid_height = 123_613
-	TESTNET4_PARAMS.assumed_chain_tx = 8_000_000
-	TESTNET4_PARAMS.assumed_chain_tx_time = 1_783_300_000
-	TESTNET4_PARAMS.assumed_tx_rate = 0.5
+	// Core v30 chainTxData (getchaintxstats 4096 at …ac839d9b).
+	TESTNET4_PARAMS.assumed_chain_tx = 11_414_302
+	TESTNET4_PARAMS.assumed_chain_tx_time = 1_752_470_331
+	TESTNET4_PARAMS.assumed_tx_rate = 0.2842619757327476
 
 	SIGNET_PARAMS = Chain_Params {
 		name                     = "signet",
@@ -312,9 +314,11 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid for the default signet challenge (v30.x):
 	// block 293,175 = 00000008414aab61092ef93f1aacc54cf9e9f16af29ddad493b908a01ff5c329.
 	SIGNET_PARAMS.assumevalid_height = 293_175
-	SIGNET_PARAMS.assumed_chain_tx = 15_000_000
-	SIGNET_PARAMS.assumed_chain_tx_time = 1_783_300_000
-	SIGNET_PARAMS.assumed_tx_rate = 0.2
+	// Core v30 chainTxData (getchaintxstats 4096 at …f56368aef). Custom
+	// signets have none (consensus/signet.odin clears it).
+	SIGNET_PARAMS.assumed_chain_tx = 26_185_472
+	SIGNET_PARAMS.assumed_chain_tx_time = 1_756_723_017
+	SIGNET_PARAMS.assumed_tx_rate = 0.7452721495389969
 
 	REGTEST_PARAMS = Chain_Params {
 		name                     = "regtest",
@@ -326,16 +330,19 @@ _init_params :: proc "contextless" () {
 		retarget_interval        = 2016,
 		subsidy_halving_interval = 150,
 		p2sh_height              = 0,
-		bip34_height             = 0,
-		bip65_height             = 0,
-		bip66_height             = 0,
-		csv_height               = 0,
+		// Core's regtest values (1 = "always active": the genesis block is
+		// never validated, so nothing changes; getdeploymentinfo reports them).
+		bip34_height             = 1,
+		bip65_height             = 1,
+		bip66_height             = 1,
+		csv_height               = 1,
 		segwit_height            = 0,
 		taproot_height           = 0,
 		p2pkh_prefix             = 0x6F,
 		p2sh_prefix              = 0xC4,
 		bech32_hrp               = "bcrt",
 	}
+	REGTEST_PARAMS.assumed_tx_rate = 0.001 // Core: "a non-zero rate to make it testable"
 	// regtest pow_limit: 7fffff0000000000000000000000000000000000000000000000000000000000
 	REGTEST_PARAMS.pow_limit[0] = 0x7f
 	REGTEST_PARAMS.pow_limit[1] = 0xff

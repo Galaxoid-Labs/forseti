@@ -284,6 +284,15 @@ Done with Core v30.6 over 160,000 signet blocks: `gettxoutsetinfo`
 (`hash_serialized_3`, `muhash`, and the coinstatsindex at 14 heights) is
 identical, and so are the RPC replies listed in [rpc.md](rpc.md).
 
+The same pair of nodes is the oracle for anything with a large input space:
+generate inputs, send each to both, compare. That is how `decodescript`
+(random and mutated miniscripts), `validateaddress` (damaged addresses) and
+argument checking (every method with missing, extra and wrongly typed
+arguments) were brought to zero differences. For `getdeploymentinfo`, start
+both on regtest with no peers, mine the same number of blocks on each and
+compare every height: regtest's `testdummy` deployment walks through all
+BIP9 states in 432 blocks.
+
 ## Testing integrations on regtest
 
 A fast local smoke test that exercises both paths without waiting on IBD:

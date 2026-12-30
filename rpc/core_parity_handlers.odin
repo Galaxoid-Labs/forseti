@@ -504,43 +504,86 @@ _handle_gettxspendingprevout :: proc(srv: ^RPC_Server, params: json.Value) -> RP
 // --- getdeploymentinfo ---
 
 _handle_getdeploymentinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	tip_hash, tip_height := chain.chain_tip(srv.chain)
+	tip_hash, _ := chain.chain_tip(srv.chain)
 
-	// Optional blockhash param — Core allows querying at a specific block; we
-	// report at the given height if it's an ancestor of the tip, else the tip.
-	height := tip_height
+	// The tip, or the block named (any block in the index, like Core).
 	hash := tip_hash
 	if bh, bh_ok := _get_string_param(params, 0); bh_ok {
-		if h, ok := _hex_to_hash(bh); ok {
-			if idx, found := srv.chain.block_index.entries[h]; found {
-				hash = h
-				height = idx.height
-			}
+		h, h_resp, h_ok := _parse_hash_arg(srv, bh, "blockhash")
+		if !h_ok {
+			return h_resp
 		}
+		hash = h
+	}
+	entry, found := srv.chain.block_index.entries[hash]
+	if !found {
+		return _make_error(.Block_Not_Found, "Block not found", srv._current_id)
 	}
 
 	p := srv.params
 	deployments := make(json.Object, 8, context.temp_allocator)
 
-	// forseti activates soft forks at hardcoded heights (no BIP9 versionbits
-	// tracking), so every deployment is reported as "buried" with its height.
-	add := proc(deps: ^json.Object, name: string, act_height, tip: int) {
+	// Buried deployments: active for the block AFTER this one.
+	add := proc(deps: ^json.Object, name: string, act_height, height: int) {
 		d := make(json.Object, 3, context.temp_allocator)
 		d["type"] = json.Value(json.String("buried"))
-		d["active"] = json.Value(json.Boolean(tip >= act_height && act_height >= 0))
+		d["active"] = json.Value(json.Boolean(height + 1 >= act_height))
 		d["height"] = json.Value(json.Integer(i64(act_height)))
 		deps[name] = json.Value(d)
 	}
-	add(&deployments, "bip34", p.bip34_height, height)
-	add(&deployments, "bip66", p.bip66_height, height)
-	add(&deployments, "bip65", p.bip65_height, height)
-	add(&deployments, "csv", p.csv_height, height)
-	add(&deployments, "segwit", p.segwit_height, height)
-	add(&deployments, "taproot", p.taproot_height, height)
+	add(&deployments, "bip34", p.bip34_height, entry.height)
+	add(&deployments, "bip66", p.bip66_height, entry.height)
+	add(&deployments, "bip65", p.bip65_height, entry.height)
+	add(&deployments, "csv", p.csv_height, entry.height)
+	add(&deployments, "segwit", p.segwit_height, entry.height)
+
+	// Version-bits deployments, as Core's parameters define them (taproot,
+	// and testdummy on regtest). Forseti itself enforces taproot from a fixed
+	// height; this reports the BIP9 history.
+	for &dep in chain.bip9_deployments(p) {
+		cache := make(chain.Bip9_Cache, 64, context.temp_allocator)
+		info := chain.bip9_info(entry, &dep, &cache)
+		bip9 := make(json.Object, 9, context.temp_allocator)
+		if info.has_stats {
+			bip9["bit"] = json.Value(json.Integer(i64(dep.bit)))
+		}
+		bip9["start_time"] = json.Value(json.Integer(dep.start_time))
+		bip9["timeout"] = json.Value(json.Integer(dep.timeout))
+		bip9["min_activation_height"] = json.Value(json.Integer(i64(dep.min_activation_height)))
+		bip9["status"] = json.Value(json.String(chain.bip9_state_name(info.current)))
+		bip9["since"] = json.Value(json.Integer(i64(info.since)))
+		bip9["status_next"] = json.Value(json.String(chain.bip9_state_name(info.next)))
+		if info.has_stats {
+			stats := make(json.Object, 5, context.temp_allocator)
+			stats["period"] = json.Value(json.Integer(i64(info.period)))
+			stats["elapsed"] = json.Value(json.Integer(i64(info.elapsed)))
+			stats["count"] = json.Value(json.Integer(i64(info.count)))
+			if info.threshold > 0 || info.possible {
+				stats["threshold"] = json.Value(json.Integer(i64(info.threshold)))
+				stats["possible"] = json.Value(json.Boolean(info.possible))
+			}
+			bip9["statistics"] = json.Value(stats)
+			sig := make([]byte, len(info.signalling), context.temp_allocator)
+			for s, i in info.signalling {
+				sig[i] = s ? '#' : '-'
+			}
+			bip9["signalling"] = json.Value(json.String(string(sig)))
+		}
+		d := make(json.Object, 4, context.temp_allocator)
+		d["type"] = json.Value(json.String("bip9"))
+		active := false
+		if info.active_since >= 0 {
+			d["height"] = json.Value(json.Integer(i64(info.active_since)))
+			active = info.active_since <= entry.height + 1
+		}
+		d["active"] = json.Value(json.Boolean(active))
+		d["bip9"] = json.Value(bip9)
+		deployments[dep.name] = json.Value(d)
+	}
 
 	obj := make(json.Object, 3, context.temp_allocator)
-	obj["hash"] = json.Value(json.String(_hash_to_hex(hash)))
-	obj["height"] = json.Value(json.Integer(i64(height)))
+	obj["hash"] = json.Value(json.String(_hash_to_hex(entry.hash)))
+	obj["height"] = json.Value(json.Integer(i64(entry.height)))
 	obj["deployments"] = json.Value(deployments)
 	return _make_result(json.Value(obj), srv._current_id)
 }

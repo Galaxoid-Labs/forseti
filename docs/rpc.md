@@ -29,23 +29,38 @@ and `listwithdrawalstatus` (see below).
 synced from Forseti (signet, 160,000 blocks) and every read-only RPC was
 called on both: 389 calls — 65 blocks at every verbosity, `getblockstats`,
 headers, every script type through `decodescript`/`validateaddress`, the
-UTXO-set hashes, and the error cases. All fields, number formats, error codes
-and error messages agree except where the two nodes hold different state
-(mempool, header count) and for the items listed here:
+UTXO-set hashes, and the error cases. On top of that, randomized inputs were
+run through both nodes: 100,000 scripts through `decodescript` (miniscript
+descriptors, assembly, types), 26,000 valid and damaged addresses through
+`validateaddress` (messages and the positions of the wrong characters), 927
+calls with missing, extra or wrongly typed arguments, and `getdeploymentinfo`
+at every height of a 450-block regtest chain that takes a version-bits
+deployment from `defined` to `active`. All fields, number formats, error
+codes and error messages agree. What still differs:
 
-- `validateaddress` on a bad Bech32 string returns Core's message but an empty
-  `error_locations` (Core locates the wrong characters).
-- `decodescript` describes the P2WSH form of a multisig as `wsh(multi(…))`
-  like Core, but other scripts as `addr(…)` where Core can write miniscript
-  (`wsh(0)`).
-- `getdeploymentinfo` reports taproot as `buried`; Core as `bip9`.
-- `getblockchaininfo` keeps the `softforks` object Core removed in v23.
-- A call with too many arguments is answered, not refused.
-- `getmempoolinfo` fee floors and `maxdatacarriersize` show Forseti's more
-  conservative relay defaults (see usage.md).
+- State: the two nodes hold different mempools and may know a different
+  number of headers.
+- Help text. `help <method>` — and the reply to a call with the wrong number
+  of arguments, which is that text with code `-1` — is Forseti's own, shorter
+  wording. The first line (the usage) is the same.
+- Relay policy on Bitcoin networks. `getmempoolinfo`/`getnetworkinfo` show
+  Forseti's deliberately conservative defaults (1 sat/vB minimum fee, one
+  OP_RETURN of at most 83 bytes) where Core v30 shows its own. On
+  `--network=ecash` the defaults are Core's. See usage.md.
+- `verificationprogress` on mainnet is estimated from a more recent
+  transaction-count anchor than Core v30 ships, so mid-sync values differ
+  slightly (as they do between Core releases); the formula is Core's, and the
+  test networks use Core's anchors.
+
+Argument checking is Core's: a call with too few or too many arguments is
+answered with the help text (`-1`), and an argument of the wrong JSON type
+with `-3` and Core's message (`Wrong type passed: { "Position 1 (height)":
+"JSON value of type string is not of expected type number" }`), before the
+method runs. Forseti's own methods are not checked this way.
 
 Amounts print with 8 decimals and other numbers (difficulty, hash rate,
-progress) with 16 significant digits. Bad argument values are `-8`
+progress, ping time) with up to 16 significant digits (`1`, `0.05`), as Core
+prints them. Bad argument values are `-8`
 (`RPC_INVALID_PARAMETER`) with Core's wording — `blockhash must be of length
 64 (not 2, for 'zz')` — and `warnings` fields are arrays.
 
@@ -83,7 +98,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getchainstates` | Yes | Always one fully validated chainstate (no assumeutxo snapshots) |
 | `getchaintips` | Yes | |
 | `getchaintxstats` | Yes | |
-| `getdeploymentinfo` | Yes | Buried-style (hardcoded activation heights, no versionbits) |
+| `getdeploymentinfo` | Yes | Core's format: buried deployments by height (active for the next block), version-bits deployments with their BIP9 state from Core's state machine — taproot (`bip9`; `always active` on signet/testnet4/regtest, its real signalling history on mainnet/testnet3) and regtest's `testdummy`, with `since`, `statistics` and the `signalling` string. Any block in the index can be named |
 | `getdescriptoractivity` | Yes | Receives from block outputs, spends from undo data; optional mempool |
 | `getdifficulty` | Yes | |
 | `getmempoolancestors` | Yes | Verbose and non-verbose modes |
@@ -93,7 +108,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getrawmempool` | Yes | `verbose`, or `mempool_sequence` for `{txids, mempool_sequence}` |
 | `gettxout` | Yes | |
 | `gettxoutproof` | Yes | Partial merkle tree proof |
-| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` is instant on datadirs with rolling UTXO stats (no `transactions`/`bogosize` then). With `--coinstatsindex`, `"muhash"` and `"none"` are answered from the index instead (unless `use_index` is false): instantly, for the tip or any block given as `hash_or_height` (height or hash, including blocks reorged out), with Core's extra fields `total_unspendable_amount` and `block_info` (`prevout_spent`, `coinbase`, `new_outputs_ex_coinbase`, `unspendable`, `unspendables` by cause) and without `transactions`/`disk_size`. As in Core, the index counts the genesis coinbase as unspendable. Without the index a specific block is refused. `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
+| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` scans too (no hash; `bogosize` and `transactions` come only from a scan). With `--coinstatsindex`, `"muhash"` and `"none"` are answered from the index instead (unless `use_index` is false): instantly, for the tip or any block given as `hash_or_height` (height or hash, including blocks reorged out), with Core's extra fields `total_unspendable_amount` and `block_info` (`prevout_spent`, `coinbase`, `new_outputs_ex_coinbase`, `unspendable`, `unspendables` by cause) and without `transactions`/`disk_size`. As in Core, the index counts the genesis coinbase as unspendable. Without the index a specific block is refused. `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
 | `gettxspendingprevout` | Yes | Mempool scan for the tx spending each outpoint |
 | `importmempool` | — | assumeutxo/snapshot-adjacent (not implemented) |
 | `loadtxoutset` | — | assumeutxo (not implemented) |
@@ -132,7 +147,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 
 | Method | Status | Notes |
 |--------|--------|-------|
-| `getblocktemplate` | Yes | segwit rule required; feerate-ordered selection with in-mempool parents; mode=proposal; per-tx sigops reported as 0; no longpoll |
+| `getblocktemplate` | Yes | segwit rule required; `rules` as Core lists them (`csv`, `!segwit`, `!signet`, active version-bits deployments), `vbavailable` and `version` from Core's ComputeBlockVersion; feerate-ordered selection with in-mempool parents; mode=proposal; per-tx sigops reported as 0; no longpoll |
 | `getmininginfo` | Yes | |
 | `getnetworkhashps` | Yes | |
 | `getprioritisedtransactions` | Yes | Dumps the mempool fee-delta map (in_mempool, modified_fee) |
@@ -171,7 +186,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `createrawtransaction` | Yes | |
 | `decodepsbt` | Yes | Base64 PSBT → JSON, computes fee when UTXOs present |
 | `decoderawtransaction` | Yes | |
-| `decodescript` | Yes | `desc`, `p2sh` address and `segwit` object under Core's wrapping rules |
+| `decodescript` | Yes | `desc`, `p2sh` address and `segwit` object under Core's wrapping rules. The P2WSH descriptor is miniscript when the script is a sane miniscript (`wsh(and_v(v:pk(…),older(144)))`), a port of Core's decoder and sanity checks; `asm` follows Core's ScriptToAsmStr (small pushes as numbers) |
 | `descriptorprocesspsbt` | — | Requires signing with descriptor private keys; the descriptor engine is watch-only (no xprv/WIF), so blocked |
 | `finalizepsbt` | Yes | Standard scripts (single-sig/multisig/P2TR key-path); extracts network tx when complete |
 | `fundrawtransaction` | — | Requires wallet UTXO selection |
@@ -194,7 +209,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getindexinfo` | Yes | Reports block filter index, txindex and coinstatsindex |
 | `getzmqnotifications` | Yes | The configured `--zmqpub*` publishers |
 | `signmessagewithprivkey` | Yes | |
-| `validateaddress` | Yes | Invalid addresses return `error` / `error_locations` like Core |
+| `validateaddress` | Yes | Port of Core's DecodeDestination: the same error for every kind of bad address, `error_locations` with the positions of up to two wrong Bech32 characters, and the address echoed in canonical form |
 | `verifymessage` | Yes | |
 
 ## Drivechain RPCs (forseti-specific)

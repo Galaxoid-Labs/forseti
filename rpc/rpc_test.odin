@@ -377,7 +377,7 @@ test_getblockchaininfo :: proc(t: ^testing.T) {
 	testing.expect(t, hash_ok, "bestblockhash should be string")
 
 	// Check difficulty present and positive
-	diff, diff_ok := obj["difficulty"].(json.Float)
+	diff, diff_ok := _double_of(obj["difficulty"])
 	testing.expect(t, diff_ok, "difficulty should be float")
 	testing.expect(t, diff > 0, "difficulty should be positive")
 
@@ -390,7 +390,7 @@ test_getblockchaininfo :: proc(t: ^testing.T) {
 	testing.expect(t, mt_ok, "mediantime should be integer")
 
 	// Check verificationprogress present
-	vp, vp_ok := obj["verificationprogress"].(json.Float)
+	vp, vp_ok := _double_of(obj["verificationprogress"])
 	testing.expect(t, vp_ok, "verificationprogress should be float")
 	testing.expect(t, vp > 0.0 && vp <= 1.0, fmt.tprintf("verificationprogress should be 0..1, got %f", vp))
 
@@ -404,27 +404,10 @@ test_getblockchaininfo :: proc(t: ^testing.T) {
 	testing.expect(t, pruned_ok, "pruned should be boolean")
 	testing.expect(t, !pruned, "should not be pruned")
 
-	// Check softforks matches Bitcoin Core format
-	sf, sf_ok := obj["softforks"].(json.Object)
-	testing.expect(t, sf_ok, "softforks should be object")
-	if sf_ok {
-		// Check segwit fork as representative example
-		segwit, sw_ok := sf["segwit"].(json.Object)
-		testing.expect(t, sw_ok, "softforks.segwit should be object")
-		if sw_ok {
-			stype, st_ok := segwit["type"].(json.String)
-			testing.expect(t, st_ok, "segwit.type should be string")
-			testing.expect(t, stype == "buried", fmt.tprintf("segwit.type should be 'buried', got '%s'", stype))
-
-			active, a_ok := segwit["active"].(json.Boolean)
-			testing.expect(t, a_ok, "segwit.active should be boolean")
-			testing.expect(t, active, "segwit should be active on regtest")
-
-			sh, sh_ok := segwit["height"].(json.Integer)
-			testing.expect(t, sh_ok, "segwit.height should be integer")
-			testing.expect_value(t, int(sh), 0) // regtest activates at 0
-		}
-	}
+	// Core removed "softforks" from getblockchaininfo in v24 (getdeploymentinfo
+	// replaces it).
+	_, has_softforks := obj["softforks"]
+	testing.expect(t, !has_softforks, "softforks is no longer part of getblockchaininfo")
 }
 
 @(test)
@@ -477,7 +460,7 @@ test_getblock_verbose :: proc(t: ^testing.T) {
 	_, vh_ok := obj["versionHex"].(json.String)
 	testing.expect(t, vh_ok, "versionHex should be string")
 
-	_, diff_ok := obj["difficulty"].(json.Float)
+	_, diff_ok := _double_of(obj["difficulty"])
 	testing.expect(t, diff_ok, "difficulty should be float")
 
 	_, mt_ok := obj["mediantime"].(json.Integer)
@@ -773,7 +756,7 @@ test_getblockheader_verbose :: proc(t: ^testing.T) {
 	testing.expect(t, vh_ok, "versionHex should be string")
 
 	// Check difficulty present
-	_, diff_ok := obj["difficulty"].(json.Float)
+	_, diff_ok := _double_of(obj["difficulty"])
 	testing.expect(t, diff_ok, "difficulty should be float")
 
 	// Check mediantime present
@@ -817,7 +800,7 @@ test_getdifficulty :: proc(t: ^testing.T) {
 	_, has_err := resp.error.?
 	testing.expect(t, !has_err, "should not error")
 
-	result, ok := resp.result.(json.Float)
+	result, ok := _double_of(resp.result)
 	testing.expect(t, ok, "result should be float")
 	testing.expect(t, result > 0, "difficulty should be positive")
 }
@@ -1307,14 +1290,14 @@ test_getmininginfo :: proc(t: ^testing.T) {
 	testing.expect(t, b_ok, "blocks should be integer")
 	testing.expect_value(t, int(blocks), 4)
 
-	_, d_ok := obj["difficulty"].(json.Float)
+	_, d_ok := _double_of(obj["difficulty"])
 	testing.expect(t, d_ok, "difficulty should be float")
 
 	chain_name, c_ok := obj["chain"].(json.String)
 	testing.expect(t, c_ok, "chain should be string")
 	testing.expect(t, chain_name == "regtest", "chain should be regtest")
 
-	_, nh_ok := obj["networkhashps"].(json.Float)
+	_, nh_ok := _double_of(obj["networkhashps"])
 	testing.expect(t, nh_ok, "networkhashps should be float")
 
 	ptx, ptx_ok := obj["pooledtx"].(json.Integer)
@@ -1333,7 +1316,7 @@ test_getnetworkhashps :: proc(t: ^testing.T) {
 	_, has_err := resp.error.?
 	testing.expect(t, !has_err, "should not error")
 
-	result, ok := resp.result.(json.Float)
+	result, ok := _double_of(resp.result)
 	testing.expect(t, ok, "result should be float")
 	testing.expect(t, result >= 0, "hashps should be non-negative")
 }
@@ -2995,4 +2978,201 @@ test_validateaddress_testnet_p2sh :: proc(t: ^testing.T) {
 		_, has_error := bad["error"].(json.String)
 		testing.expect(t, has_error, "an invalid address carries an error")
 	}
+}
+
+// Expected values in the four tests below are Bitcoin Core v30.6's answers.
+
+@(test)
+test_wsh_miniscript_descriptor_matches_core :: proc(t: ^testing.T) {
+	hex :: proc(s: string) -> []byte {
+		b, _ := _hex_decode(s)
+		return b
+	}
+	K1 :: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+	K2 :: "03f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+	K3 :: "02e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+	testing.expect_value(t, _wsh_descriptor(hex("21" + K1 + "ad029000b2")),
+		"wsh(and_v(v:pk(" + K1 + "),older(144)))#8tvv6dk4")
+	testing.expect_value(t, _wsh_descriptor(hex("21" + K1 + "ac736421" + K2 + "ad0164b168")),
+		"wsh(or_d(pk(" + K1 + "),and_v(v:pk(" + K2 + "),after(100))))#cy98kh3j")
+	testing.expect_value(t, _wsh_descriptor(hex("21" + K1 + "ac7c21" + K2 + "ac937c21" + K3 + "ac935287")),
+		"wsh(thresh(2,pk(" + K1 + "),s:pk(" + K2 + "),s:pk(" + K3 + ")))#rupkfav5")
+	testing.expect_value(t, _wsh_descriptor(hex("5121" + K1 + "21" + K2 + "52ae")),
+		"wsh(multi(1," + K1 + "," + K2 + "))#sqdamda9")
+	// pk_h cannot be inferred (no key for the hash), and a bare pk() is not
+	// used either: both fall back to addr().
+	testing.expect_value(t, _wsh_descriptor(hex("21" + K1 + "ac6476a914000102030405060708090a0b0c0d0e0f1011121388ad0164b268")), "")
+	// Not a script at all.
+	testing.expect_value(t, _wsh_descriptor(hex("4c")), "")
+
+	// Script assembly: small pushes are numbers, signatures show their hash type.
+	testing.expect_value(t, _script_asm(hex("029000b2")), "144 OP_CHECKSEQUENCEVERIFY")
+	testing.expect_value(t, _script_asm(hex("4f005160")), "-1 0 1 16")
+	testing.expect_value(t, _script_asm(hex("bb")), "OP_UNKNOWN")
+}
+
+@(test)
+test_decode_destination_matches_core :: proc(t: ^testing.T) {
+	sp := &consensus.SIGNET_PARAMS
+	check_bad :: proc(t: ^testing.T, sp: ^consensus.Chain_Params, addr, want_err: string, want_locs: []int, loc := #caller_location) {
+		dest, err, locs := _decode_destination(addr, sp)
+		testing.expect_value(t, dest.kind, Destination_Kind.None, loc)
+		testing.expect_value(t, err, want_err, loc)
+		testing.expect_value(t, len(locs), len(want_locs), loc)
+		if len(locs) == len(want_locs) {
+			for l, i in locs {
+				testing.expect_value(t, l, want_locs[i], loc)
+			}
+		}
+	}
+	// One and two substituted characters are located exactly.
+	check_bad(t, sp, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy", "Invalid Bech32 checksum", {41})
+	check_bad(t, sp, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxqjzsy", "Invalid Bech32 checksum", {37, 41})
+	check_bad(t, sp, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsb", "Invalid Base 32 character", {41})
+	check_bad(t, sp, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "Invalid or unsupported Segwit (Bech32) or Base58 encoding.", {})
+	check_bad(t, sp, "2N1LGaGg836mqSQqiuUBLfcyGBhyZbremDY", "Invalid checksum or length of Base58 address (P2PKH or P2SH)", {})
+
+	// Upper case is accepted and re-encoded in lower case.
+	dest, err, _ := _decode_destination("TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX", sp)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, dest.kind, Destination_Kind.Witness_V0_Keyhash)
+	testing.expect_value(t, _destination_address(dest, sp), "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+	testing.expect_value(t, _bytes_to_hex(_destination_script(dest)), "0014751e76e8199196d454941c45d1b3a323f1433bd6")
+
+	// Pay-to-anchor and P2SH (a 35-character address).
+	dest, _, _ = _decode_destination("tb1pfees9rn5nz", sp)
+	testing.expect_value(t, dest.kind, Destination_Kind.Anchor)
+	testing.expect_value(t, _bytes_to_hex(_destination_script(dest)), "51024e73")
+	dest, _, _ = _decode_destination("2N1LGaGg836mqSQqiuUBLfcyGBhyZbremDX", sp)
+	testing.expect_value(t, dest.kind, Destination_Kind.SH)
+	testing.expect_value(t, _bytes_to_hex(_destination_script(dest)), "a91458b53ea7f832e8f096e896b8713a8c6df0e892ca87")
+}
+
+@(test)
+test_check_args_matches_core :: proc(t: ^testing.T) {
+	arr :: proc(args: ..json.Value) -> json.Value {
+		a := make(json.Array, len(args), context.temp_allocator)
+		copy(a[:], args)
+		return json.Value(a)
+	}
+	// Too few / too many arguments: the help text, code -1.
+	code, msg, ok := _check_args("getblockhash", arr())
+	testing.expect(t, !ok)
+	testing.expect_value(t, code, RPC_Error_Code.Misc_Error)
+	testing.expect(t, strings.has_prefix(msg, "getblockhash"), "help text expected")
+	code, _, ok = _check_args("getblockcount", arr(json.Value(json.Integer(1))))
+	testing.expect(t, !ok)
+	testing.expect_value(t, code, RPC_Error_Code.Misc_Error)
+
+	// Wrong JSON type: code -3 with Core's message.
+	code, msg, ok = _check_args("getblockhash", arr(json.Value(json.String("a"))))
+	testing.expect(t, !ok)
+	testing.expect_value(t, code, RPC_Error_Code.Type_Error)
+	testing.expect_value(t, msg, "Wrong type passed:\n{\n    \"Position 1 (height)\": \"JSON value of type string is not of expected type number\"\n}")
+	_, msg, ok = _check_args("getblockheader", arr(json.Value(json.Integer(0)), json.Value(json.String("x"))))
+	testing.expect(t, !ok)
+	testing.expect_value(t, msg, "Wrong type passed:\n{\n    \"Position 1 (blockhash)\": \"JSON value of type number is not of expected type string\",\n    \"Position 2 (verbose)\": \"JSON value of type string is not of expected type bool\"\n}")
+
+	// Fine: correct types, an omitted optional, an untyped argument
+	// (verbosity takes a number or a bool), the optional middle argument.
+	_, _, ok = _check_args("getblockhash", arr(json.Value(json.Integer(1))))
+	testing.expect(t, ok)
+	_, _, ok = _check_args("getblock", arr(json.Value(json.String("00")), json.Value(json.Boolean(true))))
+	testing.expect(t, ok)
+	_, _, ok = _check_args("prioritisetransaction", arr(json.Value(json.String("00")), json.Value(json.Null{}), json.Value(json.Integer(5))))
+	testing.expect(t, ok)
+	// Forseti's own methods are not checked.
+	_, _, ok = _check_args("getnodestatus", arr(json.Value(json.Integer(1)), json.Value(json.Integer(2))))
+	testing.expect(t, ok)
+}
+
+@(test)
+test_getdeploymentinfo_bip9_matches_core :: proc(t: ^testing.T) {
+	// Blocks mined on regtest signal testdummy (bit 28) the way Core's miner
+	// does, so it goes defined -> started (144) -> locked_in (288) -> active (432).
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "deploy_bip9", 5)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+	gen := _handle_generatetoaddress(srv, _make_params(json.Value(json.Integer(300)), json.Value(json.String("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"))))
+	_, gen_err := gen.error.?
+	testing.expect(t, !gen_err, "generatetoaddress should mine 300 blocks")
+	if len(cs.active_chain) < 301 {
+		return
+	}
+
+	at :: proc(t: ^testing.T, srv: ^RPC_Server, cs: ^chain.Chain_State, height: int) -> json.Object {
+		p := _make_params(json.Value(json.String(_hash_to_hex(cs.active_chain[height]))))
+		resp := _handle_getdeploymentinfo(srv, p)
+		obj, _ := resp.result.(json.Object)
+		deps, _ := obj["deployments"].(json.Object)
+		return deps
+	}
+	bip9_of :: proc(deps: json.Object, name: string) -> (dep: json.Object, bip9: json.Object) {
+		dep, _ = deps[name].(json.Object)
+		bip9, _ = dep["bip9"].(json.Object)
+		return
+	}
+
+	// Height 100: still defined.
+	_, b := bip9_of(at(t, srv, cs, 100), "testdummy")
+	testing.expect_value(t, b["status"].(json.String), "defined")
+	testing.expect_value(t, b["status_next"].(json.String), "defined")
+	_, has_stats := b["statistics"]
+	testing.expect(t, !has_stats, "no statistics while defined")
+
+	// Height 143 is the last block of the first period: the next block starts.
+	_, b = bip9_of(at(t, srv, cs, 143), "testdummy")
+	testing.expect_value(t, b["status"].(json.String), "defined")
+	testing.expect_value(t, b["status_next"].(json.String), "started")
+
+	// Height 200: started since 144, every block of the period signalling.
+	_, b = bip9_of(at(t, srv, cs, 200), "testdummy")
+	testing.expect_value(t, b["status"].(json.String), "started")
+	testing.expect_value(t, b["since"].(json.Integer), 144)
+	testing.expect_value(t, b["bit"].(json.Integer), 28)
+	stats, _ := b["statistics"].(json.Object)
+	testing.expect_value(t, stats["period"].(json.Integer), 144)
+	testing.expect_value(t, stats["threshold"].(json.Integer), 108)
+	testing.expect_value(t, stats["elapsed"].(json.Integer), 57)
+	testing.expect_value(t, stats["count"].(json.Integer), 57)
+	testing.expect_value(t, stats["possible"].(json.Boolean), true)
+	testing.expect_value(t, len(b["signalling"].(json.String)), 57)
+
+	// Height 300: locked in since 288; active from 432, not yet.
+	d, b2 := bip9_of(at(t, srv, cs, 300), "testdummy")
+	testing.expect_value(t, b2["status"].(json.String), "locked_in")
+	testing.expect_value(t, b2["since"].(json.Integer), 288)
+	testing.expect_value(t, d["active"].(json.Boolean), false)
+	stats, _ = b2["statistics"].(json.Object)
+	_, has_threshold := stats["threshold"]
+	testing.expect(t, !has_threshold, "locked_in reports no threshold")
+
+	// Taproot is always active on regtest; buried deployments are active for
+	// the NEXT block (height + 1 >= activation height).
+	d, b = bip9_of(at(t, srv, cs, 0), "taproot")
+	testing.expect_value(t, d["type"].(json.String), "bip9")
+	testing.expect_value(t, d["active"].(json.Boolean), true)
+	testing.expect_value(t, d["height"].(json.Integer), 0)
+	testing.expect_value(t, b["start_time"].(json.Integer), -1)
+	csv, _ := at(t, srv, cs, 0)["csv"].(json.Object)
+	testing.expect_value(t, csv["active"].(json.Boolean), true)
+	testing.expect_value(t, csv["height"].(json.Integer), 1)
+}
+
+@(test)
+test_double_prints_like_core :: proc(t: ^testing.T) {
+	// Core prints a double with %.16g and an amount with 8 decimals.
+	text :: proc(v: json.Value) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		_write_json_value(&b, v)
+		return strings.to_string(b)
+	}
+	testing.expect_value(t, text(_double(1.0)), "1")
+	testing.expect_value(t, text(_double(0.0)), "0")
+	testing.expect_value(t, text(_double(0.05)), "0.05")
+	testing.expect_value(t, text(_double(0.03988654501291656)), "0.03988654501291656")
+	testing.expect_value(t, text(json.Value(json.Float(1.0))), "1.00000000") // an amount
+	f, ok := _double_of(_double(4.656542373906925e-10))
+	testing.expect(t, ok)
+	testing.expect_value(t, f, 4.656542373906925e-10)
 }

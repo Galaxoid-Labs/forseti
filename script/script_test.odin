@@ -2197,3 +2197,27 @@ test_ecash_script_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, spend(ecx, cltv, ECASH_REPLAY_LOCKTIME - 1), Script_Error.None)
 	testing.expect_value(t, spend(ecx, cltv, ECASH_REPLAY_LOCKTIME + 1), Script_Error.None)
 }
+
+@(test)
+test_classify_script_matches_core_solver :: proc(t: ^testing.T) {
+	// Expected types are Bitcoin Core's Solver results (decodescript "type").
+	// A v1 witness program that is not 32 bytes is witness_unknown, like v2+.
+	v1_33 := make([]byte, 35, context.temp_allocator)
+	v1_33[0], v1_33[1] = 0x51, 33
+	testing.expect_value(t, classify_script(v1_33), Script_Type.Witness_Unknown)
+	// A v0 program of another size is non-standard.
+	v0_21 := make([]byte, 23, context.temp_allocator)
+	v0_21[0], v0_21[1] = 0x00, 21
+	testing.expect_value(t, classify_script(v0_21), Script_Type.Non_Standard)
+	// OP_RETURN followed by pushes only is null data; by anything else it is not.
+	testing.expect_value(t, classify_script([]byte{0x6a, 0x02, 0xaa, 0xbb}), Script_Type.Null_Data)
+	testing.expect_value(t, classify_script([]byte{0x6a}), Script_Type.Null_Data)
+	testing.expect_value(t, classify_script([]byte{0x6a, 0xac}), Script_Type.Non_Standard)
+	testing.expect_value(t, classify_script([]byte{0x6a, 0x05, 0xaa}), Script_Type.Non_Standard)
+	// P2PK needs a key whose first byte matches its length.
+	pk := make([]byte, 35, context.temp_allocator)
+	pk[0], pk[1], pk[34] = 33, 0x02, 0xac
+	testing.expect_value(t, classify_script(pk), Script_Type.P2PK)
+	pk[1] = 0x05
+	testing.expect_value(t, classify_script(pk), Script_Type.Non_Standard)
+}

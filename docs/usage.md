@@ -201,11 +201,12 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--limitancestorsize=<kvB>` | Max ancestor chain size in kvB | `101` |
 | `--limitdescendantcount=<N>` | Max unconfirmed descendant count per tx | `25` |
 | `--limitdescendantsize=<kvB>` | Max descendant chain size in kvB | `101` |
-| `--minrelaytxfee=<BTC/kvB>` | Minimum relay fee rate | `0.00001000` |
-| `--incrementalrelayfee=<BTC/kvB>` | Fee rate increment for RBF and mempool limiting | `0.00001000` |
+| `--minrelaytxfee=<BTC/kvB>` | Minimum relay fee rate | `0.00001000` (eCash: `0.00000100`) |
+| `--incrementalrelayfee=<BTC/kvB>` | Fee rate increment for RBF and mempool limiting | `0.00001000` (eCash: `0.00000100`) |
 | `--dustrelayfee=<BTC/kvB>` | Dust threshold fee rate | `0.00003000` |
 | `--datacarrier=<0\|1>` | Allow OP_RETURN outputs | `1` |
-| `--datacarriersize=<bytes>` | Max OP_RETURN script size | `83` |
+| `--datacarriersize=<bytes>` | Max OP_RETURN script size | `83` (eCash: `100000`) |
+| `--datacarriercount=<N>` | Max OP_RETURN outputs per transaction | `1` (eCash: unlimited) |
 | `--permitbaremultisig=<0\|1>` | Allow bare multisig outputs | `1` |
 | `--blocksonly` | Disable tx relay, only sync blocks | `false` |
 | `--persistmempool=<0\|1>` | Save/load mempool on shutdown/startup | `1` |
