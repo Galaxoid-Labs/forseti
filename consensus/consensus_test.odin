@@ -1141,3 +1141,27 @@ test_signet_block_without_solution :: proc(t: ^testing.T) {
 	block.txs[0] = cb
 	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.Bad_Signet_Signature)
 }
+
+@(test)
+test_minimum_chain_work_constants :: proc(t: ^testing.T) {
+	r, ok := u256_parse_hex("0x01ff")
+	testing.expect(t, ok)
+	testing.expect(t, r[30] == 0x01 && r[31] == 0xff && r[29] == 0)
+	odd, ok2 := u256_parse_hex("abc")
+	testing.expect(t, ok2 && odd[30] == 0x0a && odd[31] == 0xbc)
+	_, bad := u256_parse_hex("xyz")
+	testing.expect(t, !bad)
+	_, long := u256_parse_hex("00000000000000000000000000000000000000000000000000000000000000001")
+	testing.expect(t, !long)
+
+	// Core v30 values; networks without a minimum stay zero.
+	testing.expect(t, !u256_is_zero(MAINNET_PARAMS.minimum_chain_work))
+	testing.expect_value(t, MAINNET_PARAMS.minimum_chain_work[31], u8(0x68))
+	testing.expect_value(t, MAINNET_PARAMS.minimum_chain_work[20], u8(0xde))
+	testing.expect(t, !u256_is_zero(TESTNET3_PARAMS.minimum_chain_work))
+	testing.expect(t, !u256_is_zero(TESTNET4_PARAMS.minimum_chain_work))
+	testing.expect_value(t, SIGNET_PARAMS.minimum_chain_work[31], u8(0x1a))
+	testing.expect(t, u256_is_zero(REGTEST_PARAMS.minimum_chain_work))
+	// eCash's is above Bitcoin's v30 value and below the work at its fork.
+	testing.expect(t, u256_compare(ECASH_PARAMS.minimum_chain_work, MAINNET_PARAMS.minimum_chain_work) > 0)
+}

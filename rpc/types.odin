@@ -20,6 +20,7 @@ RPC_Error_Code :: enum i32 {
 	// Bitcoin-specific
 	Misc_Error       = -1,
 	Type_Error       = -3, // RPC_TYPE_ERROR: an argument of the wrong JSON type
+	In_Initial_Download = -10, // RPC_CLIENT_IN_INITIAL_DOWNLOAD
 	In_Warmup        = -28, // RPC_IN_WARMUP: node still starting up (Core parity)
 	Block_Not_Found  = -5,
 	Invalid_Parameter = -8, // RPC_INVALID_PARAMETER: a well-formed argument with an unacceptable value

@@ -321,6 +321,7 @@ set_signet_challenge :: proc(p: ^Chain_Params, challenge: []byte) -> bool {
 	p.signet_challenge_len = len(challenge)
 	p.network_magic = signet_magic(challenge)
 	p.assumevalid_height = 0
+	p.minimum_chain_work = {}
 	p.assumed_chain_tx = 0
 	p.assumed_chain_tx_time = 0
 	p.assumed_tx_rate = 0

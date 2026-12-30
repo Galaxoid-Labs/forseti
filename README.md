@@ -21,7 +21,7 @@ testnet3. 378 tests across 13 packages.
   cold-cache IBD), assumevalid
 - **Headers-first IBD** with multi-peer download, compact blocks (BIP152),
   and encrypted v2 transport (BIP324) with automatic v1 fallback both ways
-- **Bitcoin Core-compatible surface** — 87 of Core v30's 94 non-wallet RPCs
+- **Bitcoin Core-compatible surface** — 90 of Core v30's 95 non-wallet RPCs
   (incl. the BIP174 PSBT family), cookie auth, `bitcoin.conf`-style config,
   Core CLI flag names, [electrs](https://github.com/romanz/electrs) runs against it unmodified
 - **Built-in wallet backend** — an [Esplora-compatible REST API](docs/integrations.md#built-in-esplora-rest-api-recommended-no-sidecar)

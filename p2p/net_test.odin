@@ -1428,3 +1428,347 @@ test_control_requests_fail_once_p2p_has_stopped :: proc(t: ^testing.T) {
 	testing.expect_value(t, res2, CONTROL_SHUTTING_DOWN)
 	testing.expect_value(t, len(cm.control_queue), 0)
 }
+
+// --- 2026-12-30: steady-state fetching, minimum chain work, forks ---
+
+// A bare chain state: genesis + `connected` connected blocks. Returns the
+// headers by height (index 0 = genesis).
+_test_chain :: proc(cs: ^chain.Chain_State, connected: int) -> [dynamic]wire.Block_Header {
+	cs.params = &consensus.REGTEST_PARAMS
+	cs.block_index = chain.block_index_init(allocator = context.temp_allocator)
+	cs.active_chain = make([dynamic]Hash256, 0, connected + 1, context.temp_allocator)
+	hdrs := make([dynamic]wire.Block_Header, 0, connected + 8, context.temp_allocator)
+	prev := HASH_ZERO
+	for i in 0 ..= connected {
+		hdr := wire.Block_Header{
+			version = 1, prev_hash = prev, merkle_root = HASH_ZERO,
+			timestamp = u32(1296688602 + i * 600), bits = 0x207fffff, nonce = u32(i),
+		}
+		prev = wire.block_header_hash(&hdr)
+		chain.block_index_add(&cs.block_index, &hdr, i, storage.Block_Status{.Valid_Header, .Has_Data, .Valid_Chain})
+		append(&cs.active_chain, prev)
+		append(&hdrs, hdr)
+	}
+	return hdrs
+}
+
+_test_header_on :: proc(cs: ^chain.Chain_State, parent: ^wire.Block_Header, height: int, nonce: u32) -> wire.Block_Header {
+	p := parent^
+	hdr := wire.Block_Header{
+		version = 1, prev_hash = wire.block_header_hash(&p), merkle_root = HASH_ZERO,
+		timestamp = u32(1296688602 + height * 600), bits = 0x207fffff, nonce = nonce,
+	}
+	chain.block_index_add(&cs.block_index, &hdr, height, storage.Block_Status{.Valid_Header})
+	return hdr
+}
+
+_test_peers :: proc(sm: ^Sync_Manager, n: int) -> map[Peer_Id]^Peer {
+	peers := make(map[Peer_Id]^Peer, context.temp_allocator)
+	for pi in 0 ..< n {
+		p := new(Peer, context.temp_allocator)
+		p.state = .Active
+		p.sending = true // queue outbound sends; never touch a socket
+		pid := Peer_Id(pi + 1)
+		peers[pid] = p
+		sm.peer_sync[pid] = Peer_Sync_State{}
+		append(&sm.peer_rr_list, pid)
+	}
+	return peers
+}
+
+_test_peers_free :: proc(peers: map[Peer_Id]^Peer) {
+	for _, p in peers {
+		for msg in p.send_queue {
+			delete(msg)
+		}
+		delete(p.send_queue)
+	}
+}
+
+// At a fork the queue must hold the blocks of the BEST header chain. It used
+// to bucket every index entry by height, so two blocks of one height
+// overwrote each other.
+@(test)
+test_download_queue_follows_best_chain :: proc(t: ^testing.T) {
+	cs := new(chain.Chain_State, context.temp_allocator)
+	hdrs := _test_chain(cs, 5)
+	stale := _test_header_on(cs, &hdrs[5], 6, 1000)
+	b6 := _test_header_on(cs, &hdrs[5], 6, 2000)
+	b7 := _test_header_on(cs, &b6, 7, 2001)
+
+	sm: Sync_Manager
+	sync_manager_init(&sm, cs, &consensus.REGTEST_PARAMS)
+	defer sync_manager_destroy(&sm)
+	_build_download_queue(&sm)
+
+	testing.expect_value(t, len(sm.blocks_to_download), 2)
+	if len(sm.blocks_to_download) == 2 {
+		testing.expect(t, sm.blocks_to_download[0] == wire.block_header_hash(&b6), "height 6 on the best chain")
+		testing.expect(t, sm.blocks_to_download[1] == wire.block_header_hash(&b7), "height 7")
+	}
+	for h in sm.blocks_to_download {
+		testing.expect(t, h != wire.block_header_hash(&stale), "the stale sibling is not queued")
+	}
+}
+
+// Core's nMinimumChainWork: no block download from a header chain below it.
+@(test)
+test_min_chain_work_gates_block_download :: proc(t: ^testing.T) {
+	cs := new(chain.Chain_State, context.temp_allocator)
+	hdrs := _test_chain(cs, 3)
+	_test_header_on(cs, &hdrs[3], 4, 77)
+
+	params := consensus.REGTEST_PARAMS
+	params.minimum_chain_work = consensus.u256_from_hex("ffffffffffff")
+	sm: Sync_Manager
+	sync_manager_init(&sm, cs, &params)
+	defer sync_manager_destroy(&sm)
+	peers := _test_peers(&sm, 2)
+	defer _test_peers_free(peers)
+
+	sm.state = .Syncing_Headers
+	_begin_block_download(&sm, &peers, 0)
+	testing.expect_value(t, sm.state, Sync_State.Idle)
+	testing.expect_value(t, len(sm.blocks_in_flight), 0)
+
+	// An announcement must not get around it either.
+	sm.state = .In_Sync
+	one := [1]wire.Block_Header{_test_header_on(cs, &hdrs[3], 4, 78)}
+	_handle_announced_headers(&sm, 1, one[:], &peers)
+	testing.expect_value(t, len(sm.blocks_in_flight), 0)
+
+	// With the minimum met the same call downloads.
+	params.minimum_chain_work = consensus.u256_from_hex("02")
+	_begin_block_download(&sm, &peers, 0)
+	testing.expect_value(t, sm.state, Sync_State.Downloading_Blocks)
+	testing.expect(t, len(sm.blocks_in_flight) > 0, "blocks requested")
+}
+
+// In_Sync: an announced block is requested from the announcer and TRACKED;
+// if it does not arrive another peer is asked.
+@(test)
+test_announced_block_is_tracked_and_refetched :: proc(t: ^testing.T) {
+	cs := new(chain.Chain_State, context.temp_allocator)
+	hdrs := _test_chain(cs, 5)
+	h6 := _test_header_on(cs, &hdrs[5], 6, 42)
+	hash6 := wire.block_header_hash(&h6)
+
+	sm: Sync_Manager
+	sync_manager_init(&sm, cs, &consensus.REGTEST_PARAMS)
+	defer sync_manager_destroy(&sm)
+	peers := _test_peers(&sm, 3)
+	defer _test_peers_free(peers)
+	sm.state = .In_Sync
+
+	one := [1]wire.Block_Header{h6}
+	_handle_announced_headers(&sm, 1, one[:], &peers)
+	owner, tracked := sm.blocks_in_flight[hash6]
+	testing.expect(t, tracked, "announced block is tracked")
+	testing.expect_value(t, owner, Peer_Id(1))
+	testing.expect_value(t, sm.peer_sync[1].blocks_in_flight, 1)
+
+	// A second announcement of the same block does not request it twice.
+	_handle_announced_headers(&sm, 2, one[:], &peers)
+	testing.expect_value(t, sm.blocks_in_flight[hash6], Peer_Id(1))
+	testing.expect_value(t, sm.peer_sync[2].blocks_in_flight, 0)
+
+	// Not stale yet: nothing changes.
+	sm.last_stall_check = 0
+	sync_check_stalls(&sm, &peers)
+	testing.expect_value(t, sm.blocks_in_flight[hash6], Peer_Id(1))
+
+	// Stale: moved to another peer, counts follow.
+	sm.block_request_time[hash6] -= TIP_BLOCK_REFETCH_SECS + 1
+	sm.last_stall_check = 0
+	sync_check_stalls(&sm, &peers)
+	owner = sm.blocks_in_flight[hash6]
+	testing.expect(t, owner != 1 && owner != 0, "re-requested from a different peer")
+	testing.expect_value(t, sm.peer_sync[1].blocks_in_flight, 0)
+	testing.expect_value(t, sm.peer_sync[owner].blocks_in_flight, 1)
+
+	// Arrived some other way: tracking is dropped.
+	cs.block_index.entries[hash6].status += {.Has_Data}
+	sm.block_request_time[hash6] -= TIP_BLOCK_REFETCH_SECS + 1
+	sm.last_stall_check = 0
+	sync_check_stalls(&sm, &peers)
+	testing.expect_value(t, len(sm.blocks_in_flight), 0)
+	testing.expect_value(t, sm.peer_sync[owner].blocks_in_flight, 0)
+}
+
+// Headers announced during block download are queued (in order) when the
+// queue runs out, not requested on the spot; and many missing blocks while
+// In_Sync resume the regular download.
+@(test)
+test_announced_headers_far_ahead_use_the_download_queue :: proc(t: ^testing.T) {
+	cs := new(chain.Chain_State, context.temp_allocator)
+	hdrs := _test_chain(cs, 5)
+	batch := make([dynamic]wire.Block_Header, 0, 40, context.temp_allocator)
+	parent := hdrs[5]
+	for i in 0 ..< 40 {
+		parent = _test_header_on(cs, &parent, 6 + i, u32(500 + i))
+		append(&batch, parent)
+	}
+
+	sm: Sync_Manager
+	sync_manager_init(&sm, cs, &consensus.REGTEST_PARAMS)
+	defer sync_manager_destroy(&sm)
+	peers := _test_peers(&sm, 2)
+	defer _test_peers_free(peers)
+
+	sm.state = .Downloading_Blocks
+	_handle_announced_headers(&sm, 1, batch[:], &peers)
+	testing.expect(t, sm.queue_stale, "queue marked for a rebuild")
+	testing.expect_value(t, len(sm.blocks_in_flight), 0)
+
+	sm.state = .In_Sync
+	sm.queue_stale = false
+	_handle_announced_headers(&sm, 1, batch[:], &peers)
+	testing.expect_value(t, sm.state, Sync_State.Downloading_Blocks)
+	testing.expect_value(t, len(sm.blocks_to_download), 40)
+	testing.expect(t, len(sm.blocks_in_flight) > 0 && len(sm.blocks_in_flight) <= 2 * MAX_BLOCKS_PER_PEER, "requested through the per-peer limits")
+}
+
+// Blocks staged in RAM ahead of the tip are bounded in bytes, not only by the window.
+@(test)
+test_staged_block_bytes_pause_requests :: proc(t: ^testing.T) {
+	cs := new(chain.Chain_State, context.temp_allocator)
+	hdrs := _test_chain(cs, 5)
+	parent := hdrs[5]
+	first: Hash256
+	for i in 0 ..< 10 {
+		parent = _test_header_on(cs, &parent, 6 + i, u32(900 + i))
+		if i == 0 { first = wire.block_header_hash(&parent) }
+	}
+
+	sm: Sync_Manager
+	sync_manager_init(&sm, cs, &consensus.REGTEST_PARAMS)
+	defer sync_manager_destroy(&sm)
+	peers := _test_peers(&sm, 2)
+	defer _test_peers_free(peers)
+	_build_download_queue(&sm)
+	sm.state = .Downloading_Blocks
+
+	cs.block_buffer_bytes = MAX_STAGED_BLOCK_BYTES
+	sync_request_blocks(&sm, &peers)
+	testing.expect_value(t, len(sm.blocks_in_flight), 0)
+	testing.expect_value(t, sm.download_cursor, 0)
+
+	// The block the tip is waiting for (requeued) is still asked for.
+	append(&sm.requeue_list, first)
+	sync_request_blocks(&sm, &peers)
+	testing.expect_value(t, len(sm.blocks_in_flight), 1)
+
+	cs.block_buffer_bytes = 0
+	sync_request_blocks(&sm, &peers)
+	testing.expect(t, len(sm.blocks_in_flight) > 1, "requests resume once the staging area drains")
+}
+
+// --- Address manager hardening ---
+
+_test_addr :: proc(a, b, c, d: byte, ts: u32) -> Known_Address {
+	bytes := make([]byte, 4, context.temp_allocator)
+	bytes[0], bytes[1], bytes[2], bytes[3] = a, b, c, d
+	return Known_Address{services = 1, net = .IPv4, addr = bytes, port = 8333, timestamp = ts}
+}
+
+// One peer (one source network) cannot take over the table, however many
+// addresses it sends and whatever timestamps it claims.
+@(test)
+test_addr_manager_resists_flooding :: proc(t: ^testing.T) {
+	am: Addr_Manager
+	addr_manager_init(&am)
+	defer addr_manager_destroy(&am)
+	NOW :: i64(1_800_000_000)
+
+	// 100 honest addresses from seeds, each its own /16.
+	for i in 0 ..< 100 {
+		ka := _test_addr(byte(20 + i / 200), byte(i), 1, 1, u32(NOW - 86400))
+		testing.expect(t, addr_manager_add(&am, &ka, 0, NOW))
+	}
+
+	// An attacker floods 20,000 addresses spread over many /16s, all stamped
+	// far in the future so that oldest-first eviction would never touch them.
+	attacker := addr_group_of_string("198.51.100.7")
+	accepted := 0
+	for i in 0 ..< 20_000 {
+		ka := _test_addr(byte(60 + i / 5000), byte(i / 20), byte(i % 20), 9, 0xffff_fff0)
+		if addr_manager_add(&am, &ka, attacker, NOW) {
+			accepted += 1
+		}
+	}
+	testing.expect_value(t, accepted, MAX_ADDRS_PER_SOURCE_GROUP)
+	testing.expect_value(t, addr_manager_count(&am), 100 + MAX_ADDRS_PER_SOURCE_GROUP)
+
+	// No stored time is in the future; the attacker's are aged, not trusted.
+	for ka in am.addresses {
+		testing.expect(t, i64(ka.timestamp) <= NOW, "timestamp clamped")
+	}
+
+	// One address network cannot hold more than its share either.
+	in_group := 0
+	for i in 0 ..< 250 {
+		ka := _test_addr(45, 67, byte(i), 1, u32(NOW))
+		if addr_manager_add(&am, &ka, addr_group_of_string(fmt.tprintf("%d.1.1.1", 100 + i % 50)), NOW) {
+			in_group += 1
+		}
+	}
+	testing.expect_value(t, in_group, MAX_ADDRS_PER_ADDR_GROUP)
+
+	// Unroutable and port-0 addresses are refused.
+	for bad in ([][4]byte{{10, 0, 0, 1}, {127, 0, 0, 1}, {192, 168, 1, 1}, {172, 16, 0, 1}, {0, 0, 0, 0}, {169, 254, 1, 1}, {224, 0, 0, 1}}) {
+		ka := _test_addr(bad[0], bad[1], bad[2], bad[3], u32(NOW))
+		testing.expect(t, !addr_manager_add(&am, &ka, 0, NOW), "unroutable refused")
+	}
+	zero_port := _test_addr(8, 8, 8, 8, u32(NOW))
+	zero_port.port = 0
+	testing.expect(t, !addr_manager_add(&am, &zero_port, 0, NOW))
+
+	// Removing entries gives the quota back.
+	before := am.by_source[attacker]
+	for i := len(am.addresses) - 1; i >= 0; i -= 1 {
+		if am.addresses[i].source_group == attacker {
+			_addr_manager_remove(&am, i)
+			break
+		}
+	}
+	testing.expect_value(t, am.by_source[attacker], before - 1)
+}
+
+@(test)
+test_addr_rate_limit_and_dial_diversity :: proc(t: ^testing.T) {
+	// Token bucket: 1 unsolicited address, then 0.1/s; a getaddr grants 1000.
+	p := new(Peer, context.temp_allocator)
+	testing.expect(t, _addr_token_take(p, 1000))
+	testing.expect(t, !_addr_token_take(p, 1000))
+	testing.expect(t, !_addr_token_take(p, 1005))
+	testing.expect(t, _addr_token_take(p, 1011))
+	p.addr_tokens = min(p.addr_tokens + ADDR_TOKENS_MAX, ADDR_TOKENS_MAX)
+	n := 0
+	for _addr_token_take(p, 1011) { n += 1 }
+	testing.expect_value(t, n, 1000)
+
+	testing.expect(t, addr_group_of_string("1.2.3.4") == addr_group_of_string("1.2.200.9"), "same /16")
+	testing.expect(t, addr_group_of_string("1.2.3.4") != addr_group_of_string("1.3.3.4"))
+	testing.expect(t, addr_group_of_string("example.onion") != 0)
+
+	// Dial candidates avoid the groups we are already connected to.
+	am: Addr_Manager
+	addr_manager_init(&am)
+	defer addr_manager_destroy(&am)
+	a1 := _test_addr(5, 5, 1, 1, 1_700_000_000)
+	a2 := _test_addr(5, 5, 2, 2, 1_700_000_000)
+	a3 := _test_addr(9, 9, 1, 1, 1_700_000_000)
+	addr_manager_add(&am, &a1)
+	addr_manager_add(&am, &a2)
+	addr_manager_add(&am, &a3)
+	avoid := [1]u32{addr_group_of_string("5.5.77.77")}
+	for _ in 0 ..< 20 {
+		s, _, ok := addr_manager_get_connectable(&am, avoid[:])
+		testing.expect(t, ok)
+		testing.expect_value(t, s, "9.9.1.1")
+		delete(s)
+	}
+	both := [2]u32{addr_group_of_string("5.5.0.0"), addr_group_of_string("9.9.0.0")}
+	_, _, none := addr_manager_get_connectable(&am, both[:])
+	testing.expect(t, !none)
+}

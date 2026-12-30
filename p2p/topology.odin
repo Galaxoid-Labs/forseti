@@ -135,7 +135,7 @@ _topology_tick :: proc(cm: ^Conn_Manager, now: i64) {
 		}
 	}
 	if block_relay < MAX_OUTBOUND_BLOCK_RELAY {
-		if addr_str, port, ok := addr_manager_get_connectable(&cm.addr_mgr); ok {
+		if addr_str, port, ok := _next_dial_candidate(cm); ok {
 			if !_conn_manager_already_connected(cm, addr_str) {
 				log.debugf("Opening block-relay-only connection to %s:%d", addr_str, port)
 				peer_start_connect(cm, addr_str, port, cm.next_peer_id, conn_type = .Block_Relay)
@@ -148,7 +148,7 @@ _topology_tick :: proc(cm: ^Conn_Manager, now: i64) {
 	// One feeler at a time, every FEELER_INTERVAL_SECS.
 	if feelers == 0 && now - cm.last_feeler >= FEELER_INTERVAL_SECS {
 		cm.last_feeler = now
-		if addr_str, port, ok := addr_manager_get_connectable(&cm.addr_mgr); ok {
+		if addr_str, port, ok := _next_dial_candidate(cm); ok {
 			if !_conn_manager_already_connected(cm, addr_str) {
 				log.debugf("Feeler connection to %s:%d", addr_str, port)
 				peer_start_connect(cm, addr_str, port, cm.next_peer_id, conn_type = .Feeler)

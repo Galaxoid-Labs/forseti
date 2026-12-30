@@ -16,6 +16,8 @@ Peer :: struct {
 	address:        string,
 	port:           int,
 	inbound:        bool,
+	addr_tokens:    f64, // addr rate limit bucket (see ADDR_TOKENS_*)
+	addr_tokens_at: i64,
 	conn_type:      Connection_Type, // topology role (full/block-relay/feeler/inbound/manual)
 	state:          Peer_State,
 	version:        i32,

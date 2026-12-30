@@ -75,6 +75,7 @@ Control_Request :: struct {
 // Submit_Block result codes (negative values are -Chain_Error ordinals).
 SUBMIT_OK :: i64(0)
 SUBMIT_DUPLICATE :: i64(1)
+SUBMIT_INCONCLUSIVE :: i64(2) // stored, but not (yet) part of the active chain — Core's "inconclusive"
 // The P2P thread has stopped (or never ran): the request was not carried out.
 CONTROL_SHUTTING_DOWN :: i64(-1_000_000)
 
@@ -123,6 +124,7 @@ Conn_Manager :: struct {
 	// Periodic timer state.
 	last_ping_check:    i64,
 	last_header_refresh: i64,
+	header_refresh_cursor: int,
 	// Zombie peers: destroyed but not yet freed (deferred to avoid use-after-free in nbio callbacks).
 	zombie_peers:       [dynamic]^Peer,
 	zombie_peers_aged:  [dynamic]^Peer, // zombies that have survived one full tick; freed on the next
@@ -561,14 +563,25 @@ _on_periodic_timer :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
 	// Periodic getheaders while in sync.
 	if now - cm.last_header_refresh >= HEADER_REFRESH_SECS && cm.sync_mgr.state == .In_Sync {
 		cm.last_header_refresh = now
-		locator := build_block_locator(cm.sync_mgr.chain)
+		// A DIFFERENT peer each time (it used to be whichever came first in
+		// the map — in practice always the same one).
+		active := make([dynamic]^Peer, 0, len(cm.peers), context.temp_allocator)
 		for _, peer in cm.peers {
 			if peer.state == .Active {
-				peer_send_getheaders(peer, locator, HASH_ZERO)
-				break
+				append(&active, peer)
 			}
 		}
-		delete(locator)
+		if len(active) > 0 {
+			cm.header_refresh_cursor += 1
+			_ask_headers(cm, active[cm.header_refresh_cursor % len(active)])
+		}
+	}
+
+	// Idle with peers connected: header sync ended without a usable chain
+	// (below the minimum work, or every header peer left) — try again.
+	if cm.sync_mgr.state == .Idle && now - cm.last_header_refresh >= IDLE_HEADER_RETRY_SECS {
+		cm.last_header_refresh = now
+		sync_start_header_sync(&cm.sync_mgr, &cm.peers)
 	}
 
 	// Periodic ping.
@@ -777,7 +790,7 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 
 		connected := 0
 		for connected < cm.max_outbound {
-			addr_str, port, ok := addr_manager_get_connectable(&cm.addr_mgr)
+			addr_str, port, ok := _next_dial_candidate(cm)
 			if !ok {
 				break
 			}
@@ -1117,6 +1130,12 @@ _drain_control_queue :: proc(cm: ^Conn_Manager) {
 					res = SUBMIT_DUPLICATE
 				case aerr != .None:
 					res = -i64(aerr)
+				case chain.chain_tip_hash(cm.chain) != hash:
+					// A valid block on a side branch: stored, nothing to announce.
+					res = SUBMIT_INCONCLUSIVE
+					if cm.mp != nil {
+						mempool.mempool_update_tip(cm.mp)
+					}
 				case:
 					if cm.mp != nil {
 						mempool.mempool_remove_for_block(cm.mp, req.block)
@@ -1391,6 +1410,9 @@ _conn_manager_handle_verack :: proc(cm: ^Conn_Manager, peer_id: Peer_Id) {
 		// connections do no addr relay by design).
 		if !peer.inbound && peer.conn_type != .Block_Relay {
 			peer_send_getaddr(peer)
+			// The reply we just asked for is allowed through the rate limit.
+			peer.addr_tokens = min(peer.addr_tokens + ADDR_TOKENS_MAX, ADDR_TOKENS_MAX)
+			peer.addr_tokens_at = time.to_unix_seconds(time.now())
 		}
 
 		// Register peer for sync tracking.
@@ -1412,12 +1434,21 @@ _conn_manager_handle_verack :: proc(cm: ^Conn_Manager, peer_id: Peer_Id) {
 				cm.sync_mgr.peer_sync[peer_id] = ps
 			}
 		case .Downloading_Blocks:
-			// Fill new peer's available block slots.
+			// Ask what it knows beyond our headers (Core asks every new peer),
+			// then fill its block slots.
+			_ask_headers(cm, peer)
 			sync_request_blocks(&cm.sync_mgr, &cm.peers)
 		case .In_Sync:
-			// Nothing to do.
+			// Every new peer is a second opinion on the best chain.
+			_ask_headers(cm, peer)
 		}
 	}
+}
+
+_ask_headers :: proc(cm: ^Conn_Manager, peer: ^Peer) {
+	locator := build_block_locator(cm.sync_mgr.chain)
+	defer delete(locator)
+	peer_send_getheaders(peer, locator, HASH_ZERO)
 }
 
 _conn_manager_handle_headers :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
@@ -1435,14 +1466,22 @@ _conn_manager_handle_headers :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payloa
 }
 
 _conn_manager_handle_block :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
+	// Txids come out of the parse (hashed straight from the message bytes),
+	// and the message bytes ARE the block's canonical serialization (the
+	// parser refuses every non-canonical form), so the block is neither
+	// re-hashed for the Merkle check nor re-serialized for staging.
 	r := wire.reader_init(payload)
-	block, err := wire.deserialize_block(&r, context.temp_allocator)
+	block, txids, err := wire.deserialize_block_with_txids(&r, context.temp_allocator)
 	if err != .None {
 		log.warnf("Bad block from peer %d", peer_id)
 		return
 	}
+	raw: []byte = nil
+	if r.pos == len(payload) {
+		raw = payload
+	}
 
-	if !sync_handle_block(&cm.sync_mgr, peer_id, &block, &cm.peers) {
+	if !sync_handle_block(&cm.sync_mgr, peer_id, &block, &cm.peers, txids, raw) {
 		// The transactions do not belong to the header: mutated or stripped.
 		// Nothing was staged; the block is requeued for another peer.
 		conn_manager_misbehaving(cm, peer_id, "sent a block whose transactions do not match its header")
@@ -2048,7 +2087,7 @@ _conn_manager_replace_peer :: proc(cm: ^Conn_Manager) {
 
 	// Try addresses from the addr manager, skipping recently-evicted ones.
 	for attempt in 0 ..< 8 {
-		addr_str, port, ok := addr_manager_get_connectable(&cm.addr_mgr)
+		addr_str, port, ok := _next_dial_candidate(cm)
 		if !ok {
 			break
 		}
@@ -2088,6 +2127,39 @@ _conn_manager_handle_sendaddrv2 :: proc(cm: ^Conn_Manager, peer_id: Peer_Id) {
 	log.debugf("Peer %d supports addrv2", peer_id)
 }
 
+// Core's per-peer addr rate limit (see ADDR_TOKENS_*): one token per address.
+_addr_token_take :: proc(peer: ^Peer, now: i64) -> bool {
+	if peer.addr_tokens_at == 0 {
+		peer.addr_tokens = 1
+	} else if now > peer.addr_tokens_at {
+		peer.addr_tokens = min(peer.addr_tokens + f64(now - peer.addr_tokens_at) * ADDR_TOKENS_PER_SEC, ADDR_TOKENS_MAX)
+	}
+	peer.addr_tokens_at = now
+	if peer.addr_tokens < 1 {
+		return false
+	}
+	peer.addr_tokens -= 1
+	return true
+}
+
+// The next address worth dialing: not in a network group that an outbound
+// peer of ours is already in.
+_next_dial_candidate :: proc(cm: ^Conn_Manager) -> (addr_str: string, port: int, ok: bool) {
+	groups := make([dynamic]u32, 0, 16, context.temp_allocator)
+	for _, peer in cm.peers {
+		if !peer.inbound && peer.conn_type != .Manual {
+			append(&groups, addr_group_of_string(peer.address))
+		}
+	}
+	addr_str, port, ok = addr_manager_get_connectable(&cm.addr_mgr, groups[:])
+	if !ok {
+		// A small network (a signet, a testnet) may simply not have that
+		// many networks: any address then beats no connection.
+		addr_str, port, ok = addr_manager_get_connectable(&cm.addr_mgr)
+	}
+	return
+}
+
 // Handle inbound addr (v1) message: add addresses to addr_mgr, forward small batches.
 _conn_manager_handle_addr :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
 	r := wire.reader_init(payload)
@@ -2096,8 +2168,18 @@ _conn_manager_handle_addr :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: 
 		return
 	}
 
+	src_peer, src_found := cm.peers[peer_id]
+	if !src_found {
+		return
+	}
+	now := time.to_unix_seconds(time.now())
+	source := addr_group_of_string(src_peer.address)
+
 	added := 0
 	for &entry in msg.addresses {
+		if !_addr_token_take(src_peer, now) {
+			break // over the rate limit: the rest is dropped (Core does the same)
+		}
 		// Extract IPv4 from IPv6-mapped address (::ffff:a.b.c.d).
 		is_ipv4 := true
 		for i in 0 ..< 10 {
@@ -2115,7 +2197,7 @@ _conn_manager_handle_addr :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: 
 				port      = entry.address.port,
 				timestamp = entry.timestamp,
 			}
-			if addr_manager_add(&cm.addr_mgr, &ka) {
+			if addr_manager_add(&cm.addr_mgr, &ka, source, now) {
 				added += 1
 			}
 		} else {
@@ -2127,7 +2209,7 @@ _conn_manager_handle_addr :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: 
 				port      = entry.address.port,
 				timestamp = entry.timestamp,
 			}
-			if addr_manager_add(&cm.addr_mgr, &ka) {
+			if addr_manager_add(&cm.addr_mgr, &ka, source, now) {
 				added += 1
 			}
 		}
@@ -2162,8 +2244,14 @@ _conn_manager_handle_addrv2 :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload
 		return
 	}
 
+	now := time.to_unix_seconds(time.now())
+	source := addr_group_of_string(peer.address)
+
 	added := 0
 	for &entry in msg.addresses {
+		if !_addr_token_take(peer, now) {
+			break
+		}
 		ka := Known_Address{
 			services  = entry.services,
 			net       = entry.net,
@@ -2171,7 +2259,7 @@ _conn_manager_handle_addrv2 :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload
 			port      = entry.port,
 			timestamp = entry.timestamp,
 		}
-		if addr_manager_add(&cm.addr_mgr, &ka) {
+		if addr_manager_add(&cm.addr_mgr, &ka, source, now) {
 			added += 1
 		}
 	}

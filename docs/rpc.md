@@ -17,9 +17,9 @@ curl -s -u myuser:mypassword \
 bitcoin-cli -rpcport=18443 getblockchaininfo
 ```
 
-## Bitcoin Core RPC Coverage (89 / 95 non-wallet RPCs, v30)
+## Bitcoin Core RPC Coverage (90 / 95 non-wallet RPCs, v30)
 
-The 6 not covered: `dumptxoutset`/`loadtxoutset`/`importmempool` (assumeutxo snapshot machinery), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
+The 5 not covered: `dumptxoutset`/`loadtxoutset` (assumeutxo snapshot machinery), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
 
 Plus four forseti-specific methods: `getnodestatus` (feeds the GUI/TUI
 dashboards) and the drivechain views `listsidechains`, `getsidechaininfo`,
@@ -110,12 +110,12 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `gettxoutproof` | Yes | Partial merkle tree proof |
 | `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` scans too (no hash; `bogosize` and `transactions` come only from a scan). With `--coinstatsindex`, `"muhash"` and `"none"` are answered from the index instead (unless `use_index` is false): instantly, for the tip or any block given as `hash_or_height` (height or hash, including blocks reorged out), with Core's extra fields `total_unspendable_amount` and `block_info` (`prevout_spent`, `coinbase`, `new_outputs_ex_coinbase`, `unspendable`, `unspendables` by cause) and without `transactions`/`disk_size`. As in Core, the index counts the genesis coinbase as unspendable. Without the index a specific block is refused. `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
 | `gettxspendingprevout` | Yes | Mempool scan for the tx spending each outpoint |
-| `importmempool` | — | assumeutxo/snapshot-adjacent (not implemented) |
+| `importmempool` | Yes | Reads a `mempool.dat` in Core's format (version 1 or 2 — Forseti writes version 2) and offers every transaction to the mempool. Options `use_current_time` (default true) and `apply_fee_delta_priority` (default false) as in Core; `apply_unbroadcast_set` is accepted and has no effect (there is no unbroadcast set). Checked both ways against Core v30.6: each node imported the other's file |
 | `loadtxoutset` | — | assumeutxo (not implemented) |
 | `preciousblock` | Yes | Routed through the P2P control queue |
 | `invalidateblock` / `reconsiderblock` | Yes | Core's hidden chain-control RPCs (not counted in the coverage figure): mark a block and its descendants invalid and roll back to its parent / remove the mark. How an external validator vetoes a block |
 | `pruneblockchain` | Yes | Requires `--prune` mode |
-| `savemempool` | Yes | |
+| `savemempool` | Yes | Writes `<datadir>/mempool.dat` in Core's format (version 2, XOR-obfuscated, parents before children, with prioritisation deltas) and returns `{"filename": …}` |
 | `scanblocks` | Yes | BIP158 filter scan (requires `--blockfilterindex`); descriptor expansion |
 | `scantxoutset` | Yes | Synchronous scan of DB + cache; descriptor expansion with default range 1000 |
 | `verifychain` | Yes | Levels 0-2 (data reads, context-free validity, undo data); 3/4 run the level-2 checks |

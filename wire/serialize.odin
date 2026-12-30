@@ -429,6 +429,12 @@ deserialize_tx :: proc(r: ^Wire_Reader, allocator := context.allocator) -> (tx: 
 	// Witness
 	if has_witness {
 		tx.witness = deserialize_witness(r, int(input_count), allocator) or_return
+		// Core: "Superfluous witness record". The marker with every stack
+		// empty is a second encoding of a witness-less transaction; accepting
+		// it would let a relaying peer hand us non-canonical block bytes.
+		if !tx_has_witness(&tx) {
+			return {}, .Superfluous_Witness
+		}
 	}
 
 	tx.locktime = read_u32le(r) or_return
@@ -551,6 +557,12 @@ _deserialize_tx_with_txid :: proc(r: ^Wire_Reader, tx: ^Tx, allocator := context
 
 	if has_witness {
 		tx.witness = deserialize_witness(r, int(input_count), allocator) or_return
+		// Core: "Superfluous witness record". The marker with every stack
+		// empty is a second encoding of a witness-less transaction; accepting
+		// it would let a relaying peer hand us non-canonical block bytes.
+		if !tx_has_witness(tx) {
+			return {}, .Superfluous_Witness
+		}
 	}
 
 	tx.locktime = read_u32le(r) or_return

@@ -112,8 +112,13 @@ STALE_TIP_SECS              :: 600
 BLOCK_STALL_TIMEOUT_DEFAULT :: 10  // Seconds before disconnecting a stalling peer
 TIP_BLOCK_RACE_SECS         :: 3   // Seconds before racing tip blocks to a faster peer
 STALL_CHECK_INTERVAL_SECS   :: 1
+TIP_BLOCK_REFETCH_SECS      :: 30  // In_Sync: an announced block not delivered in this long is asked of another peer
+// Cap on block bytes staged in RAM ahead of the tip. The 1024-block window
+// alone allows ~4 GB of maximum-size blocks.
+MAX_STAGED_BLOCK_BYTES      :: 1024 * 1024 * 1024
 HEADER_REQUEST_TIMEOUT_SECS :: 60
 HEADER_REFRESH_SECS         :: 120  // Periodic getheaders while In_Sync
+IDLE_HEADER_RETRY_SECS      :: 30   // Idle with peers connected: restart header sync
 COMPACT_BLOCK_VERSION       :: u64(2) // v2 = wtxid-based short IDs (BIP152)
 COMPACT_BLOCK_TIMEOUT       :: 10     // seconds before fallback to full block
 V2_HANDSHAKE_TIMEOUT_SECS   :: 5      // seconds before v2 → v1 fallback

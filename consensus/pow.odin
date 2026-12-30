@@ -344,6 +344,32 @@ u256_bits :: proc(a: [32]byte) -> int {
 	return 0
 }
 
+// A 256-bit value from big-endian hex digits (up to 64, leading zeros may be
+// omitted). ok=false on a bad digit or too many digits.
+u256_parse_hex :: proc "contextless" (hex: string) -> (r: [32]byte, ok: bool) {
+	h := hex
+	if len(h) >= 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X') { h = h[2:] }
+	if len(h) == 0 || len(h) > 64 { return {}, false }
+	for i in 0 ..< len(h) {
+		c := h[len(h) - 1 - i]
+		v: u8
+		switch c {
+		case '0' ..= '9': v = c - '0'
+		case 'a' ..= 'f': v = c - 'a' + 10
+		case 'A' ..= 'F': v = c - 'A' + 10
+		case: return {}, false
+		}
+		r[31 - i / 2] |= v << (uint(i % 2) * 4)
+	}
+	return r, true
+}
+
+// For constants (a bad one yields zero; test_minimum_chain_work_constants checks them).
+u256_from_hex :: proc "contextless" (hex: string) -> [32]byte {
+	r, _ := u256_parse_hex(hex)
+	return r
+}
+
 u256_from_u64 :: proc(v: u64) -> (r: [32]byte) {
 	for i in 0 ..< 8 {
 		r[31 - i] = byte(v >> (8 * uint(i)))

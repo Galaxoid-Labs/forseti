@@ -145,7 +145,7 @@ electrs \
 # REST: curl http://127.0.0.1:3000/blocks/tip/height
 ```
 
-The RPCs Esplora calls are all covered (forseti implements 89/95 Core v30
+The RPCs Esplora calls are all covered (forseti implements 90/95 Core v30
 non-wallet RPCs). The mempool/tx shapes it parses strictly — `getrawmempool
 verbose`, `getrawtransaction`'s `hex` field, and `chainwork` on
 `getblock`/`getblockheader` — are all present. Esplora indexes from blk files,

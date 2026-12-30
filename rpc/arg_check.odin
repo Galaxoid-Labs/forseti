@@ -112,6 +112,7 @@ _ARG_SPECS := [?]struct {
 	{"gettxoutsetinfo", 0, {{"hash_type", .String}, {"", .Any}, {"use_index", .Bool}}},
 	{"gettxspendingprevout", 1, {{"outputs", .Array}}},
 	{"help", 0, {{"command", .String}}},
+	{"importmempool", 1, {{"filepath", .String}, {"options", .Object}}},
 	{"invalidateblock", 1, {{"blockhash", .String}}},
 	{"joinpsbts", 1, {{"txs", .Array}}},
 	{"listbanned", 0, {}},

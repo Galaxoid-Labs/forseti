@@ -28,6 +28,11 @@ Chain_Params :: struct {
 	signet_challenge_len:      int,
 	// Assumevalid: skip script verification below this height
 	assumevalid_height:        int,
+	// Bitcoin Core's nMinimumChainWork (big-endian u256; zero = no minimum):
+	// blocks are not downloaded until the best header chain carries at least
+	// this much work, so a peer cannot make a fresh node spend days
+	// validating a long low-work chain. `--minimumchainwork` overrides.
+	minimum_chain_work:        [32]byte,
 	// Sync progress estimation (Bitcoin Core's chainTxData): cumulative tx
 	// count at a known recent time plus the network's recent tx rate, used to
 	// extrapolate total chain txs so progress/ETA are measured in
@@ -119,6 +124,7 @@ _init_params :: proc "contextless" () {
 	// Core's defaultAssumeValid (kernel/chainparams.cpp, v30.x): block 938,343
 	// = 00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac.
 	MAINNET_PARAMS.assumevalid_height = 938_343
+	MAINNET_PARAMS.minimum_chain_work = u256_from_hex("dee8e2a309ad8a9820433c68") // Core v30 kernel/chainparams.cpp
 	// Anchor from our own validated chain at block 956,927 (2026-07-06).
 	MAINNET_PARAMS.assumed_chain_tx = 1_391_821_549
 	MAINNET_PARAMS.assumed_chain_tx_time = 1_783_348_198
@@ -162,6 +168,7 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid (v30.x): block 4,842,348
 	// = 000000007a61e4230b28ac5cb6b5e5a0130de37ac1faf2f8987d2fa6505b67f4.
 	TESTNET3_PARAMS.assumevalid_height = 4_842_348
+	TESTNET3_PARAMS.minimum_chain_work = u256_from_hex("16dd270dd94fac1d7632")
 	// Core v30 chainTxData (getchaintxstats 4096 at …d45dee34).
 	TESTNET3_PARAMS.assumed_chain_tx = 508_468_699
 	TESTNET3_PARAMS.assumed_chain_tx_time = 1_751_816_758
@@ -193,6 +200,7 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid (v30.x): block 123,613
 	// = 0000000002368b1e4ee27e2e85676ae6f9f9e69579b29093e9a82c170bf7cf8a.
 	TESTNET4_PARAMS.assumevalid_height = 123_613
+	TESTNET4_PARAMS.minimum_chain_work = u256_from_hex("034a4690fe592dc49c7c")
 	// Core v30 chainTxData (getchaintxstats 4096 at …ac839d9b).
 	TESTNET4_PARAMS.assumed_chain_tx = 11_414_302
 	TESTNET4_PARAMS.assumed_chain_tx_time = 1_752_470_331
@@ -314,6 +322,7 @@ _init_params :: proc "contextless" () {
 	// Bitcoin Core defaultAssumeValid for the default signet challenge (v30.x):
 	// block 293,175 = 00000008414aab61092ef93f1aacc54cf9e9f16af29ddad493b908a01ff5c329.
 	SIGNET_PARAMS.assumevalid_height = 293_175
+	SIGNET_PARAMS.minimum_chain_work = u256_from_hex("067d328e681a") // default signet only; custom signets have none
 	// Core v30 chainTxData (getchaintxstats 4096 at …f56368aef). Custom
 	// signets have none (consensus/signet.odin clears it).
 	SIGNET_PARAMS.assumed_chain_tx = 26_185_472
@@ -362,6 +371,9 @@ _init_params :: proc "contextless" () {
 		ECASH_PARAMS.ecash_asert_height = 987_840
 		ECASH_PARAMS.ecash_maturity_height = 987_840 // activates with ASERT
 		ECASH_PARAMS.ecash_rules = true
+		// The eCash node's nMinimumChainWork (ecash-com/bitcoin master): Bitcoin's
+		// work at block 966,143 — below the fork, so the eCash chain passes it.
+		ECASH_PARAMS.minimum_chain_work = u256_from_hex("0145ec036acc5ba740052af1a0")
 	}
 
 	// Merkle root is Satoshi's coinbase tx for all except testnet4 (BIP94)

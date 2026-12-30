@@ -36,6 +36,7 @@ _NAMED_PARAMS := [?]struct {
 	{"verifytxoutproof", {"proof"}},
 	{"gettxoutsetinfo", {"hash_type", "hash_or_height", "use_index"}},
 	{"gettxspendingprevout", {"outputs"}},
+	{"importmempool", {"filepath", "options"}},
 	{"prioritisetransaction", {"txid", "dummy", "fee_delta"}},
 	{"estimatesmartfee", {"conf_target", "estimate_mode"}},
 	{"invalidateblock", {"blockhash"}},

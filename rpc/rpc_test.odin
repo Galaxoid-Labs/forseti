@@ -1428,8 +1428,24 @@ test_savemempool :: proc(t: ^testing.T) {
 	_, has_err := resp.error.?
 	testing.expect(t, !has_err, "should not error")
 
-	_, is_null := resp.result.(json.Null)
-	testing.expect(t, is_null, "result should be null")
+	obj, is_obj := resp.result.(json.Object)
+	testing.expect(t, is_obj, "result is an object with the file name (Core)")
+	if is_obj {
+		name, _ := obj["filename"].(json.String)
+		testing.expect(t, strings.has_suffix(string(name), "/mempool.dat"))
+
+		// ...and importmempool reads it back.
+		params := make(json.Array, 1, context.temp_allocator)
+		params[0] = json.Value(name)
+		iresp := _handle_importmempool(srv, json.Value(params))
+		_, ierr := iresp.error.?
+		testing.expect(t, !ierr, "importmempool of our own file succeeds")
+		missing := make(json.Array, 1, context.temp_allocator)
+		missing[0] = json.Value(json.String("/nonexistent/mempool.dat"))
+		mresp := _handle_importmempool(srv, json.Value(missing))
+		_, merr := mresp.error.?
+		testing.expect(t, merr, "a missing file is an error")
+	}
 }
 
 @(test)

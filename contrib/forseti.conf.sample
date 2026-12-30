@@ -39,6 +39,10 @@
 # Skip script verification below this height (0 = verify everything).
 # assumevalid = 0
 
+# Minimum work (hex) the best header chain must carry before any block is
+# downloaded. Default: Bitcoin Core's value for the network; 0 = none.
+# minimumchainwork = 0
+
 # ── RPC ─────────────────────────────────────────────────────────────────
 
 # server = 1                 # 0 disables the RPC server entirely

@@ -2410,6 +2410,7 @@ RPC_METHODS := [?]string{
 	"getdescriptorinfo",
 	"getdifficulty",
 	"getchainstates",
+	"importmempool",
 	"invalidateblock",
 	"reconsiderblock",
 	"getindexinfo",
@@ -2533,6 +2534,7 @@ _get_method_help :: proc(method: string) -> string {
 	case "getnettotals":         return "getnettotals\nReturns information about network traffic."
 	case "validateaddress":      return "validateaddress \"address\"\nReturn information about the given bitcoin address."
 	case "savemempool":          return "savemempool\nDumps the mempool to disk."
+	case "importmempool":        return "importmempool \"filepath\" ( options )\nImport a mempool.dat file and attempt to add its contents to the mempool.\nOptions: use_current_time (default true), apply_fee_delta_priority (default false), apply_unbroadcast_set (default false)."
 	case "ping":                        return "ping\nRequests that a ping be sent to all other nodes."
 	case "getmemoryinfo":               return "getmemoryinfo ( \"mode\" )\nReturns an object containing information about memory usage."
 	case "getrpcinfo":                  return "getrpcinfo\nReturns details about the RPC server."
@@ -2764,9 +2766,55 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 _handle_savemempool :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	ok := mempool.mempool_save(srv.mp, srv.data_dir)
 	if !ok {
-		return _make_error(.Misc_Error, "Failed to save mempool to disk", srv._current_id)
+		return _make_error(.Misc_Error, "Unable to dump mempool to disk", srv._current_id)
 	}
-	return _make_result(json.Value(json.Null(nil)), srv._current_id)
+	// Core reports where the file went.
+	obj := make(json.Object, 1, context.temp_allocator)
+	obj["filename"] = json.Value(json.String(mempool.mempool_dat_path(srv.data_dir)))
+	return _make_result(json.Value(obj), srv._current_id)
+}
+
+// --- importmempool ---
+//
+// Core's importmempool: read a mempool.dat (Core's version 1 or 2, i.e. also
+// one written by Forseti) and offer every transaction to the mempool.
+_handle_importmempool :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	if srv.mp == nil {
+		return _make_error(.Misc_Error, "Mempool is not available", srv._current_id)
+	}
+	path, ok := _get_string_param(params, 0)
+	if !ok {
+		return _make_error(.Invalid_Params, "Missing filepath parameter", srv._current_id)
+	}
+	if srv.params.name != "regtest" && _is_initial_block_download(srv) {
+		return _make_error(.In_Initial_Download, "Can only import the mempool after the block download and sync is done.", srv._current_id)
+	}
+
+	opts := mempool.Mempool_Load_Options{use_current_time = true, apply_fee_deltas = false}
+	if arr, is_arr := params.(json.Array); is_arr && len(arr) > 1 {
+		if o, is_obj := arr[1].(json.Object); is_obj {
+			for name, v in o {
+				b, is_bool := v.(json.Boolean)
+				switch name {
+				case "use_current_time":
+					if is_bool { opts.use_current_time = bool(b) }
+				case "apply_fee_delta_priority":
+					if is_bool { opts.apply_fee_deltas = bool(b) }
+				case "apply_unbroadcast_set":
+					// Forseti keeps no unbroadcast set: every accepted
+					// transaction is announced.
+				case:
+					return _make_error(.Invalid_Parameter, fmt.tprintf("Unexpected key %s", name), srv._current_id)
+				}
+			}
+		}
+	}
+
+	_, _, loaded_ok := mempool.mempool_load_file(srv.mp, path, opts)
+	if !loaded_ok {
+		return _make_error(.Misc_Error, "Unable to import mempool file, see debug log for details.", srv._current_id)
+	}
+	return _make_result(json.Value(make(json.Object, 0, context.temp_allocator)), srv._current_id)
 }
 
 // --- ping ---
@@ -4353,7 +4401,7 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	}
 
 	if srv.params.name != "regtest" && _is_initial_block_download(srv) {
-		return _make_error(.Internal_Error, "Bitcoin is downloading blocks...", srv._current_id)
+		return _make_error(.In_Initial_Download, "Bitcoin Core is in initial sync and waiting for blocks...", srv._current_id)
 	}
 
 	tip_hash, tip_height := chain.chain_tip(srv.chain)
@@ -4522,6 +4570,10 @@ _submit_via_control :: proc(srv: ^RPC_Server, block: ^wire.Block, action: p2p.Co
 			aerr := chain.accept_block(srv.chain, block)
 			if aerr == .Block_Already_Known { return p2p.SUBMIT_DUPLICATE }
 			if aerr != .None { return -i64(aerr) }
+			if chain.chain_tip_hash(srv.chain) != hash {
+				if srv.mp != nil { mempool.mempool_update_tip(srv.mp) }
+				return p2p.SUBMIT_INCONCLUSIVE
+			}
 			if srv.mp != nil {
 				mempool.mempool_remove_for_block(srv.mp, block)
 				mempool.mempool_update_tip(srv.mp)
@@ -4559,6 +4611,8 @@ _submit_result_to_response :: proc(srv: ^RPC_Server, res: i64) -> RPC_Response {
 		return _make_result(json.Value(json.Null(nil)), srv._current_id)
 	case res == p2p.SUBMIT_DUPLICATE:
 		return _make_result(json.Value(json.String("duplicate")), srv._current_id)
+	case res == p2p.SUBMIT_INCONCLUSIVE:
+		return _make_result(json.Value(json.String("inconclusive")), srv._current_id)
 	case res == p2p.CONTROL_SHUTTING_DOWN:
 		return _make_error(.Misc_Error, "Node is shutting down", srv._current_id)
 	case:

@@ -3,6 +3,7 @@ package p2p
 import "core:fmt"
 import "core:log"
 import "core:strings"
+import "core:slice"
 import "core:time"
 
 import "../chain"
@@ -63,6 +64,8 @@ Sync_Manager :: struct {
 	header_lead_peer:   Peer_Id, // fastest responder becomes lead for header sync
 	last_disconnect:    i64,     // timestamp of last stall disconnect (rate limit)
 	compact_state:      ^Compact_Block_State, // pending compact block reconstruction (nil = none)
+	queue_stale:        bool, // headers arrived during block download: rebuild the queue when it runs out
+	last_min_work_log:  i64,
 }
 
 sync_manager_init :: proc(sm: ^Sync_Manager, cs: ^chain.Chain_State, params: ^consensus.Chain_Params, mp: ^mempool.Mempool = nil) {
@@ -135,17 +138,12 @@ sync_start_header_sync :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer) -> 
 		return 0
 	}
 
-	// If we already have headers up to or beyond the best peer's height, skip to block download.
-	if _headers_up_to_date(sm.best_header_height, best_height) {
+	// If we already have headers up to or beyond the best peer's height, skip to
+	// block download — unless that chain is below the network's minimum work,
+	// in which case keep asking for headers.
+	if _headers_up_to_date(sm.best_header_height, best_height) && _min_work_reached(sm) {
 		log.infof("Headers already up to date (height %d). Building download queue...", sm.best_header_height)
-		_build_download_queue(sm)
-		if len(sm.blocks_to_download) == 0 {
-			sm.state = .In_Sync
-		} else {
-			sm.state = .Downloading_Blocks
-			log.infof("%d blocks queued for download", len(sm.blocks_to_download))
-			sync_request_blocks(sm, peers)
-		}
+		_begin_block_download(sm, peers, 0)
 		return 0
 	}
 
@@ -195,7 +193,7 @@ sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire
 	// BIP130: peers announce new blocks via headers messages. Request the blocks.
 	if sm.state != .Syncing_Headers {
 		if accepted > 0 {
-			_request_announced_blocks(sm, peer_id, headers, peers)
+			_handle_announced_headers(sm, peer_id, headers, peers)
 		}
 		return
 	}
@@ -264,16 +262,7 @@ sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire
 		if all_done {
 			// Header sync complete — transition to block download.
 			log.info("Header sync complete. Building download queue...")
-			_build_download_queue(sm)
-
-			if len(sm.blocks_to_download) == 0 {
-				log.info("No blocks to download. Already in sync.")
-				sm.state = .In_Sync
-			} else {
-				sm.state = .Downloading_Blocks
-				log.infof("%d blocks queued for download", len(sm.blocks_to_download))
-				sync_request_blocks(sm, peers)
-			}
+			_begin_block_download(sm, peers, sm.header_lead_peer)
 		}
 	}
 	return
@@ -287,13 +276,16 @@ sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire
 // were not stripped or altered. A body failing these is "wrong bytes for this
 // hash", NOT an invalid block: it must never be staged (the real block would
 // then be dropped as a duplicate and sync would halt on the fake).
-_block_body_matches_header :: proc(sm: ^Sync_Manager, block: ^wire.Block, block_hash: Hash256) -> bool {
+_block_body_matches_header :: proc(sm: ^Sync_Manager, block: ^wire.Block, block_hash: Hash256, known_txids: []Hash256 = nil) -> bool {
 	if len(block.txs) == 0 {
 		return false
 	}
-	txids := make([]Hash256, len(block.txs), context.temp_allocator)
-	for i in 0 ..< len(block.txs) {
-		txids[i] = wire.tx_id(&block.txs[i])
+	txids := known_txids
+	if len(txids) != len(block.txs) {
+		txids = make([]Hash256, len(block.txs), context.temp_allocator)
+		for i in 0 ..< len(block.txs) {
+			txids[i] = wire.tx_id(&block.txs[i])
+		}
 	}
 	root, mutated := crypto.merkle_root_checked(txids)
 	if root != block.header.merkle_root || mutated {
@@ -319,7 +311,9 @@ _block_body_matches_header :: proc(sm: ^Sync_Manager, block: ^wire.Block, block_
 // Process a received block. Returns false when the body does not belong to
 // its header (mutated / witness-stripped): nothing was staged, the block is
 // requeued, and the caller should treat the sender as misbehaving.
-sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Block, peers: ^map[Peer_Id]^Peer) -> bool {
+// `txids` / `raw`: the block's txids and exact serialized bytes when the
+// caller already has them (a `block` message); nil = compute / serialize.
+sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Block, peers: ^map[Peer_Id]^Peer, txids: []Hash256 = nil, raw: []byte = nil) -> bool {
 	block_hash := wire.block_header_hash(&block.header)
 
 	// Remove from in-flight tracking — decrement the OWNER's count (the peer
@@ -338,7 +332,7 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 		}
 	}
 
-	if !_block_body_matches_header(sm, block, block_hash) {
+	if !_block_body_matches_header(sm, block, block_hash, txids) {
 		log.warnf("Peer %d sent a block whose transactions do not match its header (mutated or witness-stripped) — discarding and re-requesting", peer_id)
 		if was_in_flight {
 			append(&sm.requeue_list, block_hash)
@@ -357,7 +351,7 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 	// Stage block in RAM (doesn't connect or touch disk yet); connect_pending_blocks
 	// writes it to the flat files at connect time so blk*.dat stays in chain order.
 	blk := block^
-	serr := chain.buffer_block(sm.chain, &blk)
+	serr := chain.buffer_block(sm.chain, &blk, raw)
 	if serr != .None {
 		log.errorf("Failed to buffer block: %v", serr)
 		return true
@@ -471,6 +465,16 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 	// sync stopped, the listener opened, and txs were accepted against an old tip.
 	remaining := len(sm.requeue_list) + len(sm.blocks_to_download) - sm.download_cursor
 	if sm.state == .Downloading_Blocks && remaining == 0 && len(sm.blocks_in_flight) == 0 {
+		// Headers announced while we were downloading extend the chain past
+		// the queue we built: queue those blocks before calling it done.
+		if sm.queue_stale {
+			sm.queue_stale = false
+			_build_download_queue(sm)
+			if len(sm.blocks_to_download) > 0 {
+				sync_request_blocks(sm, peers)
+				return true
+			}
+		}
 		_, height := chain.chain_tip(sm.chain)
 		log.infof("Block download complete. In sync at height %d", height)
 		sm.state = .In_Sync
@@ -610,6 +614,13 @@ sync_request_blocks :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer) {
 				if known && entry.height > window_max_height {
 					break
 				}
+				// Memory bound on blocks staged ahead of the tip (they wait in
+				// RAM for the one that connects first). Same pause-and-resume
+				// as the window; the requeue list above is exempt, so the
+				// block the tip is waiting for is always asked for.
+				if sm.chain.block_buffer_bytes >= MAX_STAGED_BLOCK_BYTES {
+					break
+				}
 				sm.download_cursor += 1
 				if hash in sm.blocks_in_flight {
 					continue
@@ -728,6 +739,10 @@ sync_check_stalls :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer) -> Peer_
 		return 0
 	}
 	sm.last_stall_check = now
+
+	if sm.state == .In_Sync && len(sm.blocks_in_flight) > 0 {
+		_refetch_stalled_tip_blocks(sm, peers, now)
+	}
 
 	// Check block stalls — Bitcoin Core style.
 	// Only disconnect a peer if:
@@ -977,16 +992,55 @@ _check_header_sync_complete :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer
 
 	if all_done {
 		log.info("Header sync complete. Building download queue...")
-		_build_download_queue(sm)
+		_begin_block_download(sm, peers, sm.header_lead_peer)
+	}
+}
 
-		if len(sm.blocks_to_download) == 0 {
-			log.info("No blocks to download. Already in sync.")
-			sm.state = .In_Sync
-		} else {
-			sm.state = .Downloading_Blocks
-			log.infof("%d blocks queued for download", len(sm.blocks_to_download))
-			sync_request_blocks(sm, peers)
+// Core's nMinimumChainWork gate: true once the best header chain carries the
+// network's minimum work (always, where there is no minimum).
+_min_work_reached :: proc(sm: ^Sync_Manager) -> bool {
+	min_work := sm.params.minimum_chain_work
+	if consensus.u256_is_zero(min_work) {
+		return true
+	}
+	best := sm.chain.block_index.best_header
+	return best != nil && consensus.u256_compare(best.chain_work, min_work) >= 0
+}
+
+// Header sync is over: start downloading blocks — or, when the header chain
+// we were given is below the network's minimum work, do NOT (a peer could
+// otherwise have a fresh node download and validate a long worthless chain)
+// and go back to Idle, from where the tick asks every peer for headers again.
+// `header_source` is the peer the headers mostly came from (0 = none): every
+// OTHER peer is asked once for anything beyond them, so no single peer
+// decides what the best header chain is.
+_begin_block_download :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer, header_source: Peer_Id) {
+	if !_min_work_reached(sm) {
+		now := time.to_unix_seconds(time.now())
+		if now - sm.last_min_work_log >= 60 {
+			sm.last_min_work_log = now
+			log.warnf("Best header chain (height %d) has less work than this network's minimum — not downloading blocks; waiting for a peer with the real chain", sm.best_header_height)
 		}
+		sm.state = .Idle
+		return
+	}
+
+	locator := build_block_locator(sm.chain)
+	defer delete(locator)
+	for id, peer in peers {
+		if id != header_source && peer.state == .Active {
+			peer_send_getheaders(peer, locator, HASH_ZERO)
+		}
+	}
+
+	_build_download_queue(sm)
+	if len(sm.blocks_to_download) == 0 {
+		log.info("No blocks to download. Already in sync.")
+		sm.state = .In_Sync
+	} else {
+		sm.state = .Downloading_Blocks
+		log.infof("%d blocks queued for download", len(sm.blocks_to_download))
+		sync_request_blocks(sm, peers)
 	}
 }
 
@@ -1022,27 +1076,146 @@ build_block_locator :: proc(cs: ^chain.Chain_State) -> []Hash256 {
 }
 
 // Request blocks for newly announced headers (BIP130 steady-state).
-// Called when headers arrive while In_Sync or Downloading_Blocks.
-_request_announced_blocks :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire.Block_Header, peers: ^map[Peer_Id]^Peer) {
+// Headers that arrive outside the initial header sync: BIP130 announcements,
+// answers to the periodic refresh, a newly connected peer's reply.
+_handle_announced_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire.Block_Header, peers: ^map[Peer_Id]^Peer) {
 	peer, found := peers[peer_id]
 	if !found || peer.state != .Active {
 		return
 	}
 
-	// Build getdata for headers that we now know about but don't have block data for.
-	inv := make([dynamic]wire.Inv_Vector, 0, len(headers), context.temp_allocator)
+	// A full message means the peer has more to tell: keep asking it.
+	if len(headers) >= MAX_HEADERS_PER_MSG {
+		last := headers[len(headers) - 1]
+		locator := [1]Hash256{wire.block_header_hash(&last)}
+		peer_send_getheaders(peer, locator[:], HASH_ZERO)
+	}
+
+	// Blocks these headers name that we have no data for.
+	_, tip_height := chain.chain_tip(sm.chain)
+	missing := make([dynamic]Hash256, 0, min(len(headers), 64), context.temp_allocator)
+	near_tip := true
 	for i in 0 ..< len(headers) {
 		hdr := headers[i]
 		hash := wire.block_header_hash(&hdr)
 		entry, known := sm.chain.block_index.entries[hash]
-		if known && .Valid_Header in entry.status && .Has_Data not_in entry.status && !entry.buffered {
-			append(&inv, wire.Inv_Vector{type = .Witness_Block, hash = hash})
+		if !known || .Valid_Header not_in entry.status || .Failed in entry.status {
+			continue
+		}
+		if .Has_Data in entry.status || .Valid_Chain in entry.status || entry.buffered || hash in sm.blocks_in_flight {
+			continue
+		}
+		append(&missing, hash)
+		if entry.height > tip_height + MAX_BLOCKS_PER_PEER {
+			near_tip = false
 		}
 	}
+	if len(missing) == 0 {
+		return
+	}
 
-	if len(inv) > 0 {
-		log.infof("Requesting %d announced block(s) from peer %d", len(inv), peer_id)
-		peer_send_getdata(peer, inv[:])
+	#partial switch sm.state {
+	case .Downloading_Blocks:
+		// The download queue picks them up in order when it runs out (they
+		// used to be requested on the spot, however far ahead of the tip).
+		sm.queue_stale = true
+	case .In_Sync:
+		if !_min_work_reached(sm) {
+			return
+		}
+		if near_tip && len(missing) <= MAX_BLOCKS_PER_PEER {
+			// The usual case — a new block or two: fetch from the announcer,
+			// TRACKED, so a peer that announces and never delivers is noticed
+			// (_refetch_stalled_tip_blocks) and the block comes from another.
+			now := time.to_unix_seconds(time.now())
+			inv := make([]wire.Inv_Vector, len(missing), context.temp_allocator)
+			for hash, i in missing {
+				inv[i] = wire.Inv_Vector{type = .Witness_Block, hash = hash}
+				sm.blocks_in_flight[hash] = peer_id
+				sm.block_request_time[hash] = now
+			}
+			if ps, ok := sm.peer_sync[peer_id]; ok {
+				ps.blocks_in_flight += len(missing)
+				sm.peer_sync[peer_id] = ps
+			}
+			log.infof("Requesting %d announced block(s) from peer %d", len(missing), peer_id)
+			peer_send_getdata(peer, inv)
+			return
+		}
+		// We are further behind than a tip announcement: regular download
+		// (window, several peers, stall handling).
+		log.infof("Peer %d announced %d block(s) we lack — resuming block download", peer_id, len(missing))
+		_begin_block_download(sm, peers, peer_id)
+	}
+}
+
+// Stop tracking a requested block (it arrived by another route, or is no
+// longer wanted) and give its slot back to the peer that held it.
+_untrack_block :: proc(sm: ^Sync_Manager, hash: Hash256) {
+	owner, tracked := sm.blocks_in_flight[hash]
+	if !tracked {
+		return
+	}
+	delete_key(&sm.blocks_in_flight, hash)
+	delete_key(&sm.block_request_time, hash)
+	if ps, ok := sm.peer_sync[owner]; ok {
+		ps.blocks_in_flight = max(0, ps.blocks_in_flight - 1)
+		sm.peer_sync[owner] = ps
+	}
+}
+
+// In_Sync: a block requested from the peer that announced it has not arrived
+// within TIP_BLOCK_REFETCH_SECS — ask a different peer. Until this existed a
+// steady-state request was fire-and-forget: a peer that announced a block and
+// withheld it kept the node off the tip until someone else announced it.
+_refetch_stalled_tip_blocks :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer, now: i64) {
+	stale := make([dynamic]Hash256, 0, 4, context.temp_allocator)
+	for hash, _ in sm.blocks_in_flight {
+		t, timed := sm.block_request_time[hash]
+		if !timed || now - t >= TIP_BLOCK_REFETCH_SECS {
+			append(&stale, hash)
+		}
+	}
+	for hash in stale {
+		owner := sm.blocks_in_flight[hash]
+		entry, known := sm.chain.block_index.entries[hash]
+		if !known || .Has_Data in entry.status || entry.buffered || .Failed in entry.status {
+			_untrack_block(sm, hash)
+			continue
+		}
+		next: Peer_Id = 0
+		n := len(sm.peer_rr_list)
+		for i in 0 ..< n {
+			idx := (sm.peer_rr_cursor + i) % n
+			pid := sm.peer_rr_list[idx]
+			if pid == owner {
+				continue
+			}
+			if p, ok := peers[pid]; ok && p.state == .Active {
+				next = pid
+				sm.peer_rr_cursor = (idx + 1) % n
+				break
+			}
+		}
+		if next == 0 {
+			// Nobody else to ask: ask the same peer again, if it is still there.
+			if p, ok := peers[owner]; ok && p.state == .Active {
+				next = owner
+			} else {
+				_untrack_block(sm, hash)
+				continue
+			}
+		}
+		_untrack_block(sm, hash)
+		sm.blocks_in_flight[hash] = next
+		sm.block_request_time[hash] = now
+		if ps, ok := sm.peer_sync[next]; ok {
+			ps.blocks_in_flight += 1
+			sm.peer_sync[next] = ps
+		}
+		inv := [1]wire.Inv_Vector{{type = .Witness_Block, hash = hash}}
+		log.infof("Block at height %d not delivered by peer %d in %ds — asking peer %d", entry.height, owner, TIP_BLOCK_REFETCH_SECS, next)
+		peer_send_getdata(peers[next], inv[:])
 	}
 }
 
@@ -1459,30 +1632,22 @@ _build_download_queue :: proc(sm: ^Sync_Manager) {
 	clear(&sm.blocks_to_download)
 	sm.download_cursor = 0
 
-	if sm.best_header_height < 0 {
-		return
-	}
-
-	// Use height-indexed array for O(n) ordering (heights are contiguous 0..N).
-	max_h := sm.best_header_height
-	by_height := make([]Hash256, max_h + 1, context.temp_allocator)
-
-	for hash, entry in sm.chain.block_index.entries {
-		// Skip genesis (height 0) — peers don't serve it; connect_pending_blocks handles it.
-		// Skip blocks already connected (Valid_Chain): pruned blocks lose
-		// Has_Data but must never be re-downloaded — without this check a
-		// mass prune queued 616k already-validated blocks for redownload.
-		if .Valid_Header in entry.status && .Has_Data not_in entry.status && .Valid_Chain not_in entry.status && !entry.buffered && entry.height > 0 {
-			if entry.height <= max_h {
-				by_height[entry.height] = hash
-			}
+	// Walk the best header chain back to the first connected block,
+	// collecting what still needs data; then reverse into ascending height.
+	// (This used to bucket EVERY index entry by height, so at a fork the two
+	// blocks of one height overwrote each other and the queue could hold the
+	// stale sibling instead of the block on the best chain.)
+	//  - genesis (height 0) is never served by peers;
+	//  - connected blocks (Valid_Chain) may be pruned (no Has_Data) and must
+	//    never be downloaded again; everything below the first one is
+	//    connected too.
+	for e := sm.chain.block_index.best_header; e != nil && e.height > 0; e = e.prev {
+		if .Valid_Chain in e.status {
+			break
+		}
+		if .Valid_Header in e.status && .Has_Data not_in e.status && !e.buffered {
+			append(&sm.blocks_to_download, e.hash)
 		}
 	}
-
-	reserve(&sm.blocks_to_download, max_h + 1)
-	for h in 0 ..= max_h {
-		if by_height[h] != HASH_ZERO {
-			append(&sm.blocks_to_download, by_height[h])
-		}
-	}
+	slice.reverse(sm.blocks_to_download[:])
 }

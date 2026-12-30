@@ -123,6 +123,7 @@ CLI_Config :: struct {
 	db_cache_mb:        int  `args:"name=dbcache" usage:"Database cache size in MiB (default: 450, min: 4)."`,
 	par_threads:        int  `args:"name=par" usage:"Script verification threads (0=auto, 1=serial, 2+=parallel; default: 0)."`,
 	prevout_fetch_threads: int `args:"name=prevoutfetchthreads" usage:"Parallel UTXO prefetch threads for connect_block (I/O; independent of --par; -1=auto, 0=off, N=threads capped 16)."`,
+	minimum_chain_work: string `args:"name=minimumchainwork" usage:"Minimum work (hex) the best header chain must carry before blocks are downloaded (default: network-specific; 0=none)."`,
 	assumevalid:        int  `args:"name=assumevalid" usage:"Skip script verification below height (0=disable; default: network-specific)."`,
 	prune_mb:           int  `args:"name=prune" usage:"Delete old block files, keep usage under target MB (min 550, 0=off)."`,
 	txindex:            bool `args:"name=txindex" usage:"Full transaction index for getrawtransaction (default: 0; incompatible with --prune)."`,
@@ -427,6 +428,12 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 			if n, parse_ok := strconv.parse_int(val); parse_ok {
 				cfg.par_threads = max(n, 0)
 			}
+		}
+	}
+
+	if "minimumchainwork" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "minimumchainwork"); found {
+			cfg.minimum_chain_work = strings.clone(val)
 		}
 	}
 
@@ -1125,6 +1132,16 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	rpc_port := default_rpc_port
 	if cfg.rpc_port != 0 {
 		rpc_port = cfg.rpc_port
+	}
+
+	if cfg.minimum_chain_work != "" {
+		work, wok := consensus.u256_parse_hex(cfg.minimum_chain_work)
+		if !wok {
+			log.error("--minimumchainwork must be a hex number of at most 64 digits")
+			_g_exit_code = 1
+			return
+		}
+		params.minimum_chain_work = work
 	}
 
 	// Apply assumevalid override (0 = disable, >0 = override, -1 = use default).

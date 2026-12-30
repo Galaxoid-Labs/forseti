@@ -1302,3 +1302,33 @@ test_compact_index_bounds :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Core rejects "Superfluous witness record": the segwit marker with every
+// witness stack empty is a second encoding of a witness-less transaction.
+@(test)
+test_superfluous_witness_rejected :: proc(t: ^testing.T) {
+	// version | marker 00 flag 01 | 1 input (null prevout, empty scriptSig) |
+	// 1 output (0 sat, empty script) | witness: 0 items | locktime
+	raw := make([dynamic]byte, 0, 80, context.temp_allocator)
+	append(&raw, 2, 0, 0, 0, 0x00, 0x01, 0x01)
+	for _ in 0 ..< 32 { append(&raw, 0xaa) }
+	append(&raw, 0, 0, 0, 0, 0x00, 0xff, 0xff, 0xff, 0xff)
+	append(&raw, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x00)
+	witness_at := len(raw)
+	append(&raw, 0x00)
+	append(&raw, 0, 0, 0, 0)
+
+	r := reader_init(raw[:])
+	_, err := deserialize_tx(&r, context.temp_allocator)
+	testing.expect_value(t, err, Wire_Error.Superfluous_Witness)
+
+	// The same transaction with a real witness item parses.
+	good := make([dynamic]byte, 0, 80, context.temp_allocator)
+	append(&good, ..raw[:witness_at])
+	append(&good, 0x01, 0x01, 0x42)
+	append(&good, 0, 0, 0, 0)
+	r2 := reader_init(good[:])
+	tx, err2 := deserialize_tx(&r2, context.temp_allocator)
+	testing.expect_value(t, err2, Wire_Error.None)
+	testing.expect(t, tx_has_witness(&tx))
+}

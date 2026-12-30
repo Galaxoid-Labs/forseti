@@ -49,6 +49,7 @@ Wire_Error :: enum {
 	Payload_Too_Large,
 	Bad_Checksum,
 	Invalid_Witness_Flag,
+	Superfluous_Witness, // witness marker present but every witness stack is empty
 	Invalid_Data,
 }
 
