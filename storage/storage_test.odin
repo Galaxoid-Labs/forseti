@@ -674,7 +674,7 @@ test_filter_db_put_get :: proc(t: ^testing.T) {
 	header[31] = 0xBB
 
 	// Put
-	perr := filter_db_put(&fdb, block_hash, filter, header)
+	perr := filter_db_put(&fdb, block_hash, filter, header, header, 7)
 	testing.expect_value(t, perr, Storage_Error.None)
 
 	// Get filter
@@ -708,7 +708,7 @@ test_filter_db_delete :: proc(t: ^testing.T) {
 	header[0] = 0xBE
 
 	// Put then delete
-	filter_db_put(&fdb, block_hash, filter, header)
+	filter_db_put(&fdb, block_hash, filter, header, header, 7)
 
 	derr := filter_db_delete(&fdb, block_hash)
 	testing.expect_value(t, derr, Storage_Error.None)
@@ -746,4 +746,44 @@ test_tx_index_db_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, has, "best set")
 	testing.expect_value(t, best_h, 7)
 	testing.expect_value(t, best_hash, bh)
+}
+
+// A filter index written in the old format (bare Golomb-Rice bits, no version
+// key) must be discarded on open — its hashes and headers are not BIP158's.
+@(test)
+test_filter_db_discards_old_format :: proc(t: ^testing.T) {
+	dir := make_test_dir("filterdb_v1")
+	defer remove_test_dir(dir)
+
+	block_hash: Hash256
+	block_hash[0] = 0x11
+	{
+		fdb, err := filter_db_open(dir)
+		testing.expect_value(t, err, Storage_Error.None)
+		filter_db_put(&fdb, block_hash, []byte{1, 2, 3}, block_hash, block_hash, 5)
+		// Forge the pre-version layout: drop the version key.
+		errptr: cstring
+		leveldb_delete(fdb.db, fdb.write_opts, raw_data(string("V")), 1, &errptr)
+		filter_db_close(&fdb)
+	}
+	{
+		fdb, err := filter_db_open(dir)
+		testing.expect_value(t, err, Storage_Error.None)
+		defer filter_db_close(&fdb)
+		_, found := filter_db_get_filter(&fdb, block_hash, context.temp_allocator)
+		testing.expect(t, !found, "old-format records must be gone")
+		_, _, has_best := filter_db_best(&fdb)
+		testing.expect(t, !has_best, "best marker must be gone")
+	}
+	{
+		// Current format survives a reopen.
+		fdb, _ := filter_db_open(dir)
+		filter_db_put(&fdb, block_hash, []byte{1, 2, 3}, block_hash, block_hash, 5)
+		filter_db_close(&fdb)
+		fdb2, _ := filter_db_open(dir)
+		defer filter_db_close(&fdb2)
+		_, found := filter_db_get_filter(&fdb2, block_hash, context.temp_allocator)
+		_, h, has_best := filter_db_best(&fdb2)
+		testing.expect(t, found && has_best && h == 5, "current-format index must persist")
+	}
 }

@@ -6,6 +6,9 @@ import "../drivechain"
 import "../storage"
 import "../wire"
 import "core:fmt"
+import "core:encoding/json"
+import "core:slice"
+import "core:strings"
 import "core:math/rand"
 import "core:os"
 import "core:log"
@@ -963,7 +966,7 @@ test_build_basic_filter :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, u64(1))
 
 	// Verify the script matches the filter.
-	matched := crypto.gcs_match_any_n(block_hash, filter, n, [][]byte{cb_script})
+	matched := crypto.gcs_filter_match_any(block_hash, filter, [][]byte{cb_script})
 	testing.expect(t, matched, "coinbase scriptPubKey should match filter")
 
 	// OP_RETURN should be excluded.
@@ -983,7 +986,7 @@ test_build_basic_filter :: proc(t: ^testing.T) {
 	testing.expect_value(t, n2, u64(1))
 
 	// OP_RETURN shouldn't match
-	not_matched := crypto.gcs_match_any_n(block_hash2, filter2, n2, [][]byte{op_return_script})
+	not_matched := crypto.gcs_filter_match_any(block_hash2, filter2, [][]byte{op_return_script})
 	testing.expect(t, !not_matched, "OP_RETURN script should not match filter")
 }
 
@@ -2341,4 +2344,187 @@ test_contextual_header_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, try(&cs, &params, prev, 3, mtp + 1), Chain_Error.Bad_Version)
 	// The boundary: one second past the median time, current version.
 	testing.expect_value(t, try(&cs, &params, prev, 0x20000000, mtp + 1), Chain_Error.None)
+}
+
+// --- BIP157/158 compact block filters ---
+
+@(private = "file")
+_cf_hex :: proc(s: string) -> []byte {
+	out := make([]byte, len(s) / 2, context.temp_allocator)
+	nib :: proc(c: u8) -> u8 {
+		switch c {
+		case '0' ..= '9': return c - '0'
+		case 'a' ..= 'f': return c - 'a' + 10
+		case 'A' ..= 'F': return c - 'A' + 10
+		}
+		return 0
+	}
+	for i in 0 ..< len(out) {
+		out[i] = nib(s[2 * i]) << 4 | nib(s[2 * i + 1])
+	}
+	return out
+}
+
+// Display-order (big-endian) hex → internal byte order.
+@(private = "file")
+_cf_hash :: proc(s: string) -> Hash256 {
+	b := _cf_hex(s)
+	h: Hash256
+	for i in 0 ..< 32 {
+		h[i] = b[31 - i]
+	}
+	return h
+}
+
+// The official BIP158 test vectors (bips/bip-0158/testnet-19.json): for each
+// block, the serialized basic filter AND the filter header must match byte for
+// byte. This is what makes our filters interchangeable with every other
+// implementation's — a light client cross-checks filter headers between peers.
+// Before this, filters were stored without the element-count prefix, so every
+// filter hash and header we produced was wrong, and blocks with no elements
+// got a zero filter hash instead of sha256d(0x00).
+@(test)
+test_bip158_official_vectors :: proc(t: ^testing.T) {
+	src := #location().file_path
+	base := src[:strings.last_index(src, "/")]
+	raw, rerr := os.read_entire_file(fmt.tprintf("%s/testdata/bip158_testnet-19.json", base), context.temp_allocator)
+	if rerr != nil {
+		testing.expect(t, false, "failed to read testdata/bip158_testnet-19.json")
+		return
+	}
+	root, jerr := json.parse(raw, allocator = context.temp_allocator)
+	testing.expect(t, jerr == nil, "vector file must parse")
+	rows := root.(json.Array)
+	checked := 0
+	for row in rows[1:] {
+		v := row.(json.Array)
+		height := int(v[0].(json.Float))
+		want_hash := _cf_hash(string(v[1].(json.String)))
+		r := wire.reader_init(_cf_hex(string(v[2].(json.String))))
+		block, berr := wire.deserialize_block(&r, context.temp_allocator)
+		testing.expectf(t, berr == .None, "height %d: block must decode", height)
+		block_hash := wire.block_header_hash(&block.header)
+		testing.expectf(t, block_hash == want_hash, "height %d: block hash", height)
+
+		prevs := v[3].(json.Array)
+		spent := make([][]byte, len(prevs), context.temp_allocator)
+		for p, i in prevs {
+			spent[i] = _cf_hex(string(p.(json.String)))
+		}
+		want_filter := _cf_hex(string(v[5].(json.String)))
+		filter, filter_hash, n := build_basic_filter(&block, block_hash, spent, context.temp_allocator)
+		testing.expectf(t, slice.equal(filter, want_filter), "height %d: filter mismatch (got %x)", height, filter)
+		header := compute_filter_header(filter_hash, _cf_hash(string(v[4].(json.String))))
+		testing.expectf(t, header == _cf_hash(string(v[6].(json.String))), "height %d: filter header mismatch", height)
+
+		// Every element we put in must match; N round-trips through the prefix.
+		gn, _, ok := crypto.gcs_filter_split(filter)
+		testing.expectf(t, ok && gn == n, "height %d: element count prefix", height)
+		for s in spent {
+			if len(s) > 0 {
+				testing.expectf(t, crypto.gcs_filter_match_any(block_hash, filter, [][]byte{s}), "height %d: spent script must match", height)
+			}
+		}
+		checked += 1
+	}
+	testing.expect_value(t, checked, 10)
+}
+
+@(private = "file")
+_cf_build_chain :: proc(t: ^testing.T, cs: ^Chain_State, params: ^consensus.Chain_Params) {
+	prev := HASH_ZERO
+	cb0: Hash256
+	for h in 0 ..< 104 {
+		b: wire.Block
+		if h == 102 {
+			// Spend coinbase 0 → the filter must include the SPENT script,
+			// which the catch-up path can only get from the undo record.
+			tx := _audit_tx({{hash = cb0, index = 0}}, 1000)
+			b = _audit_block(h, prev, params, consensus.get_block_subsidy(h, params), {tx}, 1)
+		} else {
+			b = make_chain_block(h, prev, params)
+		}
+		testing.expect_value(t, _audit_accept_quiet(cs, &b), Chain_Error.None)
+		if h == 0 {
+			cb := b.txs[0]
+			cb0 = wire.tx_id(&cb)
+		}
+		prev = wire.block_header_hash(&b.header)
+		free_all(context.temp_allocator)
+	}
+}
+
+@(private = "file")
+_cf_open :: proc(t: ^testing.T, cs: ^Chain_State, dir: string) {
+	fdb := new(storage.Filter_DB)
+	res, err := storage.filter_db_open(dir)
+	testing.expect_value(t, err, storage.Storage_Error.None)
+	fdb^ = res
+	cs.filter_db = fdb // chain_state_destroy closes + frees it
+}
+
+// Switching --blockfilterindex on for a datadir that already has blocks must
+// produce exactly the index a node that had it on from genesis has. Before the
+// catch-up existed, the first block connected after enabling chained onto an
+// all-zero previous header, so every filter header served from then on was
+// wrong and everything below was simply missing.
+@(test)
+test_blockfilter_index_catchup_matches_live :: proc(t: ^testing.T) {
+	params := consensus.REGTEST_PARAMS
+	params.assumevalid_height = 1_000_000
+
+	// A: index on from the start.
+	dir_a := strings.clone(make_test_dir("cf_live")) // outlives the per-block free_all(temp)
+	defer delete(dir_a)
+	defer remove_test_dir(dir_a)
+	a: Chain_State
+	testing.expect_value(t, chain_state_init(&a, dir_a, &params), Chain_Error.None)
+	defer chain_state_destroy(&a)
+	_cf_open(t, &a, dir_a)
+	testing.expect(t, blockfilter_index_catchup(&a), "empty chain: nothing to build")
+	_cf_build_chain(t, &a, &params)
+	testing.expect(t, a.filter_index_synced, "live index stays synced")
+
+	// B: same chain, index enabled afterwards.
+	dir_b := strings.clone(make_test_dir("cf_late")) // outlives the per-block free_all(temp)
+	defer delete(dir_b)
+	defer remove_test_dir(dir_b)
+	b: Chain_State
+	testing.expect_value(t, chain_state_init(&b, dir_b, &params), Chain_Error.None)
+	defer chain_state_destroy(&b)
+	_cf_build_chain(t, &b, &params)
+	_cf_open(t, &b, dir_b)
+	testing.expect(t, !b.filter_index_synced, "not servable before catch-up")
+	testing.expect(t, blockfilter_index_catchup(&b), "catch-up must succeed")
+	testing.expect(t, b.filter_index_synced, "servable after catch-up")
+
+	testing.expect_value(t, len(b.active_chain), len(a.active_chain))
+	spent_block_n: u64
+	for h in 0 ..< len(a.active_chain) {
+		hash := a.active_chain[h]
+		testing.expectf(t, b.active_chain[h] == hash, "height %d: chains must be identical", h)
+		ha, fa := storage.filter_db_get_header(a.filter_db, hash)
+		hb, fb := storage.filter_db_get_header(b.filter_db, hash)
+		testing.expectf(t, fa && fb && ha == hb, "height %d: filter header differs between live and catch-up", h)
+		xa, xfa := storage.filter_db_get_hash(a.filter_db, hash)
+		xb, xfb := storage.filter_db_get_hash(b.filter_db, hash)
+		testing.expectf(t, xfa && xfb && xa == xb, "height %d: filter hash", h)
+		flt, ff := storage.filter_db_get_filter(b.filter_db, hash, context.temp_allocator)
+		testing.expectf(t, ff && crypto.sha256d(flt) == xb, "height %d: stored hash must be sha256d(filter)", h)
+		if h == 102 {
+			spent_block_n, _, _ = crypto.gcs_filter_split(flt)
+		}
+	}
+	// Block 102: coinbase output + OP_TRUE output + the spent coinbase script.
+	testing.expect(t, spent_block_n >= 2, "block with a spend must include the spent script")
+
+	best, best_h, found := storage.filter_db_best(b.filter_db)
+	testing.expect(t, found && best_h == 103 && best == b.active_chain[103], "best marker at the tip")
+
+	// A second catch-up is a no-op; an index whose marker is gone but whose
+	// records are intact rebuilds to the same headers.
+	testing.expect(t, blockfilter_index_catchup(&b), "idempotent")
+	tip_hdr, _ := storage.filter_db_get_header(b.filter_db, b.active_chain[103])
+	tip_hdr_a, _ := storage.filter_db_get_header(a.filter_db, a.active_chain[103])
+	testing.expect(t, tip_hdr == tip_hdr_a, "tip filter header")
 }

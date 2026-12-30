@@ -176,7 +176,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--par=<N>` | Script verification threads (0=auto, 1=serial, 2+=parallel) | `0` |
 | `--assumevalid=<height>` | Skip script verification below height (0=disable) | Network default |
 | `--v2transport=<0\|1>` | BIP 324 v2 encrypted P2P transport (automatic v1 fallback) | `1` |
-| `--blockfilterindex=<0\|1>` | Build and serve BIP 157 compact block filters | `0` |
+| `--blockfilterindex=<0\|1>` | Build and serve BIP 157/158 compact block filters for light wallets. Can be enabled on an existing unpruned datadir: the index is built at startup (signet: ~5 min, ~410 MB) | `0` |
 | `--txindex=<0\|1>` | Full transaction index (historical `getrawtransaction`); incompatible with `--prune`; catch-up runs at startup when enabled on an existing datadir | `0` |
 | `--index-addresses=<0\|1>` | Scripthash (address) index for the built-in wallet backend, built during sync; incompatible with `--prune`. Catch-up runs at startup if enabled on an existing datadir | `0` |
 | `--esplora=<1\|addr:port>` | Serve the built-in [Esplora REST API](integrations.md#built-in-esplora-rest-api-recommended-no-sidecar) for BDK/wallet clients. `1` = `127.0.0.1:3000`, or an `addr:port`. Requires `--index-addresses` | off |

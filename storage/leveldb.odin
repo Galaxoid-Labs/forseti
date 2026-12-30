@@ -19,6 +19,7 @@ foreign leveldb_lib {
 	// Database lifecycle
 	leveldb_open  :: proc(opts: LDB_Options, name: cstring, errptr: ^cstring) -> LDB ---
 	leveldb_close :: proc(db: LDB) ---
+	leveldb_destroy_db :: proc(opts: LDB_Options, name: cstring, errptr: ^cstring) ---
 
 	// Key-value operations
 	leveldb_put    :: proc(db: LDB, opts: LDB_WriteOptions, key: [^]byte, klen: c.size_t, val: [^]byte, vlen: c.size_t, errptr: ^cstring) ---

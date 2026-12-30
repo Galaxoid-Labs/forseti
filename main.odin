@@ -1127,11 +1127,22 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		if fdb_err != .None {
 			log.errorf("Failed to open filter index: %v", fdb_err)
 			free(fdb)
-		} else {
-			fdb^ = fdb_result
-			cs.filter_db = fdb
-			log.infof("BIP 158 compact block filter index enabled")
+			return
 		}
+		fdb^ = fdb_result
+		cs.filter_db = fdb
+		// Build/extend the index to the tip BEFORE anything can be served:
+		// filter headers chain from genesis, so a gap (index switched on for
+		// an existing datadir, blocks connected while it was off) would make
+		// every later header wrong. A node that advertises compact filters
+		// must be able to answer for the whole chain.
+		chain.Boot_Stage = "Building compact block filter index"
+		if !chain.blockfilter_index_catchup(cs) {
+			log.error("Compact block filter index could not be built (block or undo data missing — was this datadir pruned before the index was enabled?). Start without --blockfilterindex, or resync with it enabled.")
+			return
+		}
+		chain.Boot_Stage = ""
+		log.infof("BIP 158 compact block filter index enabled (serving BIP 157 to peers)")
 	}
 
 	// Open the transaction index if enabled (Core parity: refuse with pruning).
@@ -1280,7 +1291,10 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 				// stays, full NODE_NETWORK must not be advertised.
 				cm.local_services &~= p2p.NODE_NETWORK
 			}
-			if bool(cfg.block_filter_index) {
+			// Advertise compact filters only when the index is really there
+			// and complete (it used to follow the flag alone, even when the
+			// index had failed to open).
+			if cs.filter_db != nil && cs.filter_index_synced {
 				cm.local_services |= p2p.NODE_COMPACT_FILTERS
 			}
 			if cfg.v2_transport {

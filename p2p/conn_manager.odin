@@ -2179,40 +2179,49 @@ _hash_to_hex_short :: proc(hash: Hash256) -> string {
 // --- BIP 157 compact block filter handlers ---
 
 // Handle getcfilters: send one cfilter per block in the requested range.
-_conn_manager_handle_getcfilters :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
-	if cm.chain.filter_db == nil {
-		return // Filter index not enabled.
+// BIP157 request validation shared by getcfilters / getcfheaders / getcfcheckpt.
+// Returns the stop block's height. ok=false: do not answer (index off or not
+// complete, unknown filter type, stop block not on our active chain).
+_cf_request_ok :: proc(cm: ^Conn_Manager, filter_type: u8, stop_hash: Hash256) -> (stop_height: int, ok: bool) {
+	// Never answer from an index that is not contiguous from genesis to the
+	// tip: a light client checks our filter headers against other peers, and
+	// one wrong header gets this node dropped (or the wallet stalls).
+	if cm.chain.filter_db == nil || !cm.chain.filter_index_synced {
+		return 0, false
 	}
+	if filter_type != chain.FILTER_TYPE_BASIC {
+		return 0, false
+	}
+	stop_entry, found := cm.chain.block_index.entries[stop_hash]
+	if !found || .Valid_Chain not_in stop_entry.status {
+		return 0, false
+	}
+	if stop_entry.height > chain.chain_height(cm.chain) || stop_entry.height >= len(cm.chain.active_chain) ||
+	   cm.chain.active_chain[stop_entry.height] != stop_hash {
+		return 0, false
+	}
+	return stop_entry.height, true
+}
 
+MAX_GETCFILTERS_SIZE  :: 1000 // BIP157
+MAX_GETCFHEADERS_SIZE :: 2000 // BIP157
+CFCHECKPT_INTERVAL    :: 1000 // BIP157
+
+// Handle getcfilters: send one cfilter per block in [start_height, stop].
+_conn_manager_handle_getcfilters :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
 	r := wire.reader_init(payload)
 	msg, err := wire.deserialize_get_cfilters(&r)
 	if err != .None {
 		return
 	}
-
-	// Only basic (type 0) filters supported.
-	if msg.filter_type != chain.FILTER_TYPE_BASIC {
+	stop_height, ok := _cf_request_ok(cm, msg.filter_type, msg.stop_hash)
+	if !ok {
 		return
 	}
-
-	// Find stop block in our index.
-	stop_entry, stop_found := cm.chain.block_index.entries[msg.stop_hash]
-	if !stop_found || !(.Valid_Chain in stop_entry.status) {
-		return
-	}
-
 	start_height := int(msg.start_height)
-	stop_height := stop_entry.height
-	tip_height := chain.chain_height(cm.chain)
-
-	// Validate range: max 1000 blocks, within active chain.
-	if start_height > stop_height || stop_height > tip_height {
+	if start_height > stop_height || stop_height - start_height >= MAX_GETCFILTERS_SIZE {
 		return
 	}
-	if stop_height - start_height + 1 > 1000 {
-		return
-	}
-
 	peer, peer_found := cm.peers[peer_id]
 	if !peer_found {
 		return
@@ -2220,15 +2229,14 @@ _conn_manager_handle_getcfilters :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, pa
 
 	for h in start_height ..= stop_height {
 		block_hash := cm.chain.active_chain[h]
+		// Stored in the BIP158 serialized form (CompactSize(N) || GCS bits),
+		// exactly what the message carries.
 		filter_data, found := storage.filter_db_get_filter(cm.chain.filter_db, block_hash, context.temp_allocator)
 		if !found {
-			filter_data = nil
+			log.errorf("getcfilters: no filter for active block %d — index incomplete, not serving", h)
+			cm.chain.filter_index_synced = false
+			return
 		}
-
-		// TODO(BIP158): the served filter_data should be CompactSize(N) ||
-		// GCS-bytes, but gcs_build_filter emits only the GCS bytes (N is not
-		// stored per block). We send the raw stored filter; a strict BIP157
-		// client would miscount. Store N alongside the filter to fix.
 		cfilter := wire.CFilter_Message{
 			filter_type = chain.FILTER_TYPE_BASIC,
 			block_hash  = block_hash,
@@ -2238,66 +2246,48 @@ _conn_manager_handle_getcfilters :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, pa
 	}
 }
 
-// Handle getcfheaders: send filter hashes for a range of blocks.
+// Handle getcfheaders: the filter header before the range, then the filter
+// HASH of every block in it (the client chains them into headers itself).
 _conn_manager_handle_getcfheaders :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
-	if cm.chain.filter_db == nil {
-		return
-	}
-
 	r := wire.reader_init(payload)
 	msg, err := wire.deserialize_get_cfheaders(&r)
 	if err != .None {
 		return
 	}
-
-	if msg.filter_type != chain.FILTER_TYPE_BASIC {
+	stop_height, ok := _cf_request_ok(cm, msg.filter_type, msg.stop_hash)
+	if !ok {
 		return
 	}
-
-	stop_entry, stop_found := cm.chain.block_index.entries[msg.stop_hash]
-	if !stop_found || !(.Valid_Chain in stop_entry.status) {
-		return
-	}
-
 	start_height := int(msg.start_height)
-	stop_height := stop_entry.height
-	tip_height := chain.chain_height(cm.chain)
-
-	if start_height > stop_height || stop_height > tip_height {
+	if start_height > stop_height || stop_height - start_height >= MAX_GETCFHEADERS_SIZE {
 		return
 	}
-	if stop_height - start_height + 1 > 2000 {
-		return
-	}
-
 	peer, peer_found := cm.peers[peer_id]
 	if !peer_found {
 		return
 	}
 
-	// Get prev_filter_header (header of block before start_height).
+	// Filter header of the block before the range (all zero before genesis).
 	prev_filter_header: Hash256
 	if start_height > 0 {
-		prev_hash := cm.chain.active_chain[start_height - 1]
-		prev_hdr, found := storage.filter_db_get_header(cm.chain.filter_db, prev_hash)
-		if found {
-			prev_filter_header = prev_hdr
+		prev_hdr, found := storage.filter_db_get_header(cm.chain.filter_db, cm.chain.active_chain[start_height - 1])
+		if !found {
+			cm.chain.filter_index_synced = false
+			return
 		}
+		prev_filter_header = prev_hdr
 	}
 
-	// Collect filter hashes for the range.
 	count := stop_height - start_height + 1
 	filter_hashes := make([]Hash256, count, context.temp_allocator)
 	for i in 0 ..< count {
-		h := start_height + i
-		block_hash := cm.chain.active_chain[h]
-		// BIP157 filter_hashes carry the filter *hash* (sha256d of the filter
-		// bytes), not the stored filter header — so read the filter directly
-		// (the prior filter_db_get_header lookup here was wasted I/O).
-		filter_data, ff := storage.filter_db_get_filter(cm.chain.filter_db, block_hash, context.temp_allocator)
-		if ff && len(filter_data) > 0 {
-			filter_hashes[i] = crypto.sha256d(filter_data)
+		fh, found := storage.filter_db_get_hash(cm.chain.filter_db, cm.chain.active_chain[start_height + i])
+		if !found {
+			log.errorf("getcfheaders: no filter hash for active block %d — index incomplete, not serving", start_height + i)
+			cm.chain.filter_index_synced = false
+			return
 		}
+		filter_hashes[i] = fh
 	}
 
 	resp := wire.CFHeaders_Message{
@@ -2309,48 +2299,30 @@ _conn_manager_handle_getcfheaders :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, p
 	peer_send_cfheaders(peer, &resp)
 }
 
-// Handle getcfcheckpt: send filter headers at every 1000th block.
+// Handle getcfcheckpt: filter headers at every 1000th block up to stop.
 _conn_manager_handle_getcfcheckpt :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
-	if cm.chain.filter_db == nil {
-		return
-	}
-
 	r := wire.reader_init(payload)
 	msg, err := wire.deserialize_get_cfcheckpt(&r)
 	if err != .None {
 		return
 	}
-
-	if msg.filter_type != chain.FILTER_TYPE_BASIC {
+	stop_height, ok := _cf_request_ok(cm, msg.filter_type, msg.stop_hash)
+	if !ok {
 		return
 	}
-
-	stop_entry, stop_found := cm.chain.block_index.entries[msg.stop_hash]
-	if !stop_found || !(.Valid_Chain in stop_entry.status) {
-		return
-	}
-
-	stop_height := stop_entry.height
-	tip_height := chain.chain_height(cm.chain)
-	if stop_height > tip_height {
-		return
-	}
-
 	peer, peer_found := cm.peers[peer_id]
 	if !peer_found {
 		return
 	}
 
-	// Collect filter headers at every 1000th block.
-	checkpoints := make([dynamic]Hash256, 0, stop_height / 1000 + 1, context.temp_allocator)
-	for h := 1000; h <= stop_height; h += 1000 {
-		block_hash := cm.chain.active_chain[h]
-		header, found := storage.filter_db_get_header(cm.chain.filter_db, block_hash)
-		if found {
-			append(&checkpoints, header)
-		} else {
-			append(&checkpoints, HASH_ZERO)
+	checkpoints := make([dynamic]Hash256, 0, stop_height / CFCHECKPT_INTERVAL + 1, context.temp_allocator)
+	for h := CFCHECKPT_INTERVAL; h <= stop_height; h += CFCHECKPT_INTERVAL {
+		header, found := storage.filter_db_get_header(cm.chain.filter_db, cm.chain.active_chain[h])
+		if !found {
+			cm.chain.filter_index_synced = false
+			return
 		}
+		append(&checkpoints, header)
 	}
 
 	resp := wire.CFCheckpt_Message{

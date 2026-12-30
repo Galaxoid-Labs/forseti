@@ -33,8 +33,8 @@
 | 152 | Compact Block Relay | P2P (send + receive, SipHash short IDs, reconstruction) |
 | 155 | addrv2 | P2P (addr relay, address manager, v1↔v2 conversion) |
 | 159 | NODE_NETWORK_LIMITED | P2P (service bit for nodes serving recent 288 blocks) |
-| 157 | Client Side Block Filtering | P2P (serve getcfilters/getcfheaders/getcfcheckpt) |
-| 158 | Compact Block Filters (Basic) | GCS construction, filter building, filter DB |
+| 157 | Client Side Block Filtering | P2P: serves getcfilters/getcfheaders/getcfcheckpt and advertises NODE_COMPACT_FILTERS once the index is complete from genesis to tip (answers verified byte-identical to Bitcoin Core peers on signet) |
+| 158 | Compact Block Filters (Basic) | GCS construction, serialized filters + filter hashes + headers (official test vectors pass), filter DB with startup catch-up so the index can be enabled on an existing datadir |
 | 173 | Bech32 Addresses (v0) | Address encoding/decoding (P2WPKH, P2WSH) |
 | 174 | Partially Signed Bitcoin Transactions | `psbt/` + RPC: decodepsbt/createpsbt/converttopsbt/combinepsbt/joinpsbts/finalizepsbt/analyzepsbt/utxoupdatepsbt (non-wallet subset — no signing/funding) |
 | 300 | Hashrate Escrows (Drivechain) | `drivechain/` package: M1-M6 message codecs, D1/D2 databases, CTIP tracking, OP_DRIVECHAIN — opt-in via `--drivechain` |

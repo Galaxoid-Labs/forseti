@@ -881,3 +881,26 @@ test_input_sigop_cost :: proc(t: ^testing.T) {
 	// A scriptSig that is not push-only yields no P2SH redeem script.
 	testing.expect_value(t, one([]byte{0xac}, p2sh, nil, true, true), 0)
 }
+
+// The rebuilt genesis transaction must hash to each network's genesis merkle
+// root (the builder refuses otherwise), and the mainnet-family one must give
+// the BIP158 test vector's genesis filter input: Satoshi's P2PK script.
+@(test)
+test_genesis_coinbase_rebuilds_for_every_network :: proc(t: ^testing.T) {
+	nets := [?]^Chain_Params{&MAINNET_PARAMS, &TESTNET3_PARAMS, &TESTNET4_PARAMS, &SIGNET_PARAMS, &REGTEST_PARAMS}
+	for p, i in nets {
+		tx, ok := genesis_coinbase_tx(p, context.temp_allocator)
+		testing.expectf(t, ok, "network %d: genesis tx must rebuild", i)
+		if !ok { continue }
+		testing.expectf(t, wire.tx_id(&tx) == p.genesis_header.merkle_root, "network %d: txid == merkle root", i)
+		hdr := p.genesis_header
+		// genesis_hash is only hardcoded for mainnet and signet; the others derive it from the header.
+		if p.genesis_hash != ([32]byte{}) {
+			testing.expectf(t, wire.block_header_hash(&hdr) == p.genesis_hash, "network %d: header hash", i)
+		}
+	}
+	tx, _ := genesis_coinbase_tx(&MAINNET_PARAMS, context.temp_allocator)
+	testing.expect_value(t, len(tx.outputs[0].script_pubkey), 67)
+	t4, _ := genesis_coinbase_tx(&TESTNET4_PARAMS, context.temp_allocator)
+	testing.expect_value(t, len(t4.outputs[0].script_pubkey), 35)
+}

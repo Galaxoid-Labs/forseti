@@ -51,6 +51,71 @@ gcs_build_filter :: proc(block_hash: Hash256, elements: [][]byte, allocator := c
 	return result
 }
 
+// The BIP158 *serialized* filter — what goes in a `cfilter` message, what
+// getblockfilter returns, and what the filter hash (and so every filter
+// header) commits to: CompactSize(N) followed by the Golomb-Rice bits. An
+// empty set is the single byte 0x00, not an empty string.
+gcs_serialize_filter :: proc(block_hash: Hash256, elements: [][]byte, allocator := context.allocator) -> []byte {
+	n := u64(len(elements))
+	raw := gcs_build_filter(block_hash, elements, context.temp_allocator)
+	prefix: [9]byte
+	plen := _gcs_put_compact_size(prefix[:], n)
+	out := make([]byte, plen + len(raw), allocator)
+	copy(out, prefix[:plen])
+	copy(out[plen:], raw)
+	return out
+}
+
+// Split a serialized filter into its element count and Golomb-Rice bits.
+gcs_filter_split :: proc(serialized: []byte) -> (n: u64, raw: []byte, ok: bool) {
+	if len(serialized) == 0 {
+		return 0, nil, false
+	}
+	first := serialized[0]
+	switch {
+	case first < 0xfd:
+		return u64(first), serialized[1:], true
+	case first == 0xfd:
+		if len(serialized) < 3 { return 0, nil, false }
+		return u64(serialized[1]) | u64(serialized[2]) << 8, serialized[3:], true
+	case first == 0xfe:
+		if len(serialized) < 5 { return 0, nil, false }
+		return u64(serialized[1]) | u64(serialized[2]) << 8 | u64(serialized[3]) << 16 | u64(serialized[4]) << 24,
+			serialized[5:], true
+	}
+	return 0, nil, false // a block cannot hold 2^32 elements
+}
+
+// Match against a SERIALIZED filter (as stored and served).
+gcs_filter_match_any :: proc(block_hash: Hash256, serialized: []byte, elements: [][]byte) -> bool {
+	n, raw, ok := gcs_filter_split(serialized)
+	if !ok || n == 0 {
+		return false
+	}
+	return gcs_match_any_n(block_hash, raw, n, elements)
+}
+
+@(private = "file")
+_gcs_put_compact_size :: proc(buf: []byte, v: u64) -> int {
+	switch {
+	case v < 0xfd:
+		buf[0] = u8(v)
+		return 1
+	case v <= 0xffff:
+		buf[0] = 0xfd
+		buf[1] = u8(v)
+		buf[2] = u8(v >> 8)
+		return 3
+	case v <= 0xffff_ffff:
+		buf[0] = 0xfe
+		for i in 0 ..< 4 { buf[1 + i] = u8(v >> (8 * uint(i))) }
+		return 5
+	}
+	buf[0] = 0xff
+	for i in 0 ..< 8 { buf[1 + i] = u8(v >> (8 * uint(i))) }
+	return 9
+}
+
 // Check if any of the given elements match the filter.
 // Returns true if at least one element is likely in the set (with false positive rate 1/M).
 //

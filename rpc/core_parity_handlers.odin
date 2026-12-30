@@ -242,7 +242,7 @@ _handle_scanblocks :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response
 		if !found {
 			continue
 		}
-		if crypto.gcs_match_any(block_hash, filter_data, scripts[:]) {
+		if crypto.gcs_filter_match_any(block_hash, filter_data, scripts[:]) {
 			append(&relevant, json.Value(json.String(_hash_to_hex(block_hash))))
 		}
 	}

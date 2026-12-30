@@ -49,6 +49,7 @@ Chain_State :: struct {
 	arena_pool_mu:     sync.Mutex,
 	// BIP 158 compact block filter index (nil when disabled)
 	filter_db: ^storage.Filter_DB,
+	filter_index_synced: bool, // filter index is contiguous from genesis to the tip — safe to serve (BIP157)
 	// Transaction index (--txindex; nil when disabled, prune-incompatible)
 	tx_index: ^storage.Tx_Index_DB,
 	// Address (scripthash) index (--index-addresses; nil when disabled, prune-incompatible)

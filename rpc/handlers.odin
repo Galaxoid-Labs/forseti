@@ -2954,18 +2954,16 @@ _handle_getblockfilter :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 
 	// Retrieve filter and header from filter DB.
 	filter_data, filter_found := storage.filter_db_get_filter(srv.chain.filter_db, hash, context.temp_allocator)
-	if !filter_found {
-		filter_data = nil
-	}
-
 	filter_header, header_found := storage.filter_db_get_header(srv.chain.filter_db, hash)
-	if !header_found {
-		filter_header = {}
+	if !filter_found || !header_found {
+		// Never hand out an empty filter + zero header as if they were real.
+		return _make_error(.Misc_Error, "Filter not found. Block filters are still in the process of being indexed.", srv._current_id)
 	}
 
 	obj := make(json.Object, 2, context.temp_allocator)
 	obj["filter"] = json.Value(json.String(_bytes_to_hex(filter_data)))
-	obj["header"] = json.Value(json.String(_bytes_to_hex(filter_header[:])))
+	// Core prints the filter header like a block hash (uint256::GetHex — byte-reversed).
+	obj["header"] = json.Value(json.String(_hash_to_hex(filter_header)))
 
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -3241,8 +3239,10 @@ _handle_getindexinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	if srv.chain.filter_db != nil {
 		_, tip_height := chain.chain_tip(srv.chain)
 		fi := make(json.Object, 3, context.temp_allocator)
-		fi["synced"] = json.Value(json.Boolean(true))
-		fi["best_block_height"] = json.Value(json.Integer(tip_height))
+		// Report the index's real state, not an assumption.
+		_, f_best, f_has := storage.filter_db_best(srv.chain.filter_db)
+		fi["synced"] = json.Value(json.Boolean(srv.chain.filter_index_synced && f_has && f_best >= int(tip_height)))
+		fi["best_block_height"] = json.Value(json.Integer(i64(f_has ? f_best : 0)))
 		obj["basic block filter index"] = json.Value(fi)
 	}
 	if srv.chain.tx_index != nil {
