@@ -851,10 +851,16 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 	prev_chain_tx: i64 = 0
 	if entry.prev != nil {
 		prev_chain_tx = entry.prev.chain_tx
+		if entry.prev.height == 0 && prev_chain_tx == 0 {
+			prev_chain_tx = 1 // the genesis coinbase
+			entry.prev.chain_tx = 1
+		}
 	}
 	entry.chain_tx = prev_chain_tx + i64(entry.num_tx)
 
-	// Persist updated index record
+	// Persist updated index record (an entry loaded from a pre-v4 record
+	// learns its merkle root here).
+	entry.merkle_root = block.header.merkle_root
 	rec := block_index_to_record(entry)
 	storage.index_db_put(&cs.index_db, rec)
 
@@ -2253,7 +2259,8 @@ _compute_chain_tx :: proc(cs: ^Chain_State) {
 	for i in 0 ..< len(cs.active_chain) {
 		entry, found := cs.block_index.entries[cs.active_chain[i]]
 		if !found { continue }
-		running_total += i64(entry.num_tx)
+		// Genesis is never connected (num_tx stays 0) but is one transaction.
+		running_total += i == 0 ? i64(max(entry.num_tx, 1)) : i64(entry.num_tx)
 		entry.chain_tx = running_total
 	}
 }

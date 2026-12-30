@@ -25,6 +25,30 @@ Plus four forseti-specific methods: `getnodestatus` (feeds the GUI/TUI
 dashboards) and the drivechain views `listsidechains`, `getsidechaininfo`,
 and `listwithdrawalstatus` (see below).
 
+**Output is checked against Bitcoin Core itself.** A Core v30.6 node was
+synced from Forseti (signet, 160,000 blocks) and every read-only RPC was
+called on both: 389 calls — 65 blocks at every verbosity, `getblockstats`,
+headers, every script type through `decodescript`/`validateaddress`, the
+UTXO-set hashes, and the error cases. All fields, number formats, error codes
+and error messages agree except where the two nodes hold different state
+(mempool, header count) and for the items listed here:
+
+- `validateaddress` on a bad Bech32 string returns Core's message but an empty
+  `error_locations` (Core locates the wrong characters).
+- `decodescript` describes the P2WSH form of a multisig as `wsh(multi(…))`
+  like Core, but other scripts as `addr(…)` where Core can write miniscript
+  (`wsh(0)`).
+- `getdeploymentinfo` reports taproot as `buried`; Core as `bip9`.
+- `getblockchaininfo` keeps the `softforks` object Core removed in v23.
+- A call with too many arguments is answered, not refused.
+- `getmempoolinfo` fee floors and `maxdatacarriersize` show Forseti's more
+  conservative relay defaults (see usage.md).
+
+Amounts print with 8 decimals and other numbers (difficulty, hash rate,
+progress) with 16 significant digits. Bad argument values are `-8`
+(`RPC_INVALID_PARAMETER`) with Core's wording — `blockhash must be of length
+64 (not 2, for 'zz')` — and `warnings` fields are arrays.
+
 **Response format** follows Core v28+: a request carrying `"jsonrpc":"2.0"`
 gets a strict JSON-RPC 2.0 reply (`"jsonrpc":"2.0"` plus exactly one of
 `result` / `error`); any other request gets the legacy shape with both
@@ -54,8 +78,8 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getblockfilter` | Yes | BIP 157 compact block filter (basic) |
 | `getblockfrompeer` | Yes | Enqueues a getdata(block) to a peer via the P2P control queue |
 | `getblockhash` | Yes | |
-| `getblockheader` | Yes | |
-| `getblockstats` | Yes | |
+| `getblockheader` | Yes | Served from the block index, so it answers for blocks whose body is not on disk (headers-first sync, pruned). Blocks indexed before the merkle root was stored need their body |
+| `getblockstats` | Yes | All of Core's statistics (fees, feerates, percentiles by weight, segwit totals, UTXO deltas) and the `stats` filter; needs the block's undo data |
 | `getchainstates` | Yes | Always one fully validated chainstate (no assumeutxo snapshots) |
 | `getchaintips` | Yes | |
 | `getchaintxstats` | Yes | |
@@ -147,11 +171,11 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `createrawtransaction` | Yes | |
 | `decodepsbt` | Yes | Base64 PSBT → JSON, computes fee when UTXOs present |
 | `decoderawtransaction` | Yes | |
-| `decodescript` | Yes | |
+| `decodescript` | Yes | `desc`, `p2sh` address and `segwit` object under Core's wrapping rules |
 | `descriptorprocesspsbt` | — | Requires signing with descriptor private keys; the descriptor engine is watch-only (no xprv/WIF), so blocked |
 | `finalizepsbt` | Yes | Standard scripts (single-sig/multisig/P2TR key-path); extracts network tx when complete |
 | `fundrawtransaction` | — | Requires wallet UTXO selection |
-| `getrawtransaction` | Yes | Mempool + full history with `--txindex` (blockhash/confirmations/blocktime in verbose mode) |
+| `getrawtransaction` | Yes | Mempool + full history with `--txindex`, or any transaction when its `blockhash` is given (no index needed). Verbosity 2 adds `fee` and each input's `prevout` |
 | `joinpsbts` | Yes | Unions distinct PSBTs' inputs/outputs |
 | `sendrawtransaction` | Yes | |
 | `signrawtransactionwithkey` | Yes | P2PKH, P2WPKH, P2SH-P2WPKH |
@@ -170,7 +194,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getindexinfo` | Yes | Reports block filter index, txindex and coinstatsindex |
 | `getzmqnotifications` | Yes | The configured `--zmqpub*` publishers |
 | `signmessagewithprivkey` | Yes | |
-| `validateaddress` | Yes | |
+| `validateaddress` | Yes | Invalid addresses return `error` / `error_locations` like Core |
 | `verifymessage` | Yes | |
 
 ## Drivechain RPCs (forseti-specific)

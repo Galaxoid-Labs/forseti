@@ -247,7 +247,9 @@ _convert_bits :: proc(data: []byte, from, to: int, pad: bool) -> (result: [64]u8
 
 // Decode a Base58Check-encoded address into version byte and 20-byte payload.
 base58check_decode :: proc(addr: string) -> (version: u8, payload: [20]u8, ok: bool) {
-	if len(addr) < 25 || len(addr) > 34 {
+	// 21 bytes + checksum encode to at most 35 characters (testnet/signet
+	// P2SH addresses are 35; mainnet ones 34).
+	if len(addr) < 25 || len(addr) > 35 {
 		return 0, {}, false
 	}
 

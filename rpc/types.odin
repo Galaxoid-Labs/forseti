@@ -2,6 +2,8 @@ package rpc
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:math"
+import "core:strconv"
 import "core:strings"
 import crypto "../crypto"
 import "../wire"
@@ -19,6 +21,7 @@ RPC_Error_Code :: enum i32 {
 	Misc_Error       = -1,
 	In_Warmup        = -28, // RPC_IN_WARMUP: node still starting up (Core parity)
 	Block_Not_Found  = -5,
+	Invalid_Parameter = -8, // RPC_INVALID_PARAMETER: a well-formed argument with an unacceptable value
 	Tx_Deser_Error   = -22,
 	Verify_Error     = -25,
 	Mempool_Error    = -26,
@@ -116,6 +119,19 @@ _format_response :: proc(resp: RPC_Response, allocator := context.allocator, v2 
 	return transmute([]byte)strings.to_string(b)
 }
 
+// A double with 16 significant digits (Core's %.16g) in plain JSON syntax.
+_format_double :: proc(v: f64) -> string {
+	if v != v || v > max(f64) || v < -max(f64) {
+		return "0"
+	}
+	buf: [64]byte
+	s := strconv.write_float(buf[:], v, 'g', 16, 64)
+	if len(s) > 0 && s[0] == '+' {
+		s = s[1:]
+	}
+	return strings.clone(s, context.temp_allocator)
+}
+
 // Write a json.Value to a string builder.
 _write_json_value :: proc(b: ^strings.Builder, val: json.Value) {
 	switch v in val {
@@ -126,7 +142,17 @@ _write_json_value :: proc(b: ^strings.Builder, val: json.Value) {
 	case json.Integer:
 		strings.write_string(b, fmt.tprintf("%d", v))
 	case json.Float:
-		strings.write_string(b, fmt.tprintf("%.8f", v))
+		// Amounts print with exactly 8 decimals; any other double (difficulty,
+		// hash rate, progress) keeps 16 significant digits, like Core.
+		// "Amount" = a whole number of satoshis, within the rounding error
+		// of the multiplication (0.00001 * 1e8 is 1000.0000000000001).
+		scaled := f64(v) * 1e8
+		nearest := math.round(scaled)
+		if abs(scaled) < 9.0e15 && abs(scaled - nearest) <= 1e-7 * max(abs(scaled), 1.0) * 1e-3 {
+			strings.write_string(b, fmt.tprintf("%.8f", v))
+		} else {
+			strings.write_string(b, _format_double(f64(v)))
+		}
 	case json.String:
 		strings.write_string(b, fmt.tprintf(`"%s"`, _json_escape(v)))
 	case json.Array:

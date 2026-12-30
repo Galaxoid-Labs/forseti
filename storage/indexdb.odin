@@ -30,12 +30,14 @@ Block_Index_Record :: struct {
 	undo_file_num: u32,
 	undo_offset:   u32,
 	undo_size:     u32,
+	merkle_root:   Hash256, // v4; all-zero = unknown (record written before v4)
 }
 
 // Fixed size of a record on disk:
 // length(4) + hash(32) + prev_hash(32) + height(4) + file_num(4) + data_offset(4) + data_size(4) +
 // version(4) + timestamp(4) + bits(4) + nonce(4) + status(1) + num_tx(4) = 105 bytes
-BLOCK_INDEX_RECORD_SIZE :: 117 // v3: + undo location (3×u32)
+BLOCK_INDEX_RECORD_SIZE :: 149 // v4: + merkle root, so a header is complete without its block
+BLOCK_INDEX_RECORD_SIZE_V3 :: 117 // undo location (3×u32), no merkle root
 BLOCK_INDEX_RECORD_SIZE_V2 :: 105 // num_tx, no undo location
 
 // Legacy record size (before num_tx was added). Used for backward-compatible deserialization.
@@ -258,6 +260,11 @@ _serialize_index_record :: proc(buf: ^[BLOCK_INDEX_RECORD_SIZE]byte, rec: Block_
 		buf[off] = byte(v >> 16); off += 1
 		buf[off] = byte(v >> 24); off += 1
 	}
+
+	// merkle root (32) — v4. The only header field the index did not keep:
+	// without it a block known by header alone could not be served.
+	mr := rec.merkle_root
+	copy(buf[off:off + 32], mr[:])
 }
 
 _deserialize_index_record :: proc(data: []byte) -> (rec: Block_Index_Record, ok: bool) {
@@ -325,12 +332,18 @@ _deserialize_index_record :: proc(data: []byte) -> (rec: Block_Index_Record, ok:
 	}
 
 	// undo location — v3+ (older records read as zeros = unknown)
-	if len(data) >= BLOCK_INDEX_RECORD_SIZE {
+	if len(data) >= BLOCK_INDEX_RECORD_SIZE_V3 {
 		rec.undo_file_num = u32(data[off]) | u32(data[off + 1]) << 8 | u32(data[off + 2]) << 16 | u32(data[off + 3]) << 24
 		off += 4
 		rec.undo_offset = u32(data[off]) | u32(data[off + 1]) << 8 | u32(data[off + 2]) << 16 | u32(data[off + 3]) << 24
 		off += 4
 		rec.undo_size = u32(data[off]) | u32(data[off + 1]) << 8 | u32(data[off + 2]) << 16 | u32(data[off + 3]) << 24
+		off += 4
+	}
+
+	// merkle root — v4+ (older records read as zeros = unknown)
+	if len(data) >= BLOCK_INDEX_RECORD_SIZE {
+		copy(rec.merkle_root[:], data[off:off + 32])
 	}
 
 	return rec, true

@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:mem/virtual"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -111,7 +112,10 @@ _handle_getblockchaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 	if srv.chain.prune_target > 0 {
 		obj["pruneheight"] = json.Value(json.Integer(i64(srv.chain.prune_height)))
 	}
-	obj["warnings"] = json.Value(json.String(""))
+	if srv.params.signet_challenge_len > 0 {
+		obj["signet_challenge"] = json.Value(json.String(_bytes_to_hex(srv.params.signet_challenge[:srv.params.signet_challenge_len])))
+	}
+	obj["warnings"] = json.Value(make(json.Array, 0, context.temp_allocator)) // an array since Core v28
 
 	// Softforks (Bitcoin Core format)
 	softforks := make(json.Object, 6, context.temp_allocator)
@@ -143,7 +147,7 @@ _handle_getblockhash :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 
 	chain_height := chain.chain_height(srv.chain)
 	if height < 0 || height > chain_height {
-		return _make_error(.Block_Not_Found, fmt.tprintf("Block height %d out of range", height), srv._current_id)
+		return _make_error(.Invalid_Parameter, "Block height out of range", srv._current_id)
 	}
 
 	hash := srv.chain.active_chain[height]
@@ -194,9 +198,9 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 		return _make_error(.Invalid_Params, "Missing blockhash parameter", srv._current_id)
 	}
 
-	hash, hash_ok := _hex_to_hash(hash_hex)
+	hash, hash_resp, hash_ok := _parse_hash_arg(srv, hash_hex, "blockhash")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+		return hash_resp
 	}
 
 	// Look up block index entry
@@ -269,7 +273,9 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	}
 
 	tip_height := chain.chain_height(srv.chain)
-	confirmations := tip_height - entry.height + 1
+	// A block off the active chain has -1 confirmations and no next block.
+	on_active := entry.height >= 0 && entry.height < len(srv.chain.active_chain) && srv.chain.active_chain[entry.height] == entry.hash
+	confirmations := on_active ? tip_height - entry.height + 1 : -1
 
 	obj := make(json.Object, 16, context.temp_allocator)
 	obj["hash"] = json.Value(json.String(_hash_to_hex(entry.hash)))
@@ -282,6 +288,8 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	obj["mediantime"] = json.Value(json.Integer(i64(_get_median_time(srv, entry))))
 	obj["nonce"] = json.Value(json.Integer(i64(entry.nonce)))
 	obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
+	blk_target := consensus.bits_to_target(entry.bits)
+	obj["target"] = json.Value(json.String(_bytes_to_hex(blk_target[:])))
 	obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
 	obj["chainwork"] = json.Value(json.String(_bytes_to_hex(entry.chain_work[:])))
 	obj["nTx"] = json.Value(json.Integer(len(block.txs)))
@@ -292,18 +300,31 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	}
 
 	// Next block hash (if not tip)
-	if entry.height < tip_height {
+	if on_active && entry.height < tip_height {
 		next_hash := srv.chain.active_chain[entry.height + 1]
 		obj["nextblockhash"] = json.Value(json.String(_hash_to_hex(next_hash)))
 	}
 
 	// Transaction list
+	// Verbosity 2 adds each transaction's fee and verbosity 3 each input's
+	// previous output — both from the undo data, and both left out when the
+	// node no longer has it (Core does the same).
+	per_tx: [][]chain.Undo_Coin
+	if verbosity >= 2 {
+		if spent, spent_ok := _block_spent_coins(srv, entry, len(block.txs)); spent_ok {
+			if split, split_ok := _spent_per_tx(&block, spent); split_ok {
+				per_tx = split
+			}
+		}
+	}
 	tx_arr := make(json.Array, len(block.txs), context.temp_allocator)
 	for i in 0 ..< len(block.txs) {
 		tx := block.txs[i]
 		if verbosity >= 2 {
 			// Core includes each transaction's raw hex at verbosity 2.
-			tx_arr[i] = json.Value(_tx_to_json(&tx, nil, srv.params))
+			tx_spent: []chain.Undo_Coin
+			if per_tx != nil { tx_spent = per_tx[i] }
+			tx_arr[i] = json.Value(_tx_to_json(&tx, nil, srv.params, tx_spent, verbosity >= 3))
 		} else {
 			txid := wire.tx_id(&tx)
 			tx_arr[i] = json.Value(json.String(_hash_to_hex(txid)))
@@ -314,7 +335,14 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	// Weight, size, and strippedsize
 	weight := consensus.get_block_weight(&block)
 	obj["weight"] = json.Value(json.Integer(weight))
-	obj["size"] = json.Value(json.Integer(i64(entry.data_size)))
+	block_size := i64(entry.data_size)
+	if block_size == 0 {
+		// Genesis has no block-file record: measure the rebuilt block.
+		sw := wire.writer_init(context.temp_allocator)
+		wire.serialize_block(&sw, &block)
+		block_size = i64(wire.writer_len(&sw))
+	}
+	obj["size"] = json.Value(json.Integer(block_size))
 	obj["strippedsize"] = json.Value(json.Integer(_get_block_stripped_size(&block)))
 
 	return _make_result(json.Value(obj), srv._current_id)
@@ -323,55 +351,146 @@ _handle_getblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 // --- getrawtransaction ---
 
 _handle_getrawtransaction :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	// getrawtransaction "txid" ( verbosity "blockhash" ), like Core:
+	// verbosity 0 = hex, 1 = decoded, 2 = decoded with fee and prevouts
+	// (booleans accepted); with a block hash the transaction is looked for in
+	// that block only, which needs no -txindex.
 	txid_hex, ok := _get_string_param(params, 0)
 	if !ok {
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
-
-	txid, hash_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, hash_ok := _parse_hash_arg(srv, txid_hex, "parameter 1")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 
-	verbose := _get_bool_param(params, 1, false)
+	verbosity := 0
+	if v, v_ok := _get_int_param(params, 1); v_ok {
+		verbosity = v
+	} else if _get_bool_param(params, 1, false) {
+		verbosity = 1
+	}
 
-	// Check mempool
-	entry, found := mempool.mempool_get(srv.mp, txid)
-	if found {
-		tx := &entry.tx
-		if !verbose {
-			w := wire.writer_init(context.temp_allocator)
-			wire.serialize_tx(&w, tx)
-			raw := wire.writer_bytes(&w)
-			return _make_result(json.Value(json.String(_bytes_to_hex(raw))), srv._current_id)
+	block_entry: ^chain.Block_Index_Entry
+	if bh_hex, bh_given := _get_string_param(params, 2); bh_given {
+		bh, bh_resp, bh_ok := _parse_hash_arg(srv, bh_hex, "parameter 3")
+		if !bh_ok {
+			return bh_resp
 		}
-		obj := _tx_to_json(tx, entry, srv.params)
-		return _make_result(json.Value(obj), srv._current_id)
+		e, found := srv.chain.block_index.entries[bh]
+		if !found {
+			return _make_error(.Block_Not_Found, "Block hash not found", srv._current_id)
+		}
+		block_entry = e
 	}
 
-	// Confirmed txs via the transaction index.
-	if srv.chain.tx_index == nil {
-		return _make_error(.Misc_Error, "No such mempool transaction. Use -txindex to enable blockchain transaction queries.", srv._current_id)
-	}
-	tx, block_hash, height, idx_found := chain.tx_index_lookup(srv.chain, txid)
-	if !idx_found {
-		return _make_error(.Misc_Error, "No such mempool or blockchain transaction", srv._current_id)
-	}
-
-	if !verbose {
+	raw_hex :: proc(tx: ^wire.Tx) -> json.Value {
 		w := wire.writer_init(context.temp_allocator)
-		wire.serialize_tx(&w, &tx)
-		raw := wire.writer_bytes(&w)
-		return _make_result(json.Value(json.String(_bytes_to_hex(raw))), srv._current_id)
+		wire.serialize_tx(&w, tx)
+		return json.Value(json.String(_bytes_to_hex(wire.writer_bytes(&w))))
 	}
 
-	obj := _tx_to_json(&tx, nil, srv.params)
-	tip_height := chain.chain_height(srv.chain)
-	obj["blockhash"] = json.Value(json.String(_hash_to_hex(block_hash)))
-	obj["confirmations"] = json.Value(json.Integer(i64(tip_height - height + 1)))
-	if blk_entry, e_found := srv.chain.block_index.entries[block_hash]; e_found {
-		obj["time"] = json.Value(json.Integer(i64(blk_entry.timestamp)))
-		obj["blocktime"] = json.Value(json.Integer(i64(blk_entry.timestamp)))
+	// The mempool first (unless a block was named).
+	if block_entry == nil {
+		if entry, found := mempool.mempool_get(srv.mp, txid); found {
+			if verbosity <= 0 {
+				return _make_result(raw_hex(&entry.tx), srv._current_id)
+			}
+			return _make_result(json.Value(_tx_to_json(&entry.tx, entry, srv.params)), srv._current_id)
+		}
+	}
+
+	// Then the chain: the named block, or the transaction index.
+	tx: wire.Tx
+	tx_pos := -1
+	block: wire.Block
+	have_block := false
+	if block_entry != nil {
+		if .Has_Data not_in block_entry.status {
+			return _make_error(.Misc_Error, "Block not available", srv._current_id)
+		}
+		loc := storage.Block_Location {
+			file_num    = block_entry.file_num,
+			data_offset = block_entry.data_offset,
+			data_size   = block_entry.data_size,
+		}
+		b, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator)
+		if berr != .None {
+			return _make_error(.Internal_Error, "Failed to read block", srv._current_id)
+		}
+		block = b
+		have_block = true
+		for i in 0 ..< len(block.txs) {
+			if wire.tx_id(&block.txs[i]) == txid {
+				tx = block.txs[i]
+				tx_pos = i
+				break
+			}
+		}
+		if tx_pos < 0 {
+			return _make_error(.Block_Not_Found, "No such transaction found in the provided block. Use gettransaction for wallet transactions.", srv._current_id)
+		}
+	} else {
+		if srv.chain.tx_index == nil {
+			return _make_error(.Block_Not_Found, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", srv._current_id)
+		}
+		itx, block_hash, _, idx_found := chain.tx_index_lookup(srv.chain, txid)
+		if !idx_found {
+			return _make_error(.Block_Not_Found, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", srv._current_id)
+		}
+		tx = itx
+		block_entry = srv.chain.block_index.entries[block_hash]
+	}
+
+	if verbosity <= 0 {
+		return _make_result(raw_hex(&tx), srv._current_id)
+	}
+
+	// Verbosity 2: fee and prevouts from the block's undo data, when the node
+	// still has it.
+	tx_spent: []chain.Undo_Coin
+	if verbosity >= 2 && block_entry != nil {
+		if !have_block && .Has_Data in block_entry.status {
+			loc := storage.Block_Location {
+				file_num    = block_entry.file_num,
+				data_offset = block_entry.data_offset,
+				data_size   = block_entry.data_size,
+			}
+			if b, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator); berr == .None {
+				block = b
+				have_block = true
+				for i in 0 ..< len(block.txs) {
+					if wire.tx_id(&block.txs[i]) == txid {
+						tx_pos = i
+						break
+					}
+				}
+			}
+		}
+		if have_block && tx_pos > 0 {
+			if spent, spent_ok := _block_spent_coins(srv, block_entry, len(block.txs)); spent_ok {
+				if per_tx, split_ok := _spent_per_tx(&block, spent); split_ok {
+					tx_spent = per_tx[tx_pos]
+				}
+			}
+		}
+	}
+
+	obj := _tx_to_json(&tx, nil, srv.params, tx_spent, verbosity >= 2)
+	if block_entry != nil {
+		tip_height := chain.chain_height(srv.chain)
+		in_active := block_entry.height < len(srv.chain.active_chain) && srv.chain.active_chain[block_entry.height] == block_entry.hash
+		if _, named := _get_string_param(params, 2); named {
+			obj["in_active_chain"] = json.Value(json.Boolean(in_active))
+		}
+		obj["blockhash"] = json.Value(json.String(_hash_to_hex(block_entry.hash)))
+		if in_active {
+			obj["confirmations"] = json.Value(json.Integer(i64(tip_height - block_entry.height + 1)))
+			obj["time"] = json.Value(json.Integer(i64(block_entry.timestamp)))
+			obj["blocktime"] = json.Value(json.Integer(i64(block_entry.timestamp)))
+		} else {
+			obj["confirmations"] = json.Value(json.Integer(0))
+		}
 	}
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -386,13 +505,13 @@ _handle_sendrawtransaction :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_
 
 	raw, decode_ok := _hex_decode(hex_str)
 	if !decode_ok {
-		return _make_error(.Tx_Deser_Error, "TX decode failed: invalid hex", srv._current_id)
+		return _make_error(.Tx_Deser_Error, "TX decode failed. Make sure the tx has at least one input.", srv._current_id)
 	}
 
 	reader := wire.reader_init(raw)
 	tx, wire_err := wire.deserialize_tx(&reader, context.temp_allocator)
 	if wire_err != nil {
-		return _make_error(.Tx_Deser_Error, "TX decode failed: invalid transaction", srv._current_id)
+		return _make_error(.Tx_Deser_Error, "TX decode failed. Make sure the tx has at least one input.", srv._current_id)
 	}
 
 	mp_err := mempool.mempool_add(srv.mp, &tx)
@@ -483,6 +602,8 @@ _handle_getmempoolinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	obj["incrementalrelayfee"] = json.Value(json.Float(_satoshi_to_btc(srv.mp.config.incremental_relay_fee)))
 	obj["unbroadcastcount"] = json.Value(json.Integer(0))
 	obj["fullrbf"] = json.Value(json.Boolean(srv.mp.config.fullrbf))
+	obj["permitbaremultisig"] = json.Value(json.Boolean(srv.mp.config.permit_bare_multisig))
+	obj["maxdatacarriersize"] = json.Value(json.Integer(srv.mp.config.datacarrier ? i64(srv.mp.config.datacarrier_size) : 0))
 
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -535,9 +656,9 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
 
-	txid, hash_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, hash_ok := _parse_hash_arg(srv, txid_hex, "txid")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 
 	vout, vout_ok := _get_int_param(params, 1)
@@ -567,16 +688,7 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 		obj["value"] = json.Value(json.Float(_satoshi_to_btc(coin.amount)))
 		obj["coinbase"] = json.Value(json.Boolean(coin.is_coinbase))
 
-		spk_obj := make(json.Object, 4, context.temp_allocator)
-		spk_obj["asm"] = json.Value(json.String(script.script_to_asm(coin.script)))
-		spk_obj["hex"] = json.Value(json.String(_bytes_to_hex(coin.script)))
-		coin_stype := script.classify_script(coin.script)
-		spk_obj["type"] = json.Value(json.String(script.script_type_name(coin_stype)))
-		coin_addr, coin_addr_ok := _script_to_address(coin.script, srv.params)
-		if coin_addr_ok {
-			spk_obj["address"] = json.Value(json.String(coin_addr))
-		}
-		obj["scriptPubKey"] = json.Value(spk_obj)
+		obj["scriptPubKey"] = json.Value(_spk_json(coin.script, srv.params))
 
 		return _make_result(json.Value(obj), srv._current_id)
 	}
@@ -594,16 +706,7 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 			obj["value"] = json.Value(json.Float(_satoshi_to_btc(txout.value)))
 			obj["coinbase"] = json.Value(json.Boolean(false))
 
-			spk_obj := make(json.Object, 4, context.temp_allocator)
-			spk_obj["asm"] = json.Value(json.String(script.script_to_asm(txout.script_pubkey)))
-			spk_obj["hex"] = json.Value(json.String(_bytes_to_hex(txout.script_pubkey)))
-			mp_stype := script.classify_script(txout.script_pubkey)
-			spk_obj["type"] = json.Value(json.String(script.script_type_name(mp_stype)))
-			mp_addr, mp_addr_ok := _script_to_address(txout.script_pubkey, srv.params)
-			if mp_addr_ok {
-				spk_obj["address"] = json.Value(json.String(mp_addr))
-			}
-			obj["scriptPubKey"] = json.Value(spk_obj)
+			obj["scriptPubKey"] = json.Value(_spk_json(txout.script_pubkey, srv.params))
 
 			return _make_result(json.Value(obj), srv._current_id)
 		}
@@ -629,7 +732,7 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	switch hash_type {
 	case "hash_serialized_3", "muhash", "none":
 	case:
-		return _make_error(.Invalid_Params, fmt.tprintf("'%s' is not a valid hash_type", hash_type), srv._current_id)
+		return _make_error(.Invalid_Parameter, fmt.tprintf("'%s' is not a valid hash_type", hash_type), srv._current_id)
 	}
 	want_hash := hash_type == "hash_serialized_3"
 	want_muhash := hash_type == "muhash"
@@ -641,29 +744,29 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	if v, given := _get_param(params, 1); given {
 		if _, is_null := v.(json.Null); !is_null && v != nil {
 			if !has_index {
-				return _make_error(.Invalid_Params, "Querying specific block heights requires coinstatsindex", srv._current_id)
+				return _make_error(.Invalid_Parameter, "Querying specific block heights requires coinstatsindex", srv._current_id)
 			}
 			if want_hash {
-				return _make_error(.Invalid_Params, "hash_serialized_3 hash type cannot be queried for a specific block", srv._current_id)
+				return _make_error(.Invalid_Parameter, "hash_serialized_3 hash type cannot be queried for a specific block", srv._current_id)
 			}
 			if !index_requested {
-				return _make_error(.Invalid_Params, "Cannot set use_index to false when querying for a specific block", srv._current_id)
+				return _make_error(.Invalid_Parameter, "Cannot set use_index to false when querying for a specific block", srv._current_id)
 			}
 			#partial switch hv in v {
 			case json.Integer, json.Float:
 				h, _ := _get_int_param(params, 1)
 				_, tip_h := chain.chain_tip(srv.chain)
 				if h < 0 {
-					return _make_error(.Invalid_Params, fmt.tprintf("Target block height %d is negative", h), srv._current_id)
+					return _make_error(.Invalid_Parameter, fmt.tprintf("Target block height %d is negative", h), srv._current_id)
 				}
 				if int(h) > tip_h {
-					return _make_error(.Invalid_Params, fmt.tprintf("Target block height %d after current tip %d", h, tip_h), srv._current_id)
+					return _make_error(.Invalid_Parameter, fmt.tprintf("Target block height %d after current tip %d", h, tip_h), srv._current_id)
 				}
 				target = srv.chain.block_index.entries[srv.chain.active_chain[h]]
 			case json.String:
-				bh, bh_ok := _hex_to_hash(string(hv))
+				bh, bh_resp, bh_ok := _parse_hash_arg(srv, string(hv), "hash_or_height")
 				if !bh_ok {
-					return _make_error(.Invalid_Params, "hash_or_height must be a block hash or a height", srv._current_id)
+					return bh_resp
 				}
 				e, found := srv.chain.block_index.entries[bh]
 				if !found {
@@ -671,7 +774,7 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 				}
 				target = e
 			case:
-				return _make_error(.Invalid_Params, "hash_or_height must be a block hash or a height", srv._current_id)
+				return _make_error(.Invalid_Parameter, "hash_or_height must be a block hash or a height", srv._current_id)
 			}
 		}
 	}
@@ -784,9 +887,9 @@ _handle_getmempoolancestors :: proc(srv: ^RPC_Server, params: json.Value) -> RPC
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
 
-	txid, hash_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, hash_ok := _parse_hash_arg(srv, txid_hex, "txid")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 
 	if !mempool.mempool_has(srv.mp, txid) {
@@ -822,9 +925,9 @@ _handle_getmempooldescendants :: proc(srv: ^RPC_Server, params: json.Value) -> R
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
 
-	txid, hash_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, hash_ok := _parse_hash_arg(srv, txid_hex, "txid")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 
 	if !mempool.mempool_has(srv.mp, txid) {
@@ -884,9 +987,9 @@ _handle_gettxoutproof :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	have_blockhash := false
 	bh_hex, bh_ok := _get_string_param(params, 1)
 	if bh_ok {
-		h, hh_ok := _hex_to_hash(bh_hex)
+		h, h_resp, hh_ok := _parse_hash_arg(srv, bh_hex, "blockhash")
 		if !hh_ok {
-			return _make_error(.Invalid_Params, "Invalid blockhash", srv._current_id)
+			return h_resp
 		}
 		block_hash = h
 		have_blockhash = true
@@ -1181,8 +1284,8 @@ _get_block_stripped_size :: proc(block: ^wire.Block) -> int {
 	return size
 }
 
-_tx_to_json :: proc(tx: ^wire.Tx, entry: ^mempool.Mempool_Entry, params: ^consensus.Chain_Params) -> json.Object {
-	obj := _decode_tx_to_json(tx, params)
+_tx_to_json :: proc(tx: ^wire.Tx, entry: ^mempool.Mempool_Entry, params: ^consensus.Chain_Params, spent: []chain.Undo_Coin = nil, show_prevout := false) -> json.Object {
+	obj := _decode_tx_to_json(tx, params, spent, show_prevout)
 	// getrawtransaction (verbose) includes the raw hex; decoderawtransaction does not.
 	w := wire.writer_init(context.temp_allocator)
 	wire.serialize_tx(&w, tx)
@@ -1194,7 +1297,9 @@ _tx_to_json :: proc(tx: ^wire.Tx, entry: ^mempool.Mempool_Entry, params: ^consen
 }
 
 // Decode a transaction into JSON (for decoderawtransaction and getrawtransaction).
-_decode_tx_to_json :: proc(tx: ^wire.Tx, params: ^consensus.Chain_Params) -> json.Object {
+// `spent` (optional) is the coins this transaction's inputs spent, in input
+// order: it adds "fee", and with show_prevout a "prevout" on every input.
+_decode_tx_to_json :: proc(tx: ^wire.Tx, params: ^consensus.Chain_Params, spent: []chain.Undo_Coin = nil, show_prevout := false) -> json.Object {
 	obj := make(json.Object, 12, context.temp_allocator)
 
 	txid := wire.tx_id(tx)
@@ -1220,14 +1325,21 @@ _decode_tx_to_json :: proc(tx: ^wire.Tx, params: ^consensus.Chain_Params) -> jso
 	vin := make(json.Array, len(tx.inputs), context.temp_allocator)
 	for i in 0 ..< len(tx.inputs) {
 		inp := make(json.Object, 6, context.temp_allocator)
-		inp["txid"] = json.Value(json.String(_hash_to_hex(tx.inputs[i].previous_output.hash)))
-		inp["vout"] = json.Value(json.Integer(i64(tx.inputs[i].previous_output.index)))
+		if _is_coinbase_input(&tx.inputs[i]) {
+			// Core prints a coinbase input as its script alone.
+			inp["coinbase"] = json.Value(json.String(_bytes_to_hex(tx.inputs[i].script_sig)))
+		} else {
+			inp["txid"] = json.Value(json.String(_hash_to_hex(tx.inputs[i].previous_output.hash)))
+			inp["vout"] = json.Value(json.Integer(i64(tx.inputs[i].previous_output.index)))
+			sig_obj := make(json.Object, 2, context.temp_allocator)
+			sig_obj["asm"] = json.Value(json.String(script.script_to_asm(tx.inputs[i].script_sig)))
+			sig_obj["hex"] = json.Value(json.String(_bytes_to_hex(tx.inputs[i].script_sig)))
+			inp["scriptSig"] = json.Value(sig_obj)
+			if show_prevout && i < len(spent) {
+				inp["prevout"] = json.Value(_prevout_json(spent[i].coin, params))
+			}
+		}
 		inp["sequence"] = json.Value(json.Integer(i64(tx.inputs[i].sequence)))
-
-		sig_obj := make(json.Object, 2, context.temp_allocator)
-		sig_obj["asm"] = json.Value(json.String(script.script_to_asm(tx.inputs[i].script_sig)))
-		sig_obj["hex"] = json.Value(json.String(_bytes_to_hex(tx.inputs[i].script_sig)))
-		inp["scriptSig"] = json.Value(sig_obj)
 
 		// Witness
 		if len(tx.witness) > i && len(tx.witness[i]) > 0 {
@@ -1249,20 +1361,18 @@ _decode_tx_to_json :: proc(tx: ^wire.Tx, params: ^consensus.Chain_Params) -> jso
 		outp["value"] = json.Value(json.Float(_satoshi_to_btc(tx.outputs[i].value)))
 		outp["n"] = json.Value(json.Integer(i))
 
-		spk := make(json.Object, 4, context.temp_allocator)
-		spk["asm"] = json.Value(json.String(script.script_to_asm(tx.outputs[i].script_pubkey)))
-		spk["hex"] = json.Value(json.String(_bytes_to_hex(tx.outputs[i].script_pubkey)))
-		stype := script.classify_script(tx.outputs[i].script_pubkey)
-		spk["type"] = json.Value(json.String(script.script_type_name(stype)))
-		addr, addr_ok := _script_to_address(tx.outputs[i].script_pubkey, params)
-		if addr_ok {
-			spk["address"] = json.Value(json.String(addr))
-		}
-		outp["scriptPubKey"] = json.Value(spk)
+		outp["scriptPubKey"] = json.Value(_spk_json(tx.outputs[i].script_pubkey, params))
 
 		vout[i] = json.Value(outp)
 	}
 	obj["vout"] = json.Value(vout)
+
+	if len(spent) == len(tx.inputs) && len(tx.inputs) > 0 && !_is_coinbase_input(&tx.inputs[0]) {
+		fee: i64
+		for uc in spent { fee += uc.coin.amount }
+		for o in tx.outputs { fee -= o.value }
+		obj["fee"] = json.Value(json.Float(_satoshi_to_btc(fee)))
+	}
 
 	return obj
 }
@@ -1275,9 +1385,9 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 		return _make_error(.Invalid_Params, "Missing blockhash parameter", srv._current_id)
 	}
 
-	hash, hash_ok := _hex_to_hash(hash_hex)
+	hash, hash_resp, hash_ok := _parse_hash_arg(srv, hash_hex, "hash")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+		return hash_resp
 	}
 
 	entry, found := srv.chain.block_index.entries[hash]
@@ -1287,32 +1397,33 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 
 	verbose := _get_bool_param(params, 1, true)
 
-	// Served from the block INDEX like Bitcoin Core. The only header field the
-	// index doesn't keep is the merkle root: read it from the block data when
-	// present, else use the hardcoded genesis header for the data-less genesis
-	// block (peers never serve genesis via getdata, so it has no blk*.dat record).
-	// Without this, getblockheader(genesis) returned -5 "Block data not available"
-	// and stalled explorers like Esplora, which anchor their header chain on
-	// genesis.
-	merkle: Hash256
-	n_tx := 1
-	if .Has_Data in entry.status {
-		loc := storage.Block_Location {
-			file_num    = entry.file_num,
-			data_offset = entry.data_offset,
-			data_size   = entry.data_size,
+	// Served from the block INDEX like Bitcoin Core, for any header the node
+	// knows — including blocks it has no data for (headers ahead of the
+	// download, or pruned). The index keeps the merkle root since record v4;
+	// an entry from an older record reads it from the block data, and the
+	// data-less genesis block uses the hardcoded header.
+	merkle := entry.merkle_root
+	n_tx := int(entry.num_tx) // 0 until the block's transactions are known, like Core's nTx
+	if merkle == HASH_ZERO || (n_tx == 0 && .Has_Data in entry.status) {
+		if .Has_Data in entry.status {
+			loc := storage.Block_Location {
+				file_num    = entry.file_num,
+				data_offset = entry.data_offset,
+				data_size   = entry.data_size,
+			}
+			block, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator)
+			if berr != .None {
+				return _make_error(.Internal_Error, "Failed to read block", srv._current_id)
+			}
+			merkle = block.header.merkle_root
+			n_tx = len(block.txs)
+		} else if entry.height == 0 {
+			merkle = srv.chain.params.genesis_header.merkle_root
+			n_tx = 1 // genesis is a single coinbase tx
+		} else {
+			// Header stored before the index kept merkle roots, block gone.
+			return _make_error(.Block_Not_Found, "Block data not available", srv._current_id)
 		}
-		block, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator)
-		if berr != .None {
-			return _make_error(.Internal_Error, "Failed to read block", srv._current_id)
-		}
-		merkle = block.header.merkle_root
-		n_tx = len(block.txs)
-	} else if entry.height == 0 {
-		merkle = srv.chain.params.genesis_header.merkle_root
-		n_tx = 1 // genesis is a single coinbase tx
-	} else {
-		return _make_error(.Block_Not_Found, "Block data not available", srv._current_id)
 	}
 
 	if !verbose {
@@ -1331,7 +1442,9 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	}
 
 	tip_height := chain.chain_height(srv.chain)
-	confirmations := tip_height - entry.height + 1
+	// A block off the active chain has -1 confirmations and no next block.
+	on_active := entry.height >= 0 && entry.height < len(srv.chain.active_chain) && srv.chain.active_chain[entry.height] == entry.hash
+	confirmations := on_active ? tip_height - entry.height + 1 : -1
 
 	obj := make(json.Object, 16, context.temp_allocator)
 	obj["hash"] = json.Value(json.String(_hash_to_hex(entry.hash)))
@@ -1344,6 +1457,8 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	obj["mediantime"] = json.Value(json.Integer(i64(_get_median_time(srv, entry))))
 	obj["nonce"] = json.Value(json.Integer(i64(entry.nonce)))
 	obj["bits"] = json.Value(json.String(fmt.tprintf("%08x", entry.bits)))
+	hdr_target := consensus.bits_to_target(entry.bits)
+	obj["target"] = json.Value(json.String(_bytes_to_hex(hdr_target[:])))
 	obj["difficulty"] = json.Value(json.Float(consensus.get_difficulty(entry.bits)))
 	obj["chainwork"] = json.Value(json.String(_bytes_to_hex(entry.chain_work[:])))
 	obj["nTx"] = json.Value(json.Integer(n_tx))
@@ -1352,7 +1467,7 @@ _handle_getblockheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 		obj["previousblockhash"] = json.Value(json.String(_hash_to_hex(entry.prev_hash)))
 	}
 
-	if entry.height < tip_height {
+	if on_active && entry.height < tip_height {
 		next_hash := srv.chain.active_chain[entry.height + 1]
 		obj["nextblockhash"] = json.Value(json.String(_hash_to_hex(next_hash)))
 	}
@@ -1526,7 +1641,7 @@ _handle_getnetworkinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	obj["localaddresses"] = json.Value(make(json.Array, 0, context.temp_allocator))
 	obj["relayfee"] = json.Value(json.Float(_satoshi_to_btc(srv.mp.config.min_relay_tx_fee)))
 	obj["incrementalfee"] = json.Value(json.Float(_satoshi_to_btc(srv.mp.config.incremental_relay_fee)))
-	obj["warnings"] = json.Value(json.String(""))
+	obj["warnings"] = json.Value(make(json.Array, 0, context.temp_allocator))
 
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -1609,13 +1724,13 @@ _handle_decoderawtransaction :: proc(srv: ^RPC_Server, params: json.Value) -> RP
 
 	raw, decode_ok := _hex_decode(hex_str)
 	if !decode_ok {
-		return _make_error(.Tx_Deser_Error, "TX decode failed: invalid hex", srv._current_id)
+		return _make_error(.Tx_Deser_Error, "TX decode failed", srv._current_id)
 	}
 
 	reader := wire.reader_init(raw)
 	tx, wire_err := wire.deserialize_tx(&reader, context.temp_allocator)
 	if wire_err != nil {
-		return _make_error(.Tx_Deser_Error, "TX decode failed: invalid transaction", srv._current_id)
+		return _make_error(.Tx_Deser_Error, "TX decode failed", srv._current_id)
 	}
 
 	obj := _decode_tx_to_json(&tx, srv.params)
@@ -1632,37 +1747,93 @@ _handle_decodescript :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 
 	raw, decode_ok := _hex_decode(hex_str)
 	if !decode_ok {
-		return _make_error(.Invalid_Params, "Invalid hex string", srv._current_id)
+		return _make_error(.Invalid_Parameter, "Invalid hex string", srv._current_id)
 	}
 
-	obj := make(json.Object, 5, context.temp_allocator)
-	obj["asm"] = json.Value(json.String(script.script_to_asm(raw)))
+	// asm, desc, address, type (no hex: the caller supplied it).
+	obj := _spk_json(raw, srv.params, false)
 
+	// Core offers the P2SH wrapping only for scripts that can be wrapped
+	// (not for script-hash, witness or data-carrier outputs), and the segwit
+	// forms only when those would be spendable.
 	stype := script.classify_script(raw)
-	obj["type"] = json.Value(json.String(script.script_type_name(stype)))
-
-	ds_addr, ds_addr_ok := _script_to_address(raw, srv.params)
-	if ds_addr_ok {
-		obj["address"] = json.Value(json.String(ds_addr))
+	_, ms_keys, is_multisig := _bare_multisig(raw)
+	can_wrap := false
+	#partial switch stype {
+	case .P2PK, .P2PKH, .P2WPKH, .P2WSH, .Non_Standard:
+		can_wrap = _script_wrappable(raw)
+	}
+	if !can_wrap {
+		return _make_result(json.Value(obj), srv._current_id)
 	}
 
-	// P2SH hash of this script
-	h160 := crypto.hash160(raw)
-	obj["p2sh"] = json.Value(json.String(_bytes_to_hex(h160[:])))
-
-	// Segwit sub-object if applicable
-	ver, prog, is_wp := script.is_witness_program(raw)
-	if is_wp {
-		seg_obj := make(json.Object, 3, context.temp_allocator)
-		seg_obj["asm"] = json.Value(json.String(script.script_to_asm(raw)))
-		seg_obj["hex"] = json.Value(json.String(_bytes_to_hex(raw)))
-		seg_type := script.classify_script(raw)
-		seg_obj["type"] = json.Value(json.String(script.script_type_name(seg_type)))
-		_ = ver
-		_ = prog
-		obj["segwit"] = json.Value(seg_obj)
+	p2sh_script :: proc(inner: []byte) -> []byte {
+		h := crypto.hash160(inner)
+		out := make([]byte, 23, context.temp_allocator)
+		out[0] = 0xa9
+		out[1] = 0x14
+		copy(out[2:22], h[:])
+		out[22] = 0x87
+		return out
+	}
+	if a, a_ok := _script_to_address(p2sh_script(raw), srv.params); a_ok {
+		obj["p2sh"] = json.Value(json.String(a))
 	}
 
+	// Segwit form: P2WPKH for a compressed-key pk/pkh script, P2WSH for
+	// other scripts whose keys (if any) are compressed.
+	segwit_spk: []byte
+	segwit_inner_multisig := false
+	#partial switch stype {
+	case .P2PK:
+		key := raw[1:len(raw) - 1]
+		if len(key) == 33 {
+			h := crypto.hash160(key)
+			segwit_spk = make([]byte, 22, context.temp_allocator)
+			segwit_spk[0] = 0x00
+			segwit_spk[1] = 0x14
+			copy(segwit_spk[2:], h[:])
+		}
+	case .P2PKH:
+		segwit_spk = make([]byte, 22, context.temp_allocator)
+		segwit_spk[0] = 0x00
+		segwit_spk[1] = 0x14
+		copy(segwit_spk[2:], raw[3:23])
+	case .Non_Standard:
+		compressed := true
+		if is_multisig {
+			for k in ms_keys {
+				if len(k) != 33 {
+					compressed = false
+				}
+			}
+		}
+		if compressed {
+			segwit_inner_multisig = is_multisig
+			h := crypto.sha256_hash(raw)
+			segwit_spk = make([]byte, 34, context.temp_allocator)
+			segwit_spk[0] = 0x00
+			segwit_spk[1] = 0x20
+			copy(segwit_spk[2:], h[:])
+		}
+	}
+	if segwit_spk != nil {
+		seg := _spk_json(segwit_spk, srv.params)
+		if segwit_inner_multisig {
+			// The witness script is known here, so Core describes it.
+			inner := _infer_descriptor(raw, srv.params)
+			if cut := strings.last_index_byte(inner, '#'); cut > 0 {
+				body := fmt.tprintf("wsh(%s)", inner[:cut])
+				if sum, sum_ok := descriptor.checksum_create(body); sum_ok {
+					seg["desc"] = json.Value(json.String(fmt.tprintf("%s#%s", body, sum)))
+				}
+			}
+		}
+		if a, a_ok := _script_to_address(p2sh_script(segwit_spk), srv.params); a_ok {
+			seg["p2sh-segwit"] = json.Value(json.String(a))
+		}
+		obj["segwit"] = json.Value(seg)
+	}
 	return _make_result(json.Value(obj), srv._current_id)
 }
 
@@ -1674,9 +1845,9 @@ _handle_getmempoolentry :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
 
-	txid, hash_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, hash_ok := _parse_hash_arg(srv, txid_hex, "txid")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 
 	entry, found := mempool.mempool_get(srv.mp, txid)
@@ -1784,26 +1955,15 @@ _handle_getchaintxstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Internal_Error, "Chain not initialized", srv._current_id)
 	}
 
-	// Default window: min(chain_height, 30 days of blocks at 10-min intervals)
-	default_window := chain_h
-	if default_window > 30 * 24 * 6 {
-		default_window = 30 * 24 * 6
-	}
-
-	// Parse optional nblocks (param 0)
-	nblocks := default_window
 	nblocks_val, nblocks_ok := _get_int_param(params, 0)
-	if nblocks_ok {
-		nblocks = nblocks_val
-	}
 
 	// Parse optional blockhash (param 1) — defaults to chain tip
 	end_hash: Hash256
 	hash_hex, hash_ok := _get_string_param(params, 1)
 	if hash_ok {
-		h, h_ok := _hex_to_hash(hash_hex)
+		h, h_resp, h_ok := _parse_hash_arg(srv, hash_hex, "blockhash")
 		if !h_ok {
-			return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+			return h_resp
 		}
 		end_hash = h
 	} else {
@@ -1815,8 +1975,21 @@ _handle_getchaintxstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Block_Not_Found, "Block not found", srv._current_id)
 	}
 
-	if nblocks < 0 || nblocks > end_entry.height {
-		return _make_error(.Invalid_Params, "Invalid nblocks", srv._current_id)
+	if hash_ok {
+		on_chain := end_entry.height < len(srv.chain.active_chain) && srv.chain.active_chain[end_entry.height] == end_entry.hash
+		if !on_chain {
+			return _make_error(.Invalid_Parameter, "Block is not in main chain", srv._current_id)
+		}
+	}
+
+	// Core: default window is one month of blocks, capped at height - 1; an
+	// explicit count must be in 0..height-1.
+	nblocks := max(0, min(30 * 24 * 60 * 60 / max(int(srv.params.target_spacing), 1), end_entry.height - 1))
+	if nblocks_ok {
+		nblocks = nblocks_val
+		if nblocks < 0 || (nblocks > 0 && nblocks >= end_entry.height) {
+			return _make_error(.Invalid_Parameter, "Invalid block count: should be between 0 and the block's height - 1", srv._current_id)
+		}
 	}
 
 	// Walk backward from end_entry for nblocks to find start_entry
@@ -1853,7 +2026,8 @@ _handle_getchaintxstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	}
 
 	// Compute window interval
-	window_interval := i64(end_entry.timestamp) - i64(start_entry.timestamp)
+	// Median time past at both ends, as Core measures it.
+	window_interval := i64(chain.get_median_time_past(end_entry)) - i64(chain.get_median_time_past(start_entry))
 
 	obj := make(json.Object, 8, context.temp_allocator)
 	obj["time"] = json.Value(json.Integer(i64(end_entry.timestamp)))
@@ -1955,26 +2129,25 @@ _handle_getchaintips :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 // --- getblockstats ---
 
 _handle_getblockstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	// First param can be int (height) or string (hash)
-	height := -1
+	// getblockstats hash_or_height ( stats ) — a line port of Core's.
 	hash: Hash256
-
-	int_val, int_ok := _get_int_param(params, 0)
-	if int_ok {
-		height = int_val
+	if int_val, int_ok := _get_int_param(params, 0); int_ok {
 		chain_h := chain.chain_height(srv.chain)
-		if height < 0 || height > chain_h {
-			return _make_error(.Block_Not_Found, "Block height out of range", srv._current_id)
+		if int_val < 0 {
+			return _make_error(.Invalid_Parameter, fmt.tprintf("Target block height %d is negative", int_val), srv._current_id)
 		}
-		hash = srv.chain.active_chain[height]
+		if int_val > chain_h {
+			return _make_error(.Invalid_Parameter, fmt.tprintf("Target block height %d after current tip %d", int_val, chain_h), srv._current_id)
+		}
+		hash = srv.chain.active_chain[int_val]
 	} else {
 		hash_hex, str_ok := _get_string_param(params, 0)
 		if !str_ok {
 			return _make_error(.Invalid_Params, "Missing hash_or_height parameter", srv._current_id)
 		}
-		h, h_ok := _hex_to_hash(hash_hex)
+		h, h_resp, h_ok := _parse_hash_arg(srv, hash_hex, "hash_or_height")
 		if !h_ok {
-			return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+			return h_resp
 		}
 		hash = h
 	}
@@ -1983,79 +2156,224 @@ _handle_getblockstats :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	if !found {
 		return _make_error(.Block_Not_Found, "Block not found", srv._current_id)
 	}
-	height = entry.height
+	height := entry.height
 
-	// Read the full block
-	if .Has_Data not_in entry.status {
-		return _make_error(.Block_Not_Found, "Block data not available", srv._current_id)
+	block: wire.Block
+	if .Has_Data in entry.status {
+		loc := storage.Block_Location {
+			file_num    = entry.file_num,
+			data_offset = entry.data_offset,
+			data_size   = entry.data_size,
+		}
+		b, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator)
+		if berr != .None {
+			return _make_error(.Internal_Error, "Failed to read block", srv._current_id)
+		}
+		block = b
+	} else if height == 0 {
+		raw, gok := _genesis_raw_block(srv)
+		if !gok {
+			return _make_error(.Misc_Error, "Block not available", srv._current_id)
+		}
+		r := wire.reader_init(raw)
+		b, derr := wire.deserialize_block(&r, context.temp_allocator)
+		if derr != .None {
+			return _make_error(.Internal_Error, "Failed to build genesis block", srv._current_id)
+		}
+		block = b
+	} else {
+		return _make_error(.Misc_Error, "Block not available (pruned data)", srv._current_id)
 	}
-	loc := storage.Block_Location {
-		file_num    = entry.file_num,
-		data_offset = entry.data_offset,
-		data_size   = entry.data_size,
+	spent, spent_ok := _block_spent_coins(srv, entry, len(block.txs))
+	per_tx: [][]chain.Undo_Coin
+	if spent_ok {
+		per_tx, spent_ok = _spent_per_tx(&block, spent)
 	}
-	block, berr := storage.block_db_read(&srv.chain.block_db, loc, context.temp_allocator)
-	if berr != .None {
-		return _make_error(.Internal_Error, "Failed to read block", srv._current_id)
+	if !spent_ok {
+		return _make_error(.Misc_Error, "Undo data not available (pruned data)", srv._current_id)
 	}
 
-	// Compute stats
-	total_size := 0
-	total_weight := 0
-	total_ins := 0
-	total_outs := 0
-	total_fee: i64 = 0
-	txs := len(block.txs)
+	PER_UTXO_OVERHEAD :: 36 + 4 + 1 // outpoint + height + coinbase flag
+	txout_size :: proc(script_len: int) -> i64 {
+		n := script_len
+		prefix := n < 0xfd ? 1 : n <= 0xffff ? 3 : 5
+		return i64(8 + prefix + n)
+	}
+	// The repeated BIP30 coinbases (mainnet 91842, 91880) overwrote existing
+	// coins: like genesis they do not change the UTXO counts.
+	bip30_repeat := (height == 91842 || height == 91880) && srv.params.bip34_height == 227931
 
-	for tx_idx in 0 ..< txs {
-		tx := block.txs[tx_idx]
+	maxfee, maxfeerate: i64
+	minfee: i64 = consensus.MAX_MONEY
+	minfeerate: i64 = consensus.MAX_MONEY
+	total_out, totalfee: i64
+	inputs, outputs, utxos: i64
+	maxtxsize, total_size, total_weight: i64
+	mintxsize: i64 = 4_000_000
+	swtotal_size, swtotal_weight, swtxs: i64
+	utxo_size_inc, utxo_size_inc_actual: i64
+	fee_array := make([dynamic]i64, 0, len(block.txs), context.temp_allocator)
+	txsize_array := make([dynamic]i64, 0, len(block.txs), context.temp_allocator)
+	Rate :: struct { feerate, weight: i64 }
+	feerate_array := make([dynamic]Rate, 0, len(block.txs), context.temp_allocator)
+
+	for &tx, i in block.txs {
+		is_coinbase := i == 0
+		outputs += i64(len(tx.outputs))
+		tx_total_out: i64
+		for out in tx.outputs {
+			tx_total_out += out.value
+			out_size := txout_size(len(out.script_pubkey)) + PER_UTXO_OVERHEAD
+			utxo_size_inc += out_size
+			if height == 0 || (bip30_repeat && is_coinbase) {
+				continue
+			}
+			if len(out.script_pubkey) > 10_000 || (len(out.script_pubkey) > 0 && out.script_pubkey[0] == 0x6a) {
+				continue // unspendable: never enters the UTXO set
+			}
+			utxos += 1
+			utxo_size_inc_actual += out_size
+		}
+		if is_coinbase {
+			continue
+		}
+		inputs += i64(len(tx.inputs))
+		total_out += tx_total_out
+
 		w := wire.writer_init(context.temp_allocator)
 		wire.serialize_tx(&w, &tx)
-		total_size += wire.writer_len(&w)
-		total_weight += consensus.get_tx_weight(&tx)
+		tx_size := i64(wire.writer_len(&w))
+		append(&txsize_array, tx_size)
+		maxtxsize = max(maxtxsize, tx_size)
+		mintxsize = min(mintxsize, tx_size)
+		total_size += tx_size
 
-		if !consensus.is_coinbase_tx(&tx) {
-			total_ins += len(tx.inputs)
+		weight := i64(consensus.get_tx_weight(&tx))
+		total_weight += weight
+
+		has_witness := false
+		for wit in tx.witness {
+			if len(wit) > 0 {
+				has_witness = true
+				break
+			}
 		}
-		total_outs += len(tx.outputs)
+		if has_witness {
+			swtxs += 1
+			swtotal_size += tx_size
+			swtotal_weight += weight
+		}
+
+		tx_total_in: i64
+		for uc in per_tx[i] {
+			tx_total_in += uc.coin.amount
+			prevout_size := txout_size(len(uc.coin.script)) + PER_UTXO_OVERHEAD
+			utxo_size_inc -= prevout_size
+			utxo_size_inc_actual -= prevout_size
+		}
+		txfee := tx_total_in - tx_total_out
+		append(&fee_array, txfee)
+		maxfee = max(maxfee, txfee)
+		minfee = min(minfee, txfee)
+		totalfee += txfee
+
+		feerate: i64 = weight != 0 ? (txfee * 4) / weight : 0 // sat per virtual byte
+		append(&feerate_array, Rate{feerate, weight})
+		maxfeerate = max(maxfeerate, feerate)
+		minfeerate = min(minfeerate, feerate)
 	}
 
-	// totalfee = coinbase_output_sum - subsidy
-	subsidy := consensus.get_block_subsidy(height, srv.params)
-	coinbase_out: i64 = 0
-	if txs > 0 {
-		cb := block.txs[0]
-		for o in 0 ..< len(cb.outputs) {
-			coinbase_out += cb.outputs[o].value
+	// Core's CalculateTruncatedMedian.
+	median :: proc(a: []i64) -> i64 {
+		n := len(a)
+		if n == 0 {
+			return 0
+		}
+		slice.sort(a)
+		if n % 2 == 0 {
+			return (a[n / 2 - 1] + a[n / 2]) / 2
+		}
+		return a[n / 2]
+	}
+	// Core's CalculatePercentilesByWeight: the feerate at 10/25/50/75/90% of
+	// the block's weight.
+	percentiles: [5]i64
+	if len(feerate_array) > 0 {
+		slice.sort_by(feerate_array[:], proc(a, b: Rate) -> bool {
+			return a.feerate < b.feerate || (a.feerate == b.feerate && a.weight < b.weight)
+		})
+		tw := f64(total_weight)
+		marks := [5]f64{tw / 10.0, tw / 4.0, tw / 2.0, (tw * 3.0) / 4.0, (tw * 9.0) / 10.0}
+		next := 0
+		cumulative: i64
+		for r in feerate_array {
+			cumulative += r.weight
+			for next < 5 && f64(cumulative) >= marks[next] {
+				percentiles[next] = r.feerate
+				next += 1
+			}
+		}
+		for i in next ..< 5 {
+			percentiles[i] = feerate_array[len(feerate_array) - 1].feerate
 		}
 	}
-	total_fee = coinbase_out - subsidy
-	if total_fee < 0 {
-		total_fee = 0
-	}
 
-	avg_fee: i64 = 0
-	avg_txsize := 0
-	// Exclude coinbase from averages
-	non_cb_count := txs - 1
-	if non_cb_count > 0 {
-		avg_fee = total_fee / i64(non_cb_count)
-		avg_txsize = total_size / txs // include coinbase in avg size (Bitcoin Core does)
+	n_txs := i64(len(block.txs))
+	obj := make(json.Object, 32, context.temp_allocator)
+	obj["avgfee"] = json.Value(json.Integer(n_txs > 1 ? totalfee / (n_txs - 1) : 0))
+	obj["avgfeerate"] = json.Value(json.Integer(total_weight != 0 ? (totalfee * 4) / total_weight : 0))
+	obj["avgtxsize"] = json.Value(json.Integer(n_txs > 1 ? total_size / (n_txs - 1) : 0))
+	obj["blockhash"] = json.Value(json.String(_hash_to_hex(entry.hash)))
+	pct := make(json.Array, 5, context.temp_allocator)
+	for p, i in percentiles {
+		pct[i] = json.Value(json.Integer(p))
 	}
-
-	obj := make(json.Object, 16, context.temp_allocator)
-	obj["avgfee"] = json.Value(json.Integer(avg_fee))
-	obj["avgtxsize"] = json.Value(json.Integer(avg_txsize))
-	obj["height"] = json.Value(json.Integer(height))
-	obj["ins"] = json.Value(json.Integer(total_ins))
-	obj["outs"] = json.Value(json.Integer(total_outs))
-	obj["subsidy"] = json.Value(json.Integer(subsidy))
+	obj["feerate_percentiles"] = json.Value(pct)
+	obj["height"] = json.Value(json.Integer(i64(height)))
+	obj["ins"] = json.Value(json.Integer(inputs))
+	obj["maxfee"] = json.Value(json.Integer(maxfee))
+	obj["maxfeerate"] = json.Value(json.Integer(maxfeerate))
+	obj["maxtxsize"] = json.Value(json.Integer(maxtxsize))
+	obj["medianfee"] = json.Value(json.Integer(median(fee_array[:])))
+	obj["mediantime"] = json.Value(json.Integer(i64(chain.get_median_time_past(entry))))
+	obj["mediantxsize"] = json.Value(json.Integer(median(txsize_array[:])))
+	obj["minfee"] = json.Value(json.Integer(minfee == consensus.MAX_MONEY ? 0 : minfee))
+	obj["minfeerate"] = json.Value(json.Integer(minfeerate == consensus.MAX_MONEY ? 0 : minfeerate))
+	obj["mintxsize"] = json.Value(json.Integer(mintxsize == 4_000_000 ? 0 : mintxsize))
+	obj["outs"] = json.Value(json.Integer(outputs))
+	obj["subsidy"] = json.Value(json.Integer(consensus.get_block_subsidy(height, srv.params)))
+	obj["swtotal_size"] = json.Value(json.Integer(swtotal_size))
+	obj["swtotal_weight"] = json.Value(json.Integer(swtotal_weight))
+	obj["swtxs"] = json.Value(json.Integer(swtxs))
 	obj["time"] = json.Value(json.Integer(i64(entry.timestamp)))
-	obj["totalfee"] = json.Value(json.Integer(total_fee))
-	obj["txs"] = json.Value(json.Integer(txs))
+	obj["total_out"] = json.Value(json.Integer(total_out))
 	obj["total_size"] = json.Value(json.Integer(total_size))
 	obj["total_weight"] = json.Value(json.Integer(total_weight))
+	obj["totalfee"] = json.Value(json.Integer(totalfee))
+	obj["txs"] = json.Value(json.Integer(n_txs))
+	obj["utxo_increase"] = json.Value(json.Integer(outputs - inputs))
+	obj["utxo_increase_actual"] = json.Value(json.Integer(utxos - inputs))
+	obj["utxo_size_inc"] = json.Value(json.Integer(utxo_size_inc))
+	obj["utxo_size_inc_actual"] = json.Value(json.Integer(utxo_size_inc_actual))
 
+	// Optional second argument: only the named statistics.
+	if sv, given := _get_param(params, 1); given {
+		if names, is_arr := sv.(json.Array); is_arr && len(names) > 0 {
+			picked := make(json.Object, len(names), context.temp_allocator)
+			for nv in names {
+				name, is_str := nv.(json.String)
+				if !is_str {
+					continue
+				}
+				val, known := obj[string(name)]
+				if !known {
+					return _make_error(.Invalid_Parameter, fmt.tprintf("Invalid selected statistic '%s'", string(name)), srv._current_id)
+				}
+				picked[string(name)] = val
+			}
+			return _make_result(json.Value(picked), srv._current_id)
+		}
+	}
 	return _make_result(json.Value(obj), srv._current_id)
 }
 
@@ -2328,7 +2646,9 @@ _handle_getmininginfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	obj["networkhashps"] = json.Value(json.Float(_estimate_hashps(srv, 120, -1)))
 	obj["pooledtx"] = json.Value(json.Integer(mempool.mempool_count(srv.mp)))
 	obj["chain"] = json.Value(json.String(_bip70_chain_name(srv.params.name)))
-	obj["warnings"] = json.Value(json.String(""))
+	// Template selection has no fee floor of its own beyond a non-negative fee.
+	obj["blockmintxfee"] = json.Value(json.Float(_satoshi_to_btc(1)))
+	obj["warnings"] = json.Value(make(json.Array, 0, context.temp_allocator))
 
 	return _make_result(json.Value(obj), srv._current_id)
 }
@@ -2351,37 +2671,62 @@ _handle_getnetworkhashps :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 
 // Estimate network hash rate over nblocks ending at height.
 _estimate_hashps :: proc(srv: ^RPC_Server, nblocks: int, height: int) -> f64 {
+	// Line port of Core's GetNetworkHashPS: work added over the window
+	// divided by the span between the smallest and largest block time in it.
 	tip_height := chain.chain_height(srv.chain)
-	target_height := height < 0 ? tip_height : min(height, tip_height)
-
-	if target_height < 1 || nblocks < 1 {
+	if tip_height < 0 {
 		return 0.0
 	}
-
-	// Walk back nblocks from target_height
-	lookback := min(nblocks, target_height)
-	start_height := target_height - lookback
-
-	// Get timestamps
-	end_hash := srv.chain.active_chain[target_height]
-	start_hash := srv.chain.active_chain[start_height]
-
-	end_entry, end_found := srv.chain.block_index.entries[end_hash]
-	start_entry, start_found := srv.chain.block_index.entries[start_hash]
-	if !end_found || !start_found {
+	target_height := tip_height
+	if height >= 0 && height <= tip_height {
+		target_height = height
+	}
+	pb, found := srv.chain.block_index.entries[srv.chain.active_chain[target_height]]
+	if !found || pb.height == 0 {
 		return 0.0
 	}
-
-	time_span := i64(end_entry.timestamp) - i64(start_entry.timestamp)
-	if time_span <= 0 {
+	lookup := nblocks
+	if lookup <= 0 {
+		// Blocks since the last difficulty change.
+		interval := max(consensus.retarget_interval_at(srv.params, pb.height), 1)
+		lookup = pb.height % interval + 1
+	}
+	if lookup > pb.height {
+		lookup = pb.height
+	}
+	pb0 := pb
+	min_time := i64(pb0.timestamp)
+	max_time := min_time
+	for _ in 0 ..< lookup {
+		if pb0.prev == nil {
+			break
+		}
+		pb0 = pb0.prev
+		t := i64(pb0.timestamp)
+		min_time = min(min_time, t)
+		max_time = max(max_time, t)
+	}
+	if min_time == max_time {
 		return 0.0
 	}
-
-	// hashps = difficulty * 2^32 / avg_block_time
-	// avg_block_time = time_span / lookback
-	// So: hashps = difficulty * 2^32 * lookback / time_span
-	diff := consensus.get_difficulty(end_entry.bits)
-	return diff * 4294967296.0 * f64(lookback) / f64(time_span)
+	// chain_work is a big-endian u256: subtract, then convert.
+	work_diff: f64
+	borrow := 0
+	diff: [32]byte
+	for i := 31; i >= 0; i -= 1 {
+		d := int(pb.chain_work[i]) - int(pb0.chain_work[i]) - borrow
+		if d < 0 {
+			d += 256
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+		diff[i] = byte(d)
+	}
+	for i in 0 ..< 32 {
+		work_diff = work_diff * 256.0 + f64(diff[i])
+	}
+	return work_diff / f64(max_time - min_time)
 }
 
 // --- getnettotals ---
@@ -2414,6 +2759,35 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	}
 
 	obj := make(json.Object, 8, context.temp_allocator)
+	// Core's reply for an invalid address: no "address", an error string.
+	// The error strings follow Core's DecodeDestination. (Core also locates
+	// the wrong characters of a Bech32 string; error_locations stays empty.)
+	invalid :: proc(srv: ^RPC_Server, addr: string) -> RPC_Response {
+		bad := make(json.Object, 3, context.temp_allocator)
+		bad["isvalid"] = json.Value(json.Boolean(false))
+		bad["error_locations"] = json.Value(make(json.Array, 0, context.temp_allocator))
+		hrp := srv.params.bech32_hrp
+		msg: string
+		if _, _, b58_ok := crypto.base58check_decode(addr); b58_ok {
+			msg = "Invalid or unsupported Base58-encoded address." // another network's prefix
+		} else if len(addr) >= len(hrp) && strings.equal_fold(addr[:len(hrp)], hrp) {
+			msg = "Invalid Bech32 checksum"
+			if _, _, _, _, dec_ok := crypto.bech32_decode(addr); dec_ok {
+				msg = "Invalid Bech32 address program size or version"
+			}
+		} else {
+			base58_chars := true
+			for ch in addr {
+				if !strings.contains_rune("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", ch) {
+					base58_chars = false
+					break
+				}
+			}
+			msg = base58_chars ? "Invalid checksum or length of Base58 address (P2PKH or P2SH)" : "Invalid or unsupported Segwit (Bech32) or Base58 encoding."
+		}
+		bad["error"] = json.Value(json.String(msg))
+		return _make_result(json.Value(bad), srv._current_id)
+	}
 	obj["address"] = json.Value(json.String(addr_str))
 
 	// Try bech32 first
@@ -2421,8 +2795,7 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	if bech_ok {
 		// Verify HRP matches network
 		if hrp != srv.params.bech32_hrp {
-			obj["isvalid"] = json.Value(json.Boolean(false))
-			return _make_result(json.Value(obj), srv._current_id)
+			return invalid(srv, addr_str)
 		}
 
 		obj["isvalid"] = json.Value(json.Boolean(true))
@@ -2441,7 +2814,13 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		copy(spk[2:], prog[:prog_len])
 		obj["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(spk)))
 
-		obj["isscript"] = json.Value(json.Boolean(ver == 0 && prog_len == 32)) // P2WSH
+		// Core: P2WPKH is not a script; P2WSH and taproot are; unknown
+		// witness versions say nothing.
+		if ver == 0 {
+			obj["isscript"] = json.Value(json.Boolean(prog_len == 32))
+		} else if ver == 1 && prog_len == 32 {
+			obj["isscript"] = json.Value(json.Boolean(true))
+		}
 
 		return _make_result(json.Value(obj), srv._current_id)
 	}
@@ -2453,8 +2832,7 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		is_p2pkh := version == srv.params.p2pkh_prefix
 		is_p2sh := version == srv.params.p2sh_prefix
 		if !is_p2pkh && !is_p2sh {
-			obj["isvalid"] = json.Value(json.Boolean(false))
-			return _make_result(json.Value(obj), srv._current_id)
+			return invalid(srv, addr_str)
 		}
 
 		obj["isvalid"] = json.Value(json.Boolean(true))
@@ -2484,9 +2862,7 @@ _handle_validateaddress :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_result(json.Value(obj), srv._current_id)
 	}
 
-	// Invalid address
-	obj["isvalid"] = json.Value(json.Boolean(false))
-	return _make_result(json.Value(obj), srv._current_id)
+	return invalid(srv, addr_str)
 }
 
 // --- savemempool ---
@@ -3078,9 +3454,9 @@ _handle_getblockfilter :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 		return _make_error(.Invalid_Params, "Missing blockhash parameter", srv._current_id)
 	}
 
-	hash, hash_ok := _hex_to_hash(hash_hex)
+	hash, hash_resp, hash_ok := _parse_hash_arg(srv, hash_hex, "blockhash")
 	if !hash_ok {
-		return _make_error(.Invalid_Params, "Invalid block hash", srv._current_id)
+		return hash_resp
 	}
 
 	// Optional filter type parameter (only "basic" supported).
@@ -3464,7 +3840,7 @@ _require_cm :: proc(srv: ^RPC_Server) -> (^p2p.Conn_Manager, bool) {
 
 _handle_pruneblockchain :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	if srv.chain.prune_target <= 0 {
-		return _make_error(.Internal_Error, "Cannot prune: node is not in prune mode (--prune)", srv._current_id)
+		return _make_error(.Misc_Error, "Cannot prune blocks because node is not in prune mode.", srv._current_id)
 	}
 	cm, has_cm := _require_cm(srv)
 	if !has_cm {
@@ -4323,9 +4699,9 @@ _handle_prioritisetransaction :: proc(srv: ^RPC_Server, params: json.Value) -> R
 	if !ok {
 		return _make_error(.Invalid_Params, "Missing txid parameter", srv._current_id)
 	}
-	txid, txid_ok := _hex_to_hash(txid_hex)
+	txid, txid_resp, txid_ok := _parse_hash_arg(srv, txid_hex, "txid")
 	if !txid_ok {
-		return _make_error(.Invalid_Params, "Invalid txid", srv._current_id)
+		return txid_resp
 	}
 	// Param 1 is the deprecated dummy (priority delta); param 2 is fee delta in sats.
 	delta, delta_ok := _get_int_param(params, 2)
@@ -4672,14 +5048,23 @@ _handle_scantxoutset :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	total: i64 = 0
 	scanned := 0
 
-	add_unspent := proc(unspents: ^json.Array, total: ^i64, op: wire.Outpoint, coin: storage.UTXO_Coin, desc: string) {
-		u := make(json.Object, 6, context.temp_allocator)
+	add_unspent := proc(srv: ^RPC_Server, unspents: ^json.Array, total: ^i64, op: wire.Outpoint, coin: storage.UTXO_Coin, desc: string) {
+		u := make(json.Object, 9, context.temp_allocator)
 		u["txid"] = json.Value(json.String(_hash_to_hex(op.hash)))
 		u["vout"] = json.Value(json.Integer(i64(op.index)))
 		u["scriptPubKey"] = json.Value(json.String(_bytes_to_hex(coin.script)))
-		u["desc"] = json.Value(json.String(desc))
+		// Core reports the descriptor inferred from the output's script, not
+		// the one that was scanned for.
+		_ = desc
+		u["desc"] = json.Value(json.String(_infer_descriptor(coin.script, srv.params)))
 		u["amount"] = json.Value(json.Float(_satoshi_to_btc(coin.amount)))
+		u["coinbase"] = json.Value(json.Boolean(coin.is_coinbase))
 		u["height"] = json.Value(json.Integer(i64(coin.height)))
+		tip_h := len(srv.chain.active_chain) - 1
+		if int(coin.height) <= tip_h {
+			u["blockhash"] = json.Value(json.String(_hash_to_hex(srv.chain.active_chain[coin.height])))
+			u["confirmations"] = json.Value(json.Integer(i64(tip_h - int(coin.height) + 1)))
+		}
 		append(unspents, json.Value(u))
 		total^ += coin.amount
 	}
@@ -4717,7 +5102,7 @@ _handle_scantxoutset :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 					continue
 				}
 			}
-			add_unspent(&unspents, &total, op, coin, desc)
+			add_unspent(srv, &unspents, &total, op, coin, desc)
 		}
 	}
 	// 2) In-memory cache entries (live coins only — sentinels are spends).
@@ -4726,7 +5111,7 @@ _handle_scantxoutset :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 		for op, entry in cc.cache {
 			if entry.coin.amount == 0 && len(entry.coin.script) == 0 { continue } // spent sentinel
 			if desc, hit := want[string(entry.coin.script)]; hit {
-				add_unspent(&unspents, &total, op, entry.coin, desc)
+				add_unspent(srv, &unspents, &total, op, entry.coin, desc)
 			}
 		}
 		if cc.frozen != nil {
@@ -4734,11 +5119,28 @@ _handle_scantxoutset :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 				if entry.coin.amount == 0 && len(entry.coin.script) == 0 { continue }
 				if _, shadowed := cc.cache[op]; shadowed { continue }
 				if desc, hit := want[string(entry.coin.script)]; hit {
-					add_unspent(&unspents, &total, op, entry.coin, desc)
+					add_unspent(srv, &unspents, &total, op, entry.coin, desc)
 				}
 			}
 		}
 	}
+
+	// Core returns coins in chainstate order (txid bytes, then output
+	// number); the unflushed coins found in the cache were appended last.
+	slice.sort_by(unspents[:], proc(a, b: json.Value) -> bool {
+		ao, bo := a.(json.Object), b.(json.Object)
+		at, bt := string(ao["txid"].(json.String)), string(bo["txid"].(json.String))
+		if at != bt && len(at) == 64 && len(bt) == 64 {
+			// The hex is byte-reversed: compare from the last pair back.
+			for i := 0; i < 64; i += 2 {
+				pa, pb := at[62 - i:64 - i], bt[62 - i:64 - i]
+				if pa != pb {
+					return pa < pb
+				}
+			}
+		}
+		return ao["vout"].(json.Integer) < bo["vout"].(json.Integer)
+	})
 
 	obj := make(json.Object, 7, context.temp_allocator)
 	obj["success"] = json.Value(json.Boolean(true))

@@ -29,6 +29,7 @@ actually vary per user, then does the setup for you:
 5. **RPC auth** — cookie file (default) or an explicit user/password
 6. **Review** — confirm and write; an **Advanced** screen here toggles
    `server`, `listen`, `v2transport`, `txindex`, `blockfilterindex`,
+   `coinstatsindex`, `rest`, `drivechain` (enforce; not on Bitcoin mainnet),
    `mempoolfullrbf`, `persistmempool`, `peerbloomfilters`, and `blocksonly`
 
 Navigate with the arrow keys, `Space` toggles checkboxes, `←/→` move between
@@ -166,11 +167,11 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--rpcbind=<addr>` | Bind RPC to an address (e.g. `0.0.0.0` for a trusted LAN); non-loopback requires `--rpcallowip` | `127.0.0.1` |
 | `--rpcallowip=<ip[/nn]>` | Allow RPC from an IPv4 address/CIDR, repeatable (loopback always allowed) | — |
 | `--server=<0\|1>` | Enable/disable RPC server | `1` |
-| `--connect=<ip:port>` | Connect to this peer ONLY (no DNS seeds, no other outbound; redialed if it drops; inbound off) | DNS discovery |
+| `--connect=<ip:port>` | Connect to this peer ONLY (no DNS seeds, no other outbound; redialed if it drops; inbound off unless `--listen=1`) | DNS discovery |
 | `--p2p-port=<port>` | P2P listen port | Network default |
 | `--no-p2p` | Disable P2P (RPC-only mode) | `false` |
 | `--maxconnections=<N>` | Total peer connections (8 outbound + N-9 inbound) | `125` |
-| `--listen=<0\|1>` | Accept inbound P2P connections | `1` |
+| `--listen=<0\|1>` | Accept inbound P2P connections. `--connect` turns it off unless `--listen=1` is given explicitly (as in Core) | `1` |
 | `--maxuploadtarget=<MiB>` | Daily upload budget; when exceeded, blocks older than a week are not served (tip relay unaffected) | 0 (unlimited) |
 | `--proxy=<ip[:port]>` | SOCKS5 proxy for all outbound P2P (e.g. Tor at `127.0.0.1:9050`). Hostnames/.onion resolve at the proxy, DNS seeds are contacted through it, inbound is disabled | direct |
 | `--dbcache=<MB>` | Database cache size in MiB | `450` |

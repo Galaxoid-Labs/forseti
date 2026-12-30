@@ -318,7 +318,7 @@ test_getblockhash_invalid :: proc(t: ^testing.T) {
 	err_val, has_err := resp.error.?
 	testing.expect(t, has_err, "should error for out-of-range height")
 	if has_err {
-		testing.expect_value(t, err_val.code, RPC_Error_Code.Block_Not_Found)
+		testing.expect_value(t, err_val.code, RPC_Error_Code.Invalid_Parameter)
 	}
 }
 
@@ -1203,10 +1203,17 @@ test_getblockstats :: proc(t: ^testing.T) {
 	expected_sub := consensus.get_block_subsidy(2, &consensus.REGTEST_PARAMS)
 	testing.expect_value(t, i64(subsidy), expected_sub)
 
-	// Check total_size > 0
+	// Like Core, sizes and fees leave the coinbase out: a coinbase-only block
+	// has total_size 0 but still creates outputs.
 	ts, ts_ok := obj["total_size"].(json.Integer)
 	testing.expect(t, ts_ok, "total_size should be integer")
-	testing.expect(t, ts > 0, "total_size should be positive")
+	testing.expect_value(t, i64(ts), 0)
+	outs, outs_ok := obj["outs"].(json.Integer)
+	testing.expect(t, outs_ok && outs > 0, "outs should count the coinbase outputs")
+	_, has_pct := obj["feerate_percentiles"].(json.Array)
+	testing.expect(t, has_pct, "feerate_percentiles should be present")
+	inc, inc_ok := obj["utxo_increase"].(json.Integer)
+	testing.expect(t, inc_ok && inc == outs, "utxo_increase = outs - ins")
 }
 
 // --- New RPC method tests ---
@@ -1873,8 +1880,15 @@ test_rpc_getchaintxstats :: proc(t: ^testing.T) {
 	testing.expect(t, has_wtc, "should have 'window_tx_count' field")
 	if has_wtc {
 		tc, tc_ok := wtc.(json.Integer)
-		// 9 blocks in window (height 1-9), each with 1 tx = 9 txs
-		testing.expect(t, tc_ok && int(tc) == 9, fmt.tprintf("window_tx_count should be 9, got %v", wtc))
+		// Core's default window is capped at height - 1: 8 blocks, 1 tx each.
+		testing.expect(t, tc_ok && int(tc) == 8, fmt.tprintf("window_tx_count should be 8, got %v", wtc))
+	}
+	if txc, has_txc := obj["txcount"]; has_txc {
+		n, n_ok := txc.(json.Integer)
+		// 9 mined blocks plus the genesis transaction.
+		testing.expect(t, n_ok && int(n) == 10, fmt.tprintf("txcount should be 10, got %v", txc))
+	} else {
+		testing.expect(t, false, "should have 'txcount' field")
 	}
 
 	// Test with explicit nblocks
@@ -2884,5 +2898,101 @@ test_gettxoutsetinfo_with_coinstatsindex :: proc(t: ^testing.T) {
 		r := _handle_gettxoutsetinfo(srv, json.Value(arr))
 		_, e := r.error.?
 		testing.expect(t, e, "refused")
+	}
+}
+
+// getblockheader must answer for a block whose body the node does not have
+// (headers-first sync, pruned): the merkle root comes from the block index.
+@(test)
+test_getblockheader_without_block_data :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "blkhdr_nodata", 5)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	hash := cs.active_chain[3]
+	p := _make_params(json.Value(json.String(_hash_to_hex(hash))), json.Value(json.Boolean(false)))
+	with_data, wd_ok := _handle_getblockheader(srv, p).result.(json.String)
+	testing.expect(t, wd_ok, "header with block data")
+
+	entry := cs.block_index.entries[hash]
+	entry.status -= {.Has_Data}
+	resp := _handle_getblockheader(srv, p)
+	_, has_err := resp.error.?
+	testing.expect(t, !has_err, "header-only block should be served")
+	without, wo_ok := resp.result.(json.String)
+	testing.expect(t, wo_ok && string(without) == string(with_data), "same 80 bytes with and without the block")
+
+	pv := _make_params(json.Value(json.String(_hash_to_hex(hash))))
+	obj, obj_ok := _handle_getblockheader(srv, pv).result.(json.Object)
+	testing.expect(t, obj_ok, "verbose header")
+	if obj_ok {
+		_, has_target := obj["target"].(json.String)
+		testing.expect(t, has_target, "target present")
+		mr, mr_ok := obj["merkleroot"].(json.String)
+		testing.expect(t, mr_ok && len(mr) == 64 && string(mr) != _hash_to_hex(HASH_ZERO), "merkleroot from the index")
+	}
+}
+
+// Descriptor inference, script wrapping and number formatting, against
+// values printed by Bitcoin Core v30.6 (decodescript / getdifficulty, signet).
+@(test)
+test_core_format_matches_core :: proc(t: ^testing.T) {
+	sp := &consensus.SIGNET_PARAMS
+	crypto.init_secp256k1()
+	hex :: proc(s: string) -> []byte {
+		b, _ := _hex_decode(s)
+		return b
+	}
+	PK :: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+	PK2 :: "03c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+	testing.expect_value(t, _infer_descriptor(hex("21" + PK + "ac"), sp), "pk(" + PK + ")#gn28ywm7")
+	testing.expect_value(t, _infer_descriptor(hex("5121" + PK + "21" + PK2 + "52ae"), sp), "multi(1," + PK + "," + PK2 + ")#deprn8pz")
+	testing.expect_value(t, _infer_descriptor(hex("5120" + PK[2:]), sp), "rawtr(" + PK[2:] + ")#xsjqcczm")
+	// An x coordinate that is not on the curve falls back to addr().
+	testing.expect_value(t, _infer_descriptor(hex("51205555555555555555555555555555555555555555555555555555555555555555"), sp), "addr(tb1p242424242424242424242424242424242424242424242424242std2dxg)#j0w9pasz")
+	testing.expect_value(t, _infer_descriptor(hex("6a0548656c6c6f"), sp), "raw(6a0548656c6c6f)#p5l78u99")
+	testing.expect_value(t, _script_type_name(hex("5121" + PK + "21" + PK2 + "52ae")), "multisig")
+
+	testing.expect(t, _script_wrappable(hex("51")), "OP_1 can be wrapped")
+	testing.expect(t, _script_wrappable(nil), "the empty script can be wrapped")
+	testing.expect(t, !_script_wrappable(hex("4c")), "a truncated push cannot")
+	testing.expect(t, !_script_wrappable(hex("6a00")), "an unspendable script cannot")
+	testing.expect(t, !_script_wrappable(hex("50")), "OP_SUCCESS80 cannot")
+	testing.expect(t, !_script_wrappable(hex("ba")), "OP_CHECKSIGADD cannot")
+	testing.expect_value(t, _script_asm(hex("4c")), "[error]")
+
+	out :: proc(v: json.Value) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		_write_json_value(&b, v)
+		return strings.to_string(b)
+	}
+	testing.expect_value(t, out(json.Value(json.Float(0.003063436770777239))), "0.003063436770777239")
+	testing.expect_value(t, out(json.Value(json.Float(50.0))), "50.00000000")
+	testing.expect_value(t, out(json.Value(json.Float(0.00001))), "0.00001000")
+	testing.expect_value(t, out(json.Value(json.Float(0.0))), "0.00000000")
+}
+
+// A 35-character testnet/signet P2SH address (Core: valid, isscript).
+@(test)
+test_validateaddress_testnet_p2sh :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "valaddr_p2sh", 1)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	obj, ok := _handle_validateaddress(srv, _make_params(json.Value(json.String("2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc")))).result.(json.Object)
+	testing.expect(t, ok, "result object")
+	if !ok { return }
+	valid, _ := obj["isvalid"].(json.Boolean)
+	testing.expect(t, bool(valid), "35-character P2SH address is valid")
+	spk, _ := obj["scriptPubKey"].(json.String)
+	testing.expect_value(t, string(spk), "a9144e9f39ca4688ff102128ea4ccda34105324305b087")
+
+	bad, bad_ok := _handle_validateaddress(srv, _make_params(json.Value(json.String("notanaddress")))).result.(json.Object)
+	testing.expect(t, bad_ok, "result object for an invalid address")
+	if bad_ok {
+		_, has_addr := bad["address"]
+		testing.expect(t, !has_addr, "an invalid address is not echoed back")
+		_, has_error := bad["error"].(json.String)
+		testing.expect(t, has_error, "an invalid address carries an error")
 	}
 }

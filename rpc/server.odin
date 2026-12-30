@@ -974,5 +974,5 @@ _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 		return _handle_verifymessage(srv, req.params)
 	}
 
-	return _make_error(.Method_Not_Found, fmt.tprintf("Method not found: %s", req.method), srv._current_id)
+	return _make_error(.Method_Not_Found, "Method not found", srv._current_id)
 }

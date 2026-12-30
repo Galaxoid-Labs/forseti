@@ -24,6 +24,7 @@ Block_Index_Entry :: struct {
 	undo_file_num: u32,
 	undo_offset:   u32,
 	undo_size:     u32,
+	merkle_root:   Hash256, // all-zero = unknown (index record older than v4 and block not read since)
 	num_tx:     u32,      // Number of transactions in this block (0 if not yet populated)
 	chain_work: [32]byte, // Cumulative PoW from genesis (big-endian u256); derived from headers, not persisted
 	chain_tx:   i64,      // Cumulative tx count from genesis to this block (computed at runtime)
@@ -103,6 +104,7 @@ block_index_load :: proc(idx: ^Block_Index, db: ^storage.Index_DB) {
 		entry.undo_file_num = rec.undo_file_num
 		entry.undo_offset = rec.undo_offset
 		entry.undo_size = rec.undo_size
+		entry.merkle_root = rec.merkle_root
 		idx.entries[hash] = entry
 	}
 	n = len(idx.entries) // skipped corrupt records leave slab slots unused
@@ -191,6 +193,7 @@ block_index_add :: proc(idx: ^Block_Index, header: ^wire.Block_Header, height: i
 	entry.timestamp = header.timestamp
 	entry.bits = header.bits
 	entry.nonce = header.nonce
+	entry.merkle_root = header.merkle_root
 	entry.status = status
 
 	// Link to parent
@@ -273,6 +276,7 @@ block_index_to_record :: proc(entry: ^Block_Index_Entry) -> storage.Block_Index_
 		undo_file_num = entry.undo_file_num,
 		undo_offset   = entry.undo_offset,
 		undo_size     = entry.undo_size,
+		merkle_root   = entry.merkle_root,
 	}
 }
 

@@ -576,6 +576,15 @@ pubkey_tweak_add :: proc(pubkey33: []u8, tweak32: []u8) -> (out: [33]u8, ok: boo
 	return out, true
 }
 
+// Whether 32 bytes are the x coordinate of a point on the curve (a valid
+// BIP340 public key).
+xonly_pubkey_is_valid :: proc(xonly32: []u8) -> bool {
+	ctx := _global_secp256k1_ctx
+	if ctx == nil || len(xonly32) != 32 { return false }
+	key: Secp256k1_XOnly_Pubkey
+	return secp256k1_xonly_pubkey_parse(ctx, &key, raw_data(xonly32)) == 1
+}
+
 // BIP341/BIP86 key-path-only output key: xonly(internal + H_TapTweak(internal)*G).
 taproot_output_key :: proc(internal_xonly32: []u8) -> (out: [32]u8, ok: bool) {
 	ctx := _global_secp256k1_ctx

@@ -108,7 +108,8 @@ CLI_Config :: struct {
 	connect:              string `args:"name=connect" usage:"Connect to a specific peer (ip:port) instead of DNS discovery."`,
 	p2p_port:             int    `args:"name=p2p-port" usage:"P2P listen port (default: network-appropriate)."`,
 	no_p2p:               bool   `args:"name=no-p2p" usage:"Disable P2P networking (RPC-only mode)."`,
-	listen:               bool   `args:"name=listen" usage:"Accept inbound P2P connections (default: 1)."`,
+	listen:               bool   `args:"name=listen" usage:"Accept inbound P2P connections (default: 1; 0 with --connect unless given explicitly)."`,
+	listen_explicit:      bool   `args:"hidden"`, // --listen / listen= was given (Core: -connect only soft-disables -listen)
 	max_connections:      int    `args:"name=maxconnections" usage:"Total peer connections (default: 125)."`,
 	v2_transport:         bool   `args:"name=v2transport" usage:"BIP 324 v2 encrypted P2P transport, v1 fallback (default: 1)."`,
 	proxy:                string `args:"name=proxy" usage:"SOCKS5 proxy (ip[:port]) for ALL outbound P2P, e.g. Tor at 127.0.0.1:9050.\nHostname/.onion targets resolve at the proxy (no DNS leak); DNS seeds are\ncontacted through the proxy; inbound is disabled."`,
@@ -625,6 +626,7 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 	if "listen" not_in cli_seen {
 		if val, found := _ini_get(&m, cfg.network, "listen"); found {
 			cfg.listen = val == "1" || val == "true" || val == "yes"
+			cfg.listen_explicit = true
 		}
 	}
 
@@ -753,6 +755,9 @@ main :: proc() {
 
 	// Parse CLI flags.
 	cfg, cli_seen := _parse_cli()
+	if "listen" in cli_seen {
+		cfg.listen_explicit = true
+	}
 
 	// First-run setup wizard: writes a config and exits, before any of the
 	// normal config-load / chain-init machinery.
@@ -1439,9 +1444,11 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 			}
 
 			// Compute inbound connection budget.
-			// When --listen=0, --connect is used, or --maxconnections=0: no inbound.
+			// No inbound with --listen=0 or --maxconnections=0. --connect turns
+			// listening off only as a default (Core): an explicit --listen=1
+			// keeps the listener, e.g. the hub of a private network.
 			p2p_port := cfg.p2p_port if cfg.p2p_port != 0 else cm.default_port
-			if cfg.listen && len(cfg.connect) == 0 && cfg.max_connections > 0 {
+			if cfg.listen && (len(cfg.connect) == 0 || cfg.listen_explicit) && cfg.max_connections > 0 {
 				cm.max_inbound = max(cfg.max_connections - cm.max_outbound - 1, 0)
 				cm.listen_port = p2p_port
 			} else {

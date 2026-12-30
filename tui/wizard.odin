@@ -34,7 +34,7 @@ Wiz_Action :: enum {
 }
 
 Wiz_State :: struct {
-	network:    string, // mainnet / testnet4 / signet / regtest
+	network:    string, // mainnet / testnet4 / signet / regtest / ecash / ecash-signet
 	datadir:    string,
 	prune_mb:   int,    // 0 = full node
 	dbcache_mb: int,
@@ -47,6 +47,9 @@ Wiz_State :: struct {
 	adv_v2:          bool, // BIP324 v2 transport
 	adv_txindex:     bool, // full transaction index
 	adv_blockfilter: bool, // BIP157/158 compact block filters
+	adv_coinstats:   bool, // coin statistics index (gettxoutsetinfo for any height)
+	adv_rest:        bool, // Core-style REST interface on the RPC port
+	adv_drivechain:  bool, // BIP300/301 enforcement (not on Bitcoin mainnet)
 	adv_indexaddr:   bool, // scripthash (address) index — wallet backend
 	adv_esplora:     bool, // Esplora REST server (needs the address index)
 	adv_fullrbf:     bool, // full replace-by-fee
@@ -430,6 +433,9 @@ _advanced_summary :: proc(st: ^Wiz_State) -> string {
 	if !st.adv_v2        { append(&changes, "v1 only") }
 	if st.adv_txindex    { append(&changes, "txindex") }
 	if st.adv_blockfilter { append(&changes, "cfilters") }
+	if st.adv_coinstats  { append(&changes, "coinstats") }
+	if st.adv_rest       { append(&changes, "REST") }
+	if st.adv_drivechain { append(&changes, "drivechain") }
 	if st.adv_indexaddr  { append(&changes, "addrindex") }
 	if st.adv_esplora    { append(&changes, "esplora") }
 	if !st.adv_fullrbf   { append(&changes, "no fullrbf") }
@@ -451,6 +457,9 @@ _advanced_screen :: proc(st: ^Wiz_State) {
 		{"v2 encrypted transport (BIP324)",          &st.adv_v2},
 		{"Transaction index (getrawtransaction)",    &st.adv_txindex},
 		{"Compact block filters (BIP157/158)",       &st.adv_blockfilter},
+		{"Coin stats index (gettxoutsetinfo)",       &st.adv_coinstats},
+		{"REST interface (Core /rest/, no auth)",    &st.adv_rest},
+		{"Drivechain enforcement (BIP300/301)",      &st.adv_drivechain},
 		{"Address index — wallet backend",           &st.adv_indexaddr},
 		{"Esplora REST server (BDK) — needs index",  &st.adv_esplora},
 		{"Full replace-by-fee",                      &st.adv_fullrbf},
@@ -460,11 +469,23 @@ _advanced_screen :: proc(st: ^Wiz_State) {
 		{"OP_RETURN relay: Core v30 permissive",     &st.adv_datacarrier_v30},
 	}
 	cur := 0
+	top := 0 // first visible toggle: the list scrolls when the terminal is short
 	for {
-		f := _frame_open(0, 0, "Advanced options", "Space toggles, Enter returns to review:", len(toggles))
+		// The frame needs 10 rows around the list; show what fits (24-row
+		// terminals hold 12) and scroll the rest.
+		visible := clamp(int(nc.getmaxy(nc.stdscr)) - 12, 3, len(toggles))
+		if cur < top { top = cur }
+		if cur >= top + visible { top = cur - visible + 1 }
+		top = clamp(top, 0, len(toggles) - visible)
+		prompt := "Space toggles, Enter returns to review:"
+		if visible < len(toggles) {
+			prompt = fmt.tprintf("Space toggles, Enter returns (%d-%d of %d, arrows scroll):", top + 1, top + visible, len(toggles))
+		}
+		f := _frame_open(0, 0, "Advanced options", prompt, visible)
 		for t, i in toggles {
+			if i < top || i >= top + visible { continue }
 			box := t.on^ ? "[*]" : "[ ]"
-			row := i + 1
+			row := i - top + 1
 			line := fmt.tprintf("%s %s", box, t.label)
 			if i == cur {
 				sel := g_color ? _pair(D_ITEMSEL) | nc.A_BOLD : nc.A_REVERSE
@@ -494,6 +515,18 @@ _advanced_screen :: proc(st: ^Wiz_State) {
 					continue
 				}
 				if !turning_on { st.adv_esplora = false } // Esplora depends on the index
+			case &st.adv_drivechain:
+				if turning_on && st.network == "mainnet" {
+					_err_flash("BIP300/301 never activates on Bitcoin mainnet")
+					continue
+				}
+			case &st.adv_rest:
+				if turning_on && !st.adv_server {
+					_err_flash("REST is served by the RPC server, which is off")
+					continue
+				}
+			case &st.adv_server:
+				if !turning_on { st.adv_rest = false } // REST rides on the RPC server
 			case &st.adv_esplora:
 				if turning_on {
 					if st.prune_mb > 0 {
@@ -730,6 +763,9 @@ _write_config :: proc(st: ^Wiz_State) -> (string, bool) {
 	if !st.adv_v2        { strings.write_string(&b, "v2transport=0\n") }
 	if st.adv_txindex    { strings.write_string(&b, "txindex=1\n") }
 	if st.adv_blockfilter { strings.write_string(&b, "blockfilterindex=1\n") }
+	if st.adv_coinstats  { strings.write_string(&b, "coinstatsindex=1\n") }
+	if st.adv_rest       { strings.write_string(&b, "rest=1\n") }
+	if st.adv_drivechain && st.network != "mainnet" { strings.write_string(&b, "drivechain=enforce\n") }
 	if st.adv_indexaddr  { strings.write_string(&b, "index-addresses=1\n") }
 	if st.adv_esplora    { strings.write_string(&b, "esplora=1\n") }
 	if !st.adv_fullrbf   { strings.write_string(&b, "mempoolfullrbf=0\n") }

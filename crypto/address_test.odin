@@ -205,3 +205,16 @@ test_base58check_leading_zeros :: proc(t: ^testing.T) {
 	testing.expect(t, leading_ones == 21,
 		fmt.tprintf("Expected 21 leading '1's, got %d in %s", leading_ones, addr))
 }
+
+// Testnet/signet P2SH addresses are 35 characters; the decoder used to stop
+// at 34 (mainnet's length) and refuse every one of them.
+@(test)
+test_base58check_decode_35_chars :: proc(t: ^testing.T) {
+	version, payload, ok := base58check_decode("2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc")
+	testing.expect(t, ok, "35-character address decodes")
+	testing.expect_value(t, version, u8(196))
+	want := [20]u8{0x4e, 0x9f, 0x39, 0xca, 0x46, 0x88, 0xff, 0x10, 0x21, 0x28, 0xea, 0x4c, 0xcd, 0xa3, 0x41, 0x05, 0x32, 0x43, 0x05, 0xb0}
+	testing.expect(t, payload == want, "payload matches Core's scriptPubKey")
+	_, _, too_long := base58check_decode("2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc1")
+	testing.expect(t, !too_long, "36 characters is refused")
+}

@@ -31,6 +31,11 @@
 # incompatible with prune).
 # txindex = 0
 
+# Coin statistics index: gettxoutsetinfo for any height, instantly
+# (Core's -coinstatsindex). Needs the block + undo files to build, so enable
+# it before pruning or on an unpruned datadir.
+# coinstatsindex = 0
+
 # Skip script verification below this height (0 = verify everything).
 # assumevalid = 0
 
@@ -44,6 +49,10 @@
 # Bind RPC beyond loopback (e.g. a trusted LAN). A non-loopback rpcbind
 # REQUIRES at least one rpcallowip entry. rpcallowip accepts IPv4/CIDR and
 # may be a comma-separated list; loopback is always allowed.
+# Bitcoin Core's REST interface (/rest/...) on the RPC port. It is NOT
+# authenticated — only the rpcallowip list protects it.
+# rest = 0
+
 # rpcbind = 0.0.0.0
 # rpcallowip = 192.168.1.0/24,10.0.0.5
 

@@ -261,6 +261,29 @@ Forseti's own `--drivechain=enforce` applies the same block rules, so the
 enforcer is only needed for what Forseti does not do: the sidechain-facing
 API, mining and the wallet.
 
+## Checking Forseti against Bitcoin Core
+
+The quickest end-to-end check of RPC output and UTXO-set correctness is to
+let a real Bitcoin Core sync from Forseti and compare answers:
+
+```bash
+# Forseti, serving its chain to one local peer
+./forseti --network=signet --datadir=<dd> --listen=1 --p2p-port=38411 \
+          --connect=127.0.0.1:9 --rpcport=38400 --coinstatsindex
+
+# Bitcoin Core (the headless bitcoind from bitcoincore.org), Forseti its only peer
+bitcoind -signet -datadir=<core-dd> -connect=127.0.0.1:38411 -listen=0 \
+         -dnsseed=0 -fixedseeds=0 -coinstatsindex=1 -minimumchainwork=0 \
+         -rpcport=38600 -daemon
+```
+
+`--connect=127.0.0.1:9` keeps Forseti off the public network (nothing answers
+on port 9) while the explicit `--listen=1` keeps its listener open. Once Core
+reaches Forseti's height, call the same RPC on both ports and diff the JSON.
+Done with Core v30.6 over 160,000 signet blocks: `gettxoutsetinfo`
+(`hash_serialized_3`, `muhash`, and the coinstatsindex at 14 heights) is
+identical, and so are the RPC replies listed in [rpc.md](rpc.md).
+
 ## Testing integrations on regtest
 
 A fast local smoke test that exercises both paths without waiting on IBD:

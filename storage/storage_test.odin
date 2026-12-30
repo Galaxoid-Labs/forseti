@@ -953,3 +953,28 @@ test_coin_stats_db_round_trip :: proc(t: ^testing.T) {
 	got, ok = coin_stats_db_lookup(&db, hash_b, 300)
 	testing.expect(t, ok && got == rec_b, "new block by height")
 }
+
+// Index record v4 carries the header's merkle root (getblockheader for blocks
+// with no body on disk); a v3 record (117 bytes) still loads, root unknown.
+@(test)
+test_index_record_v4_merkle_root :: proc(t: ^testing.T) {
+	rec := Block_Index_Record{height = 7, timestamp = 1234, status = {.Valid_Header}}
+	for i in 0 ..< 32 {
+		rec.hash[i] = u8(i + 1)
+		rec.merkle_root[i] = u8(0xa0 + i)
+	}
+	buf: [BLOCK_INDEX_RECORD_SIZE]byte
+	_serialize_index_record(&buf, rec)
+	testing.expect_value(t, len(buf), BLOCK_INDEX_RECORD_SIZE)
+	testing.expect_value(t, BLOCK_INDEX_RECORD_SIZE, 149)
+
+	back, ok := _deserialize_index_record(buf[:])
+	testing.expect(t, ok, "v4 record decodes")
+	testing.expect(t, back.merkle_root == rec.merkle_root, "merkle root round-trips")
+	testing.expect_value(t, back.height, rec.height)
+
+	old, old_ok := _deserialize_index_record(buf[:BLOCK_INDEX_RECORD_SIZE_V3])
+	testing.expect(t, old_ok, "v3 record still decodes")
+	testing.expect(t, old.merkle_root == crypto.Hash256{}, "v3 record has no merkle root")
+	testing.expect(t, old.hash == rec.hash, "v3 fields intact")
+}
