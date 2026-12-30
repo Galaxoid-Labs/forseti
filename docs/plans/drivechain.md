@@ -1,14 +1,35 @@
 # Drivechain (BIP300/301) Plan for forseti
 
-> **STATUS (2026-07-07): IMPLEMENTED** — phases 1 and 2 shipped (`drivechain/`
-> package, chain integration + persistence, `--drivechain` flag, 3 RPCs, docs).
-> Differences from this plan discovered during implementation: undo records
-> live in the block-index LevelDB (`"dcu"+height`), NOT the rev files (the rev
-> parser is a proven-delicate crash-recovery surface); the blinded m6id follows
-> the CUSF enforcer (inputs cleared + output0 → OP_RETURN fee), which the BIP
-> text defers to; no script Verify_Flag was needed — enforcement is entirely
-> tx-level, matching the spec. Phase 3 (sidechain-facing BMM service) remains
-> unbuilt. See docs/bips.md and docs/architecture.md for the shipped design.
+> **STATUS (2026-12-29): block validation IMPLEMENTED as a port of the CUSF
+> enforcer** (`LayerTwo-Labs/bip300301_enforcer` @ `b743632aed`). The first
+> version (2026-07-07) was written from the BIP text, as planned below, and
+> recognised nothing on the live eCash Signet: the message layouts, vote model
+> and thresholds in the body of this document are HISTORICAL — the current
+> rules are in `docs/bips.md`. Still as planned: undo records in the
+> block-index LevelDB (`"dcu"+height`), state persisted with the tip marker,
+> enforcement at block level with no script flag. Not built: everything the
+> enforcer does besides validating blocks — see "Possible later" below.
+
+## Possible later: a full enforcer replacement
+
+Forseti validates blocks like the enforcer, so a node operator needs no
+separate enforcer to follow and enforce a drivechain network. It does not do
+the enforcer's other jobs. Recorded here as a possible feature, not scheduled
+(discussed 2026-12-29):
+
+| Piece | What it takes | Size |
+|---|---|---|
+| Mempool enforcement | run the block-level checks (`drivechain.process_tx`, M8 rules) on incoming transactions so the mempool never holds one that would invalidate a block | small |
+| Mining | `getblocktemplate` adds the coinbase messages (M2 acks, M4 votes, M7 BMM accepts, M1/M3 proposals), plus RPCs to say what to propose and vote for | medium |
+| Validator API for sidechains | sidechain nodes are expected to speak gRPC (not confirmed against their client code): HTTP/2 + protobuf in Odin, and a per-block event history (deposits, withdrawals, BMM results) that the current state does not keep | large |
+| Wallet service | creating deposits, BMM requests and proposals needs keys, coin selection, signing and persistence; Forseti has no wallet. Cheaper alternative: RPCs that build unsigned PSBTs and leave signing to an external wallet | largest |
+
+Suggested order if taken up: mempool, mining, validator API; decide on the
+wallet last. Before any of it carries value: the withdrawal rules (M3/M4/M6)
+are unit-tested only — no network Forseti has synced contains a withdrawal —
+and should first be compared with the enforcer on real data. Covering the
+enforcer's API also means tracking its changes, which have already broken
+compatibility once.
 
 ## Goal
 
@@ -172,7 +193,7 @@ Keeps BIP300/301 logic out of `consensus/` core. Contents:
    remains available long-term as the safe observation mode.
 3. **Phase 3 (only if wanted) — sidechain-facing service.** Serve BMM/deposit
    queries to sidechain nodes (equivalent of enforcer's gRPC surface) via our
-   JSON-RPC.
+   JSON-RPC. Not built; see "Possible later" at the top.
 
 ## Testing
 
