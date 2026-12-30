@@ -1,6 +1,8 @@
 package storage
 
 import "core:c"
+import "core:crypto/sha2"
+import "core:slice"
 import "../wire"
 
 UTXO_Coin :: struct {
@@ -285,4 +287,115 @@ _utxo_decode_value :: proc(data: []byte, allocator := context.allocator) -> (coi
 // direct LevelDB iteration).
 utxo_db_decode_value :: proc(data: []byte, allocator := context.allocator) -> (coin: UTXO_Coin, ok: bool) {
 	return _utxo_decode_value(data, allocator)
+}
+
+// Whole-set statistics, as Bitcoin Core's gettxoutsetinfo reports them.
+UTXO_Set_Stats :: struct {
+	txouts:       u64,
+	transactions: u64, // distinct txids with at least one unspent output
+	bogosize:     u64,
+	total_amount: i64,
+	hash:         [32]byte, // hash_serialized_3 (internal byte order); zero unless requested
+}
+
+// One pass over the UTXO database (the coins cache must have been flushed).
+// With want_hash, also computes Core's `hash_serialized_3` — a line port of
+// kernel/coinstats.cpp (v26+): double-SHA256 over every coin, ordered by txid
+// bytes then output index, each serialized as
+//   txid || vout (u32 LE) || height*2 + coinbase (u32 LE) || amount (i64 LE)
+//   || CompactSize(script length) || script.
+// Keys are txid || vout(LE), so LevelDB already yields txids in Core's order;
+// outputs of one txid are re-sorted numerically (LE bytes do not sort that way).
+utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool) -> (stats: UTXO_Set_Stats) {
+	iter := leveldb_create_iterator(db.store.chainstate_db, db.store.read_opts)
+	defer leveldb_iter_destroy(iter)
+
+	Pending :: struct {
+		vout:   u32,
+		offset: int,
+		length: int,
+	}
+	group := make([dynamic]Pending, 0, 16)
+	defer delete(group)
+	buf := make([dynamic]byte, 0, 4096)
+	defer delete(buf)
+	cur_txid: [32]byte
+	have_group := false
+
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+
+	flush_group :: proc(ctx: ^sha2.Context_256, group: ^[dynamic]Pending, buf: ^[dynamic]byte, stats: ^UTXO_Set_Stats, want_hash: bool) {
+		if len(group) == 0 {
+			return
+		}
+		stats.transactions += 1
+		if want_hash {
+			if len(group) > 1 {
+				slice.sort_by(group[:], proc(a, b: Pending) -> bool { return a.vout < b.vout })
+			}
+			for p in group {
+				sha2.update(ctx, buf[p.offset:p.offset + p.length])
+			}
+		}
+		clear(group)
+		clear(buf)
+	}
+
+	leveldb_iter_seek_to_first(iter)
+	for leveldb_iter_valid(iter) != 0 {
+		klen: c.size_t
+		kptr := leveldb_iter_key(iter, &klen)
+		if klen == 36 && kptr != nil {
+			key := ([^]byte)(kptr)[:36]
+			vlen: c.size_t
+			vptr := leveldb_iter_value(iter, &vlen)
+			if vptr != nil && vlen >= 14 {
+				val := ([^]byte)(vptr)[:vlen]
+				if !have_group || !slice.equal(key[:32], cur_txid[:]) {
+					flush_group(&ctx, &group, &buf, &stats, want_hash)
+					copy(cur_txid[:], key[:32])
+					have_group = true
+				}
+				height := u32(val[0]) | u32(val[1]) << 8 | u32(val[2]) << 16 | u32(val[3]) << 24
+				code := height << 1 | (val[4] != 0 ? 1 : 0)
+				amt := u64(val[5]) | u64(val[6]) << 8 | u64(val[7]) << 16 | u64(val[8]) << 24 |
+				       u64(val[9]) << 32 | u64(val[10]) << 40 | u64(val[11]) << 48 | u64(val[12]) << 56
+				// Script length = value minus header, amount and the
+				// CompactSize prefix (1, 3, 5 or 9 bytes).
+				prefix := 1
+				switch val[13] {
+				case 0xfd: prefix = 3
+				case 0xfe: prefix = 5
+				case 0xff: prefix = 9
+				}
+				script_len := int(vlen) - 13 - prefix
+				stats.txouts += 1
+				stats.total_amount += transmute(i64)amt
+				stats.bogosize += u64(32 + 4 + 4 + 8 + 2 + max(script_len, 0))
+				if want_hash {
+					start := len(buf)
+					append(&buf, ..key[:36])
+					append(&buf, byte(code), byte(code >> 8), byte(code >> 16), byte(code >> 24))
+					append(&buf, ..val[5:]) // amount || CompactSize || script: already CTxOut's encoding
+					vout := u32(key[32]) | u32(key[33]) << 8 | u32(key[34]) << 16 | u32(key[35]) << 24
+					append(&group, Pending{vout, start, len(buf) - start})
+				} else if len(group) == 0 {
+					append(&group, Pending{}) // marks "this txid has outputs" for the count
+				}
+			}
+		}
+		leveldb_iter_next(iter)
+	}
+	flush_group(&ctx, &group, &buf, &stats, want_hash)
+
+	if want_hash {
+		first: [32]byte
+		sha2.final(&ctx, first[:])
+		second: sha2.Context_256
+		sha2.init_256(&second)
+		sha2.update(&second, first[:])
+		sha2.final(&second, stats.hash[:])
+	}
+	return
 }

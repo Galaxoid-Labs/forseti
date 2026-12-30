@@ -495,6 +495,12 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 	height := entry.height
 	t_start := time.tick_now()
 
+	// A block marked invalid (failed validation earlier, or invalidateblock)
+	// never joins the active chain, whichever path asks.
+	if .Failed in entry.status {
+		log.warnf("Refusing to connect block %d: it is marked invalid", height)
+		return .Consensus_Error
+	}
 
 	// Use pre-computed txids (from raw-byte hashing during deserialization) when available.
 	// Otherwise, compute by re-serializing each tx (slower fallback for accept_block path).
@@ -970,7 +976,20 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 		return uerr
 	}
 
-	// 2. Remove outputs added by this block (in reverse order)
+	// 2. Restore the coins this block spent, THEN 3. remove the outputs it
+	// created. The order matters for a coin created and spent inside the
+	// block: the undo data restores it, and it must then be removed again as
+	// one of the block's own outputs. Done the other way round (as this was),
+	// the removal found nothing and the restore left the coin behind — a
+	// ghost UTXO from a transaction that is no longer in the chain, after any
+	// reorg over a block with an in-block spend. (Core interleaves the two
+	// per transaction, newest first; the end state is the same.)
+	for i in 0 ..< len(undo.spent_coins) {
+		uc := undo.spent_coins[i]
+		coins_cache_restore(&cs.coins, uc.outpoint, uc.coin)
+	}
+
+	// 3. Remove outputs added by this block (in reverse order)
 	for tx_idx := len(block.txs) - 1; tx_idx >= 0; tx_idx -= 1 {
 		tx := block.txs[tx_idx]
 		txid := wire.tx_id(&tx)
@@ -978,12 +997,6 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 			op := wire.Outpoint{hash = txid, index = u32(out_idx)}
 			coins_cache_spend(&cs.coins, op)
 		}
-	}
-
-	// 3. Restore spent UTXOs from undo data
-	for i in 0 ..< len(undo.spent_coins) {
-		uc := undo.spent_coins[i]
-		coins_cache_restore(&cs.coins, uc.outpoint, uc.coin)
 	}
 
 	// 4. Delete BIP158 filter on disconnect.

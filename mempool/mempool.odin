@@ -107,6 +107,11 @@ Mempool :: struct {
 	// Optional observer (ZMQ). `entry` is still alive during the call.
 	tx_event:        proc(user: rawptr, entry: ^Mempool_Entry, added: bool, seq: u64),
 	tx_event_user:   rawptr,
+	// Transactions of disconnected blocks (one slice per block, newest block
+	// first), waiting to be offered back once the chain settles.
+	reorg_pool:       [dynamic][]wire.Tx,
+	reorg_pool_bytes: int,
+	reorg_pending:    bool,
 }
 
 // Set (accumulate) a mining-priority fee delta for a txid.
@@ -155,9 +160,19 @@ mempool_update_tip :: proc(mp: ^Mempool) {
 			mp.tip_mtp = chain.get_median_time_past(tip_entry)
 		}
 	}
+	if mp.reorg_pending {
+		_mempool_finish_reorg(mp)
+	}
 }
 
 mempool_destroy :: proc(mp: ^Mempool) {
+	for txs in mp.reorg_pool {
+		for &tx in txs {
+			_free_tx(&tx)
+		}
+		delete(txs)
+	}
+	delete(mp.reorg_pool)
 	for _, entry in mp.entries {
 		_free_tx(&entry.tx)
 		free(entry)
@@ -464,35 +479,91 @@ mempool_remove_recursive :: proc(mp: ^Mempool, txid: Hash256) -> int {
 	return removed
 }
 
-// Remove the mempool transactions (and their descendants) that spend an input
-// a block transaction also spends. Called while the block is being connected,
-// so subscribers see these removals BEFORE the block-connected event, like
-// Core. mempool_remove_for_block finishes the job afterwards.
-mempool_remove_conflicts :: proc(mp: ^Mempool, block: ^wire.Block) -> int {
-	if len(mp.entries) == 0 {
-		return 0
+// Most block data kept for returning disconnected transactions (Core's
+// MAX_DISCONNECTED_TX_POOL_BYTES).
+MAX_REORG_POOL_BYTES :: 20_000_000
+
+// The chain's block-event hook. Keeps the mempool in step with EVERY block
+// that joins or leaves the active chain (sync, reorg branches, generated,
+// submitted, invalidateblock), at the moment it happens.
+//
+// Connected: confirmed transactions leave silently and conflicting ones are
+// reported removed — before the caller announces the block, which is the
+// order Core's subscribers rely on.
+// Disconnected: the block's transactions are held and offered back to the
+// mempool once the chain has settled (mempool_update_tip), like Core.
+mempool_on_block_event :: proc(mp: ^Mempool, block: ^wire.Block, connected: bool) {
+	if block == nil {
+		return
 	}
-	conflicts := make([dynamic]Hash256, 0, 8, context.temp_allocator)
-	for tx_idx in 1 ..< len(block.txs) {
-		tx := block.txs[tx_idx]
-		for in_idx in 0 ..< len(tx.inputs) {
-			conflicting, found := mp.spent_outpoints[tx.inputs[in_idx].previous_output]
-			if !found {
+	if connected {
+		mempool_remove_for_block(mp, block)
+		return
+	}
+	mp.reorg_pending = true
+	if len(block.txs) <= 1 {
+		return
+	}
+	size := 0
+	for i in 1 ..< len(block.txs) {
+		w := wire.writer_init(context.temp_allocator)
+		wire.serialize_tx(&w, &block.txs[i])
+		size += wire.writer_len(&w)
+	}
+	if mp.reorg_pool_bytes + size > MAX_REORG_POOL_BYTES {
+		return // a very deep reorg: the older blocks' transactions are dropped
+	}
+	txs := make([]wire.Tx, len(block.txs) - 1)
+	for i in 1 ..< len(block.txs) {
+		txs[i - 1] = _clone_tx(&block.txs[i])
+	}
+	append(&mp.reorg_pool, txs)
+	mp.reorg_pool_bytes += size
+}
+
+// After blocks were disconnected: offer their transactions back to the
+// mempool (oldest block first, so parents precede children), then drop every
+// mempool transaction the new chain made invalid — an input that no longer
+// exists, or a coinbase that is no longer mature. A transaction the new chain
+// confirmed or conflicts with simply fails to re-enter.
+_mempool_finish_reorg :: proc(mp: ^Mempool) -> (readded: int, removed: int) {
+	pool := mp.reorg_pool
+	mp.reorg_pool = nil
+	mp.reorg_pool_bytes = 0
+	mp.reorg_pending = false
+
+	for bi := len(pool) - 1; bi >= 0; bi -= 1 {
+		for &tx in pool[bi] {
+			if mempool_add(mp, &tx) == .None {
+				readded += 1
+			}
+			_free_tx(&tx)
+		}
+		delete(pool[bi])
+	}
+	delete(pool)
+
+	height := chain.chain_height(mp.chain)
+	bad := make([dynamic]Hash256, 0, 8, context.temp_allocator)
+	for txid, e in mp.entries {
+		for inp in e.tx.inputs {
+			prev := inp.previous_output
+			if parent, in_pool := mp.entries[prev.hash]; in_pool && int(prev.index) < len(parent.tx.outputs) {
 				continue
 			}
-			// The same transaction sitting in the mempool is a confirmation,
-			// not a conflict.
-			if conflicting == wire.tx_id(&tx) {
+			coin, found := chain.coins_cache_get(&mp.chain.coins, prev)
+			immature := found && coin.is_coinbase &&
+			            (height + 1) - int(coin.height) < consensus.coinbase_maturity(mp.params, int(coin.height))
+			if !found || immature {
+				append(&bad, txid)
 				break
 			}
-			append(&conflicts, conflicting)
 		}
 	}
-	removed := 0
-	for hash in conflicts {
-		removed += mempool_remove_recursive(mp, hash)
+	for txid in bad {
+		removed += mempool_remove_recursive(mp, txid)
 	}
-	return removed
+	return
 }
 
 // Remove all confirmed transactions and any conflicting transactions.

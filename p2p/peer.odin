@@ -698,7 +698,7 @@ peer_send_version :: proc(peer: ^Peer, params: ^consensus.Chain_Params, chain_he
 		addr_recv    = wire.Net_Address{services = 0},
 		addr_from    = wire.Net_Address{services = local_services},
 		nonce        = u64(timestamp) ~ u64(peer.id), // simple nonce
-		user_agent   = wire.NODE_USER_AGENT,
+		user_agent   = wire.user_agent(params != nil && params.ecash_rules),
 		start_height = i32(chain_height),
 		relay        = peer.conn_type != .Block_Relay,
 	}

@@ -5,7 +5,10 @@ import "core:fmt"
 import "core:math/rand"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import tcp "core:net"
 
 import "../chain"
@@ -2700,4 +2703,111 @@ test_named_params_to_positional :: proc(t: ^testing.T) {
 	testing.expect_value(t, msg, "")
 	h, h_ok := _get_int_param(out, 0)
 	testing.expect(t, h_ok && h == 5, "array params unchanged")
+}
+
+// gettxoutsetinfo follows Core: the default computes hash_serialized_3 and
+// the transaction count from a full scan; "none" skips the hash; muhash and
+// historical queries (coinstatsindex features) are refused.
+@(test)
+test_gettxoutsetinfo_core_fields :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "txoutset", 12)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	resp := _handle_gettxoutsetinfo(srv, _make_params())
+	_, has_err := resp.error.?
+	testing.expect(t, !has_err, "default call succeeds")
+	obj := resp.result.(json.Object)
+	testing.expect_value(t, obj["height"].(json.Integer), json.Integer(11))
+	testing.expect_value(t, obj["txouts"].(json.Integer), json.Integer(12))
+	testing.expect_value(t, obj["transactions"].(json.Integer), json.Integer(12))
+	h, has_hash := obj["hash_serialized_3"].(json.String)
+	testing.expect(t, has_hash && len(h) == 64, "hash_serialized_3 present")
+	_, has_bogo := obj["bogosize"]
+	testing.expect(t, has_bogo, "bogosize present")
+
+	// Same set, same hash; and the hash is not a constant.
+	again := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("hash_serialized_3"))))
+	testing.expect_value(t, again.result.(json.Object)["hash_serialized_3"].(json.String), h)
+	testing.expect(t, h != "0000000000000000000000000000000000000000000000000000000000000000", "hash computed")
+
+	none := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("none"))))
+	none_obj := none.result.(json.Object)
+	_, none_has_hash := none_obj["hash_serialized_3"]
+	testing.expect(t, !none_has_hash, "no hash with hash_type none")
+	testing.expect_value(t, none_obj["txouts"].(json.Integer), json.Integer(12))
+
+	for bad in ([]string{"muhash", "bogus"}) {
+		r := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String(bad))))
+		_, e := r.error.?
+		testing.expect(t, e, "unsupported hash_type refused")
+	}
+	hist := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("none")), json.Value(json.Integer(5))))
+	_, hist_err := hist.error.?
+	testing.expect(t, hist_err, "historical query refused")
+}
+
+// The eCash network — and only it — reports a user agent that starts with
+// "/eCash".
+@(test)
+test_user_agent_is_ecash_only_on_ecash :: proc(t: ^testing.T) {
+	testing.expect(t, strings.has_prefix(wire.user_agent(true), "/eCash"), "eCash prefix on eCash")
+	testing.expect(t, strings.contains(wire.user_agent(true), "Forseti:"), "still names Forseti")
+	testing.expect_value(t, wire.user_agent(false), wire.NODE_USER_AGENT)
+	testing.expect(t, !strings.contains(wire.NODE_USER_AGENT, "eCash"), "plain agent elsewhere")
+
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "ua", 2)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+	info := _handle_getnetworkinfo(srv, _make_params()).result.(json.Object)
+	testing.expect_value(t, info["subversion"].(json.String), wire.NODE_USER_AGENT)
+	testing.expect_value(t, info["version"].(json.Integer), json.Integer(CORE_COMPAT_VERSION))
+
+	ecash := params^
+	ecash.ecash_rules = true
+	saved := srv.params
+	srv.params = &ecash
+	info = _handle_getnetworkinfo(srv, _make_params()).result.(json.Object)
+	srv.params = saved
+	testing.expect_value(t, info["subversion"].(json.String), wire.ECASH_NODE_USER_AGENT)
+	testing.expect_value(t, info["version"].(json.Integer), json.Integer(CORE_COMPAT_VERSION))
+}
+
+// An RPC handler must run WITH the node lock held. The lock used to be taken
+// and released inside an `if` block before the handler ran (a scoped `defer`),
+// leaving every RPC unserialized against the P2P thread. A second thread
+// tries the lock while a handler is running: it must not get it.
+@(test)
+test_rpc_handler_holds_node_lock :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "nodelock", 3)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+
+	// The probe: once the main thread holds the lock (as a handler would via
+	// _dispatch), a foreign thread's try-lock must fail.
+	probe: _Lock_Probe
+	th := thread.create_and_start_with_data(&probe, proc(data: rawptr) {
+		p := cast(^_Lock_Probe)data
+		for !sync.atomic_load(&p.inside) {
+			time.sleep(time.Millisecond)
+		}
+		if chain.node_try_lock() {
+			p.acquired = true
+			chain.node_unlock()
+		}
+		sync.atomic_store(&p.done, true)
+	})
+	defer thread.destroy(th)
+
+	// A handler that takes measurable time: mark, wait for the probe, return.
+	_test_lock_probe = &probe
+	defer _test_lock_probe = nil
+	resp := _dispatch(srv, RPC_Request{method = "getblockcount", params = json.Value(nil), id = json.Value(json.Integer(1))})
+	_, has_err := resp.error.?
+	testing.expect(t, !has_err, "getblockcount ok")
+	thread.join(th)
+	testing.expect(t, !probe.acquired, "no other thread can take the node lock while an RPC handler runs")
+
+	// And the lock is released afterwards.
+	testing.expect(t, chain.node_try_lock(), "lock free after the RPC")
+	chain.node_unlock()
 }

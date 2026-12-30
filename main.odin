@@ -734,11 +734,12 @@ _parse_connect :: proc(connect: string) -> (address: string, port: int, ok: bool
 	return address, port_val, true
 }
 
-// What the ZMQ block-event hook needs (lives for the whole process).
-Zmq_Events :: struct {
-	z:  ^zmqpkg.Node,
+// What the chain's block-event hook feeds (lives for the whole process).
+Chain_Events :: struct {
+	z:  ^zmqpkg.Node, // nil unless a --zmqpub* publisher is configured
 	mp: ^mempool.Mempool,
 }
+chain_events: Chain_Events
 
 main :: proc() {
 	// Start with Info level; --debug flag will switch to Debug after parsing.
@@ -1329,6 +1330,21 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	// mempool.dat was garbage (empty 10-byte txs) and the loader skipped
 	// 100% of entries on the next start.
 	defer mempool.mempool_destroy(mp)
+	// Every block that joins or leaves the active chain updates the mempool
+	// first (confirmed/conflicting transactions out, a disconnected block's
+	// transactions held for return) and is then published on ZMQ `sequence`.
+	chain_events.mp = mp
+	cs.block_event_user = &chain_events
+	cs.block_event = proc(user: rawptr, hash: chain.Hash256, block: ^wire.Block, connected: bool) {
+		ev := cast(^Chain_Events)user
+		mempool.mempool_on_block_event(ev.mp, block, connected)
+		if connected {
+			zmqpkg.notify_block_connect(ev.z, hash)
+		} else {
+			zmqpkg.notify_block_disconnect(ev.z, hash)
+		}
+	}
+	defer cs.block_event = nil
 	defer {
 		if mp.config.persist_mempool {
 			mempool.mempool_save(mp, cfg.data_dir)
@@ -1439,26 +1455,10 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 				if len(topics) > 0 {
 					cm.zmq = zmqpkg.setup(topics[:], eps[:])
 					cm.sync_mgr.zmq = cm.zmq
-					// `sequence` block events come from the chain itself, so
-					// reorgs and locally mined blocks are reported too.
-					zmq_events := new(Zmq_Events)
-					zmq_events.z = cm.zmq
-					zmq_events.mp = mp
-					cs.block_event_user = zmq_events
-					cs.block_event = proc(user: rawptr, hash: chain.Hash256, block: ^wire.Block, connected: bool) {
-						ev := cast(^Zmq_Events)user
-						if connected {
-							// Core's order: transactions the block conflicts
-							// with leave the mempool (R) before the block is
-							// announced (C).
-							if block != nil {
-								mempool.mempool_remove_conflicts(ev.mp, block)
-							}
-							zmqpkg.notify_block_connect(ev.z, hash)
-						} else {
-							zmqpkg.notify_block_disconnect(ev.z, hash)
-						}
-					}
+					// `sequence` block events come from the chain itself (the
+					// hook installed with the mempool), so reorgs and locally
+					// mined blocks are reported too.
+					chain_events.z = cm.zmq
 					// Mempool events come from the mempool itself, so every
 					// way in (P2P, sendrawtransaction, Esplora) and every way
 					// out (replacement, eviction, expiry, conflict) is reported.

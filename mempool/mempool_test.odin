@@ -1420,14 +1420,94 @@ test_mempool_sequence_and_events :: proc(t: ^testing.T) {
 	block: wire.Block
 	block.txs = make([]wire.Tx, 2, context.temp_allocator)
 	block.txs[1] = other
-	testing.expect_value(t, mempool_remove_conflicts(mp, &block), 1)
+	mempool_on_block_event(mp, &block, true)
 	testing.expect_value(t, len(events), 5)
 	testing.expect_value(t, events[4], _Seq_Event{wire.tx_id(&tx2), false, 6})
 	testing.expect_value(t, mempool_count(mp), 0)
 
-	// A block carrying a mempool transaction itself is not a conflict.
+	// A block carrying a mempool transaction itself confirms it: gone, and
+	// nothing reported.
 	testing.expect_value(t, mempool_add(mp, &tx3), Mempool_Error.None)
 	block.txs[1] = tx3
-	testing.expect_value(t, mempool_remove_conflicts(mp, &block), 0)
-	testing.expect(t, mempool_has(mp, wire.tx_id(&tx3)), "confirmed tx left for mempool_remove_for_block")
+	mempool_on_block_event(mp, &block, true)
+	testing.expect_value(t, mempool_count(mp), 0)
+	testing.expect_value(t, len(events), 6) // only tx3's add
+}
+
+// A reorg keeps the mempool in step with the chain, like Core: a disconnected
+// block's transactions come back (unless the mempool now holds a conflict),
+// a reconnected block confirms them again, and anything the new chain made
+// unspendable — a vanished coin, a coinbase no longer mature — is removed.
+@(test)
+test_mempool_follows_reorg :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "mp_reorg", 103)
+	defer {
+		mempool_destroy(mp)
+		free(mp)
+		chain.chain_state_destroy(cs)
+		free(cs)
+		free(params)
+		_remove_test_dir(dir)
+	}
+	cs.block_event_user = mp
+	cs.block_event = proc(user: rawptr, hash: Hash256, block: ^wire.Block, connected: bool) {
+		mempool_on_block_event(cast(^Mempool)user, block, connected)
+	}
+	events := make([dynamic]_Seq_Event, 0, 16, context.temp_allocator)
+	mp.tx_event_user = &events
+	mp.tx_event = proc(user: rawptr, entry: ^Mempool_Entry, added: bool, seq: u64) {
+		append(cast(^[dynamic]_Seq_Event)user, _Seq_Event{entry.txid, added, seq})
+	}
+
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+	op0 := wire.Outpoint{hash = _get_coinbase_txid(0), index = 0}
+
+	// tx1 is mined: the block event takes it out of the mempool, silently.
+	tx1 := _make_spend_tx(op0, subsidy, subsidy - 1000)
+	tx1_id := wire.tx_id(&tx1)
+	testing.expect_value(t, mempool_add(mp, &tx1), Mempool_Error.None)
+	mined := []chain.Mine_Tx{{tx = tx1, txid = tx1_id, wtxid = wire.tx_witness_id(&tx1)}}
+	block_hash, merr := chain.mine_block(cs, mined, 1000, []byte{0x51}, 1_000_000)
+	testing.expect_value(t, merr, chain.Chain_Error.None)
+	testing.expect_value(t, mempool_count(mp), 0)
+	testing.expect_value(t, len(events), 1)
+
+	// The block is disconnected: tx1 returns once the chain has settled.
+	entry := cs.block_index.entries[block_hash]
+	testing.expect_value(t, chain.invalidate_block(cs, entry), chain.Chain_Error.None)
+	testing.expect_value(t, mempool_count(mp), 0)
+	mempool_update_tip(mp)
+	testing.expect(t, mempool_has(mp, tx1_id), "disconnected transaction returned to the mempool")
+	testing.expect_value(t, len(events), 2)
+	testing.expect(t, events[1].added && events[1].txid == tx1_id, "reported as added")
+
+	// Reconnected: confirmed again, nothing reported.
+	testing.expect_value(t, chain.reconsider_block(cs, entry), chain.Chain_Error.None)
+	mempool_update_tip(mp)
+	testing.expect_value(t, mempool_count(mp), 0)
+	testing.expect_value(t, len(events), 2)
+
+	// Disconnected again, but a conflicting spend reached the mempool first:
+	// tx1 does not displace it (lower fee).
+	testing.expect_value(t, chain.invalidate_block(cs, entry), chain.Chain_Error.None)
+	rival := _make_spend_tx(op0, subsidy, subsidy - 50_000)
+	testing.expect_value(t, mempool_add(mp, &rival), Mempool_Error.None)
+	mempool_update_tip(mp)
+	testing.expect(t, !mempool_has(mp, tx1_id), "conflicting transaction not returned")
+	testing.expect(t, mempool_has(mp, wire.tx_id(&rival)), "the mempool's own spend stays")
+
+	// A deep rollback to block 1: the rival's coinbase (block 0) is no longer
+	// mature and tx_b's coin (block 2's coinbase) no longer exists.
+	op2 := wire.Outpoint{hash = _get_coinbase_txid(2), index = 0}
+	tx_b := _make_spend_tx(op2, subsidy, subsidy - 2000)
+	testing.expect_value(t, mempool_add(mp, &tx_b), Mempool_Error.None)
+	testing.expect_value(t, mempool_count(mp), 2)
+	before := len(events)
+	block2 := cs.block_index.entries[cs.active_chain[2]]
+	testing.expect_value(t, chain.invalidate_block(cs, block2), chain.Chain_Error.None)
+	mempool_update_tip(mp)
+	testing.expect_value(t, chain.chain_height(cs), 1)
+	testing.expect_value(t, mempool_count(mp), 0)
+	testing.expect_value(t, len(events) - before, 2)
+	testing.expect(t, !events[before].added && !events[before + 1].added, "both reported removed")
 }

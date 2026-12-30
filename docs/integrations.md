@@ -248,13 +248,14 @@ Verified 2026-12-29 with enforcer `b743632aed` on the eCash Signet:
 | `--enable-wallet` | Not exercised (needs an Electrum or Esplora server as well) |
 
 The enforcer picks its fork from the node's user agent (`/eCash…` or
-`/Satoshi:…`). Forseti's is `/Forseti:…`, so the enforcer warns and assumes
-Bitcoin parameters on test networks, and on eCash mainnet it must be started
-with `--fork=ecash`.
+`/Satoshi:…`). On `--network=ecash` Forseti reports `/eCash Forseti:x.y.z/`,
+so the enforcer selects eCash parameters by itself. On every other network
+(including the eCash Signet, whose rules are Bitcoin's) it reports
+`/Forseti:x.y.z/`; there the enforcer warns and assumes Bitcoin parameters,
+which is correct.
 
-Known difference from Bitcoin Core: when a block is disconnected, Forseti
-does not put its transactions back into the mempool, so no `A` events follow
-a `D` event.
+When blocks are disconnected, their transactions return to the mempool once
+the chain has settled (`A` events after the `D` events), as with Core.
 
 Forseti's own `--drivechain=enforce` applies the same block rules, so the
 enforcer is only needed for what Forseti does not do: the sidechain-facing

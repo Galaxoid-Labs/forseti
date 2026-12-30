@@ -35,3 +35,8 @@ node_lock :: proc() {
 node_unlock :: proc() {
 	sync.recursive_mutex_unlock(&_node_lock)
 }
+
+// Non-blocking attempt (tests, diagnostics).
+node_try_lock :: proc() -> bool {
+	return sync.recursive_mutex_try_lock(&_node_lock)
+}

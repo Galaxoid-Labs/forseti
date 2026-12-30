@@ -20,6 +20,15 @@ PROTOCOL_VERSION :: u32(70016)
 NODE_VERSION    :: "0.2.0"
 NODE_USER_AGENT :: "/Forseti:" + NODE_VERSION + "/"
 
+// On the eCash network the user agent leads with "eCash": eCash tooling — the
+// CUSF enforcer among them — recognises an eCash node by a user agent that
+// starts with "/eCash". Every other network uses the plain Forseti agent.
+ECASH_NODE_USER_AGENT :: "/eCash Forseti:" + NODE_VERSION + "/"
+
+user_agent :: proc(ecash: bool) -> string {
+	return ecash ? ECASH_NODE_USER_AGENT : NODE_USER_AGENT
+}
+
 MAX_BLOCK_WEIGHT    :: 4_000_000
 MAX_BLOCK_SIZE      :: 1_000_000 // legacy pre-SegWit limit
 BLOCK_HEADER_SIZE   :: 80

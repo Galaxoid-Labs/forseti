@@ -824,3 +824,66 @@ test_flat_file_sync_and_offsets :: proc(t: ^testing.T) {
 	flat_file_close(&mgr2)
 	mgr = {}
 }
+
+// utxo_db_scan_set reproduces Core's hash_serialized_3: double-SHA256 over
+// every coin ordered by txid bytes, then output index NUMERICALLY (the key's
+// little-endian vout bytes would put 256 before 1), each coin serialized as
+// outpoint || height*2+coinbase || amount || script.
+@(test)
+test_utxo_set_hash_matches_reference_serialization :: proc(t: ^testing.T) {
+	dir := make_test_dir("utxo_set_hash")
+	defer remove_test_dir(dir)
+	store, serr := ldb_open(dir)
+	testing.expect_value(t, serr, Storage_Error.None)
+	defer ldb_close(&store)
+	db := utxo_db_init(&store)
+	defer utxo_db_close(&db)
+
+	txid_a, txid_b: wire.Hash256
+	txid_a[0] = 0x01
+	txid_b[0] = 0x02
+	Entry :: struct {
+		op:   wire.Outpoint,
+		coin: UTXO_Coin,
+	}
+	// Inserted out of order on purpose.
+	entries := []Entry{
+		{{txid_b, 0}, {height = 7, is_coinbase = false, amount = 5_000, script = []byte{0x51}}},
+		{{txid_a, 256}, {height = 3, is_coinbase = true, amount = 1_234, script = []byte{0x6a, 0x01, 0xff}}},
+		{{txid_a, 1}, {height = 3, is_coinbase = true, amount = 99, script = []byte{}}},
+	}
+	for e in entries {
+		testing.expect_value(t, utxo_db_put(&db, e.op, e.coin), Storage_Error.None)
+	}
+
+	// Reference serialization, written out by hand in the required order.
+	expected_order := []int{2, 1, 0} // (a,1) (a,256) (b,0)
+	ref := make([dynamic]byte, 0, 256, context.temp_allocator)
+	for idx in expected_order {
+		e := entries[idx]
+		append(&ref, ..e.op.hash[:])
+		append(&ref, byte(e.op.index), byte(e.op.index >> 8), byte(e.op.index >> 16), byte(e.op.index >> 24))
+		code := u32(e.coin.height) << 1 | (e.coin.is_coinbase ? 1 : 0)
+		append(&ref, byte(code), byte(code >> 8), byte(code >> 16), byte(code >> 24))
+		amt := u64(e.coin.amount)
+		for i in 0 ..< 8 {
+			append(&ref, byte(amt >> (uint(i) * 8)))
+		}
+		append(&ref, byte(len(e.coin.script)))
+		append(&ref, ..e.coin.script)
+	}
+	want := crypto.sha256d(ref[:])
+
+	stats := utxo_db_scan_set(&db, true)
+	testing.expect_value(t, stats.txouts, u64(3))
+	testing.expect_value(t, stats.transactions, u64(2))
+	testing.expect_value(t, stats.total_amount, i64(5_000 + 1_234 + 99))
+	testing.expect_value(t, stats.bogosize, u64(3 * 50 + 1 + 3 + 0))
+	testing.expect_value(t, stats.hash, ([32]byte)(want))
+
+	// Without the hash the counts are the same and the hash stays zero.
+	plain := utxo_db_scan_set(&db, false)
+	testing.expect_value(t, plain.transactions, u64(2))
+	testing.expect_value(t, plain.txouts, u64(3))
+	testing.expect_value(t, plain.hash, ([32]byte){})
+}

@@ -434,9 +434,17 @@ _handle_body :: proc(srv: ^RPC_Server, body: []byte) -> []byte {
 // has to be turned into response text before the lock is released — otherwise
 // the P2P thread can free that memory between dispatch and serialization.
 _dispatch_formatted :: proc(srv: ^RPC_Server, req: RPC_Request) -> []byte {
-	if !_runs_without_node_lock(req.method) {
+	// NOTE: the unlock must be deferred at PROCEDURE scope. A `defer` written
+	// inside the `if` block runs when that block ends — which released the
+	// lock before the handler ran, so no RPC was ever actually serialized
+	// against the P2P thread (found 2026-12-30: an invalidateblock raced the
+	// sync's block connects and corrupted the UTXO set).
+	locked := !_runs_without_node_lock(req.method)
+	if locked {
 		chain.node_lock()
-		defer chain.node_unlock()
+	}
+	defer if locked {
+		chain.node_unlock()
 	}
 	resp := _dispatch_method(srv, req)
 	return _format_response(resp, context.temp_allocator, req.v2)
@@ -702,14 +710,38 @@ _runs_without_node_lock :: proc(method: string) -> bool {
 }
 
 _dispatch :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
-	if !_runs_without_node_lock(req.method) {
+	// NOTE: the unlock must be deferred at PROCEDURE scope. A `defer` written
+	// inside the `if` block runs when that block ends — which released the
+	// lock before the handler ran, so no RPC was ever actually serialized
+	// against the P2P thread (found 2026-12-30: an invalidateblock raced the
+	// sync's block connects and corrupted the UTXO set).
+	locked := !_runs_without_node_lock(req.method)
+	if locked {
 		chain.node_lock()
-		defer chain.node_unlock()
+	}
+	defer if locked {
+		chain.node_unlock()
 	}
 	return _dispatch_method(srv, req)
 }
 
+// Test hook: when set, a dispatched handler announces itself and waits for a
+// lock probe on another thread (see test_rpc_handler_holds_node_lock).
+_test_lock_probe: ^_Lock_Probe
+
+_Lock_Probe :: struct {
+	inside:   bool,
+	acquired: bool,
+	done:     bool,
+}
+
 _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
+	if p := _test_lock_probe; p != nil {
+		sync.atomic_store(&p.inside, true)
+		for !sync.atomic_load(&p.done) {
+			time.sleep(time.Millisecond)
+		}
+	}
 	// Read the warmup flag FIRST, then refresh the late-wired pointers. Ordering
 	// is load-bearing: the node thread stores mp then cm (set_mempool/set_cm) and
 	// LAST clears warmup (set_ready). With seq_cst atomics, observing warmup==false

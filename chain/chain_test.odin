@@ -2841,3 +2841,124 @@ test_invalidate_and_reconsider_block :: proc(t: ^testing.T) {
 		testing.expect(t, .Failed not_in e.status && .Valid_Chain in e.status, "marks removed, back on the chain")
 	}
 }
+
+// Rolling the chain back must leave the UTXO DATABASE exactly as it was at
+// that height — including when the blocks being undone were already flushed
+// and evicted from the cache.
+@(test)
+test_invalidate_leaves_no_ghost_coins :: proc(t: ^testing.T) {
+	dir := make_test_dir("ghost_coins")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	hashes: [30]Hash256
+	prev_hash := HASH_ZERO
+	at_six: storage.UTXO_Set_Stats
+	for i in 0 ..< 30 {
+		block := make_chain_block(i, prev_hash, &params)
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&block.header)
+		hashes[i] = prev_hash
+		if i == 6 {
+			testing.expect(t, flush_chainstate(&cs), "flush at 6")
+			at_six = storage.utxo_db_scan_set(cs.coins.db, true)
+		}
+		if i == 20 {
+			testing.expect(t, flush_chainstate(&cs), "flush at 20") // 7..20 on disk, 21..29 cache-only
+		}
+	}
+
+	testing.expect_value(t, invalidate_block(&cs, cs.block_index.entries[hashes[7]]), Chain_Error.None)
+	_, tip_height := chain_tip(&cs)
+	testing.expect_value(t, tip_height, 6)
+	after := storage.utxo_db_scan_set(cs.coins.db, true)
+	testing.expect_value(t, after.txouts, at_six.txouts)
+	testing.expect_value(t, after.total_amount, at_six.total_amount)
+	testing.expect_value(t, after.hash, at_six.hash)
+}
+
+// Undoing a block that creates a coin and spends it again (tx2 spends tx1's
+// output, both in the block) must not leave that coin behind. disconnect_block
+// used to remove the block's outputs first and restore its spent inputs
+// second, so the in-block coin was restored after its removal had already
+// been attempted — a ghost UTXO (found on signet: 10,812 of them after a
+// 3,712-block rollback, 280,032 BTC that never existed at that height).
+@(test)
+test_disconnect_block_with_in_block_spend :: proc(t: ^testing.T) {
+	dir := make_test_dir("in_block_spend")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	params.assumevalid_height = 400 // UTXO bookkeeping only: skip scripts (dummy sigs)
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	prev_hash := HASH_ZERO
+	cb0_txid: Hash256
+	for i in 0 ..< 101 {
+		block := make_chain_block(i, prev_hash, &params)
+		if i == 0 {
+			cb0_txid = wire.tx_id(&block.txs[0])
+		}
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&block.header)
+	}
+	testing.expect(t, flush_chainstate(&cs), "flush at 100")
+	before := storage.utxo_db_scan_set(cs.coins.db, true)
+	stat_count_before := cs.coins.stat_count
+	stat_amount_before := cs.coins.stat_amount
+
+	// Block 101: coinbase, tx1 (spends block 0's coinbase), tx2 (spends tx1).
+	spend :: proc(prev: wire.Outpoint, value: i64) -> wire.Tx {
+		ins := make([]wire.Tx_In, 1, context.temp_allocator)
+		ins[0] = wire.Tx_In{previous_output = prev, script_sig = make([]byte, 0, context.temp_allocator), sequence = 0xffffffff}
+		outs := make([]wire.Tx_Out, 1, context.temp_allocator)
+		spk := make([]byte, 1, context.temp_allocator)
+		spk[0] = 0x51 // OP_TRUE
+		outs[0] = wire.Tx_Out{value = value, script_pubkey = spk}
+		return wire.Tx{version = 1, inputs = ins, outputs = outs, locktime = 0}
+	}
+	subsidy := consensus.get_block_subsidy(0, &params)
+	tx1 := spend(wire.Outpoint{hash = cb0_txid, index = 0}, subsidy)
+	tx2 := spend(wire.Outpoint{hash = wire.tx_id(&tx1), index = 0}, subsidy)
+	txs := make([]wire.Tx, 3, context.temp_allocator)
+	txs[0] = consensus.make_coinbase(101, value = consensus.get_block_subsidy(101, &params))
+	txs[1] = tx1
+	txs[2] = tx2
+	ids := make([]crypto.Hash256, 3, context.temp_allocator)
+	for i in 0 ..< 3 {
+		ids[i] = wire.tx_id(&txs[i])
+	}
+	block := wire.Block {
+		header = wire.Block_Header {
+			version     = 0x20000000,
+			prev_hash   = prev_hash,
+			merkle_root = crypto.merkle_root(ids),
+			timestamp   = u32(1231006505 + 101),
+			bits        = params.pow_limit_bits,
+		},
+		txs = txs,
+	}
+	consensus.mine_block(&block, &params)
+	testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+	testing.expect(t, flush_chainstate(&cs), "flush at 101")
+
+	entry := cs.block_index.entries[wire.block_header_hash(&block.header)]
+	testing.expect_value(t, invalidate_block(&cs, entry), Chain_Error.None)
+	after := storage.utxo_db_scan_set(cs.coins.db, true)
+	testing.expect_value(t, after.txouts, before.txouts)
+	testing.expect_value(t, after.total_amount, before.total_amount)
+	testing.expect_value(t, after.hash, before.hash)
+	// The rolling statistics must agree too.
+	testing.expect_value(t, cs.coins.stat_count, stat_count_before)
+	testing.expect_value(t, cs.coins.stat_amount, stat_amount_before)
+	_, tx1_out_exists := coins_cache_get(&cs.coins, wire.Outpoint{hash = wire.tx_id(&tx1), index = 0})
+	testing.expect(t, !tx1_out_exists, "the in-block coin is gone")
+}

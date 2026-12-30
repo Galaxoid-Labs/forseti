@@ -616,56 +616,60 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 // --- gettxoutsetinfo ---
 
 _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	tip_hash, height := chain.chain_tip(srv.chain)
+	// gettxoutsetinfo ( hash_type hash_or_height use_index ), like Core:
+	// hash_type defaults to "hash_serialized_3", which reads the whole UTXO
+	// set; "none" skips the hash. There is no coinstatsindex, so "muhash" and
+	// a historical hash_or_height are refused.
+	hash_type := "hash_serialized_3"
+	if ht, ht_ok := _get_string_param(params, 0); ht_ok {
+		hash_type = ht
+	}
+	switch hash_type {
+	case "hash_serialized_3", "none":
+	case "muhash":
+		return _make_error(.Invalid_Params, "muhash is not supported (no coinstatsindex)", srv._current_id)
+	case:
+		return _make_error(.Invalid_Params, fmt.tprintf("'%s' is not a valid hash_type", hash_type), srv._current_id)
+	}
+	if v, given := _get_param(params, 1); given {
+		if _, is_null := v.(json.Null); !is_null && v != nil {
+			return _make_error(.Invalid_Params, "Querying specific block heights requires coinstatsindex", srv._current_id)
+		}
+	}
+	want_hash := hash_type == "hash_serialized_3"
 
-	// Fast path: rolling stats maintained by the coins cache (datadirs
-	// synced since rolling stats shipped). Falls through to the legacy
-	// full scan on older datadirs.
-	if srv.chain.coins.stats_valid {
+	// Fast path ("none" only): rolling stats maintained by the coins cache.
+	// Instant, but cannot say how many transactions the outputs belong to.
+	if !want_hash && srv.chain.coins.stats_valid {
+		tip_hash, height := chain.chain_tip(srv.chain)
 		obj := make(json.Object, 8, context.temp_allocator)
 		obj["height"] = json.Value(json.Integer(height))
 		obj["bestblock"] = json.Value(json.String(_hash_to_hex(tip_hash)))
 		obj["txouts"] = json.Value(json.Integer(srv.chain.coins.stat_count))
 		obj["total_amount"] = json.Value(json.Float(_satoshi_to_btc(srv.chain.coins.stat_amount)))
 		obj["disk_size"] = json.Value(json.Integer(srv.chain.coins.stat_count * 100))
-		obj["hash_serialized_2"] = json.Value(json.String(""))
 		return _make_result(json.Value(obj), srv._current_id)
 	}
 
-	// Scan UTXO database for flushed stats
-	db_count, db_amount := storage.utxo_db_scan_stats(srv.chain.coins.db)
-
-	// Also count cache entries not yet flushed to LevelDB
-	cache_count: u32 = 0
-	cache_amount: i64 = 0
-	for _, ce in srv.chain.coins.cache {
-		// Skip spent sentinels (Dirty + zeroed coin + not Fresh)
-		is_sentinel := ce.coin.amount == 0 && ce.coin.height == 0 &&
-		               !ce.coin.is_coinbase && len(ce.coin.script) == 0 &&
-		               .Dirty in ce.flags && .Fresh not_in ce.flags
-		if is_sentinel { continue }
-
-		if .Fresh in ce.flags {
-			// Fresh = only in cache, not yet in DB
-			cache_count += 1
-			cache_amount += ce.coin.amount
-		}
+	// Full scan. Flush first (Core does too) so the database alone is the
+	// UTXO set at the tip.
+	if !chain.flush_chainstate(srv.chain) {
+		return _make_error(.Internal_Error, "Unable to flush the chainstate to disk", srv._current_id)
 	}
+	tip_hash, height := chain.chain_tip(srv.chain)
+	stats := storage.utxo_db_scan_set(srv.chain.coins.db, want_hash)
 
-	total_count := i64(db_count) + i64(cache_count)
-	total_amount := db_amount + cache_amount
-
-	// Estimate disk size
-	disk_size := i64(db_count) * 100
-
-	obj := make(json.Object, 8, context.temp_allocator)
+	obj := make(json.Object, 10, context.temp_allocator)
 	obj["height"] = json.Value(json.Integer(height))
 	obj["bestblock"] = json.Value(json.String(_hash_to_hex(tip_hash)))
-	obj["txouts"] = json.Value(json.Integer(total_count))
-	obj["total_amount"] = json.Value(json.Float(_satoshi_to_btc(total_amount)))
-	obj["disk_size"] = json.Value(json.Integer(disk_size))
-	obj["hash_serialized_2"] = json.Value(json.String(""))
-
+	obj["txouts"] = json.Value(json.Integer(i64(stats.txouts)))
+	obj["bogosize"] = json.Value(json.Integer(i64(stats.bogosize)))
+	if want_hash {
+		obj["hash_serialized_3"] = json.Value(json.String(_hash_to_hex(Hash256(stats.hash))))
+	}
+	obj["transactions"] = json.Value(json.Integer(i64(stats.transactions)))
+	obj["disk_size"] = json.Value(json.Integer(i64(stats.txouts) * 100))
+	obj["total_amount"] = json.Value(json.Float(_satoshi_to_btc(stats.total_amount)))
 	return _make_result(json.Value(obj), srv._current_id)
 }
 
@@ -1384,7 +1388,9 @@ CORE_COMPAT_VERSION :: 300000
 _handle_getnetworkinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	obj := make(json.Object, 12, context.temp_allocator)
 	obj["version"] = json.Value(json.Integer(CORE_COMPAT_VERSION))
-	obj["subversion"] = json.Value(json.String(wire.NODE_USER_AGENT))
+	// eCash network only: the user agent leads with "eCash" so eCash tooling
+	// recognises the node.
+	obj["subversion"] = json.Value(json.String(wire.user_agent(srv.params != nil && srv.params.ecash_rules)))
 	obj["protocolversion"] = json.Value(json.Integer(i64(wire.PROTOCOL_VERSION)))
 
 	local_services := u64(p2p.LOCAL_SERVICES)

@@ -193,17 +193,19 @@ _descends_from :: proc(e: ^Block_Index_Entry, anc: ^Block_Index_Entry) -> bool {
 	return e.height >= anc.height && block_index_get_ancestor(e, anc.height) == anc
 }
 
-// Make the durable tip match the active chain after blocks were disconnected
-// outside the normal sync flow.
-_flush_after_manual_reorg :: proc(cs: ^Chain_State) {
+// Write the whole coins cache to disk now, so the database alone describes
+// the UTXO set at the current tip (after a manual chain change; before a
+// full UTXO-set scan). Returns false if the write failed.
+flush_chainstate :: proc(cs: ^Chain_State) -> bool {
 	coins_cache_flush_join(&cs.coins)
 	tip_hash, tip_height := chain_tip(cs)
 	dc_blob := dc_flush_blob(cs, context.temp_allocator)
 	if ferr := coins_cache_flush(&cs.coins, tip_hash, tip_height, dc_blob); ferr != .None {
-		log.errorf("Flush after manual chain change failed at height %d: %v", tip_height, ferr)
-		return
+		log.errorf("Chainstate flush failed at height %d: %v", tip_height, ferr)
+		return false
 	}
 	cs.last_flush_height = tip_height
+	return true
 }
 
 // invalidateblock: permanently mark a block (and everything built on it)
@@ -265,7 +267,7 @@ invalidate_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_
 		}
 	}
 	if on_active {
-		_flush_after_manual_reorg(cs)
+		flush_chainstate(cs)
 	}
 	return .None
 }
