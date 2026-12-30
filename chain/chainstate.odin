@@ -52,6 +52,7 @@ Chain_State :: struct {
 	filter_index_synced: bool, // filter index is contiguous from genesis to the tip — safe to serve (BIP157)
 	// Transaction index (--txindex; nil when disabled, prune-incompatible)
 	tx_index: ^storage.Tx_Index_DB,
+	coin_stats: ^Coin_Stats_Index, // --coinstatsindex (nil = off)
 	// Address (scripthash) index (--index-addresses; nil when disabled, prune-incompatible)
 	addr_index: ^storage.Addr_Index_DB,
 	// Esplora REST server status (set once at startup by main; read by the status
@@ -447,6 +448,10 @@ chain_state_destroy :: proc(cs: ^Chain_State) {
 		storage.filter_db_close(cs.filter_db)
 		free(cs.filter_db)
 		cs.filter_db = nil
+	}
+	if cs.coin_stats != nil {
+		coin_stats_index_close(cs.coin_stats)
+		cs.coin_stats = nil
 	}
 	if cs.tx_index != nil {
 		storage.tx_index_db_close(cs.tx_index)
@@ -868,6 +873,11 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		_tx_index_connect(cs, entry, txids)
 	}
 
+	// 9b'. Coin statistics index (if enabled).
+	if cs.coin_stats != nil {
+		_coin_stats_connect(cs, block, entry, txids, undo_coins[:])
+	}
+
 	// 9c. Address (scripthash) index (if enabled). undo_coins is the block's
 	// spent-coin list in the same order the undo file persists.
 	if cs.addr_index != nil {
@@ -1011,6 +1021,11 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 	// 4c. Unwind the transaction index (if enabled).
 	if cs.tx_index != nil {
 		_tx_index_disconnect(cs, block, entry)
+	}
+
+	// 4c'. Unwind the coin statistics index (if enabled).
+	if cs.coin_stats != nil {
+		_coin_stats_disconnect(cs, block, entry, undo.spent_coins)
 	}
 
 	// 4d. Unwind the address index (if enabled).

@@ -179,6 +179,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--v2transport=<0\|1>` | BIP 324 v2 encrypted P2P transport (automatic v1 fallback) | `1` |
 | `--blockfilterindex=<0\|1>` | Build and serve BIP 157/158 compact block filters for light wallets. Can be enabled on an existing unpruned datadir: the index is built at startup (signet: ~5 min, ~410 MB) | `0` |
 | `--txindex=<0\|1>` | Full transaction index (historical `getrawtransaction`); incompatible with `--prune`; catch-up runs at startup when enabled on an existing datadir | `0` |
+| `--coinstatsindex=<0\|1>` | Coin statistics index (Core's `-coinstatsindex`): `gettxoutsetinfo` with `muhash`/`none` for any height, and instantly at the tip. Own LevelDB at `<datadir>/coinstatsindex/`; built at startup from the block files when enabled on an existing datadir (needs the blocks — enable it before pruning removes them); also settable as `coinstatsindex=1` in `forseti.conf` | `0` |
 | `--index-addresses=<0\|1>` | Scripthash (address) index for the built-in wallet backend, built during sync; incompatible with `--prune`. Catch-up runs at startup if enabled on an existing datadir | `0` |
 | `--esplora=<1\|addr:port>` | Serve the built-in [Esplora REST API](integrations.md#built-in-esplora-rest-api-recommended-no-sidecar) for BDK/wallet clients. `1` = `127.0.0.1:3000`, or an `addr:port`. Requires `--index-addresses` | off |
 | `--peerbloomfilters=<0\|1>` | Enable BIP 37 bloom filters + BIP 35 mempool message | `0` |

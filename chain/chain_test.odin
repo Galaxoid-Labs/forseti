@@ -2962,3 +2962,148 @@ test_disconnect_block_with_in_block_spend :: proc(t: ^testing.T) {
 	_, tx1_out_exists := coins_cache_get(&cs.coins, wire.Outpoint{hash = wire.tx_id(&tx1), index = 0})
 	testing.expect(t, !tx1_out_exists, "the in-block coin is gone")
 }
+
+// The coin statistics index against the UTXO database: after every step the
+// index's MuHash and totals must describe the same set a full scan finds.
+// (In this test chain block 0 is connected like any block, so its coinbase is
+// in the database; the index follows Core and counts genesis as unspendable —
+// the comparison adds that one coin back.)
+@(test)
+test_coin_stats_index_matches_utxo_set :: proc(t: ^testing.T) {
+	dir := make_test_dir("coinstats")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	params.assumevalid_height = 400
+	cs: Chain_State
+	testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	ix, ix_ok := coin_stats_index_open(dir)
+	testing.expect(t, ix_ok, "index opens")
+	cs.coin_stats = ix
+	testing.expect(t, coin_stats_index_catchup(&cs), "empty catch-up")
+
+	subsidy := consensus.get_block_subsidy(0, &params)
+	prev_hash := HASH_ZERO
+	// Block 0's coinbase output, copied: catch-up frees the temp allocator.
+	Genesis_Coin :: struct {
+		txid:   Hash256,
+		value:  i64,
+		script: [dynamic]byte,
+	}
+	cb0: Genesis_Coin
+	defer delete(cb0.script)
+	cb1_txid: Hash256
+	for i in 0 ..< 101 {
+		block := make_chain_block(i, prev_hash, &params)
+		if i == 0 {
+			cb0.txid = wire.tx_id(&block.txs[0])
+			cb0.value = block.txs[0].outputs[0].value
+			append(&cb0.script, ..block.txs[0].outputs[0].script_pubkey)
+		}
+		if i == 1 { cb1_txid = wire.tx_id(&block.txs[0]) }
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&block.header)
+	}
+
+	// index == scan, once block 0's coinbase is added to the index's set.
+	check :: proc(t: ^testing.T, cs: ^Chain_State, cb0: ^Genesis_Coin, what: string) {
+		testing.expect(t, flush_chainstate(cs), "flush")
+		scan := storage.utxo_db_scan_set(cs.coins.db, false, true)
+		ix := cs.coin_stats
+		testing.expectf(t, coin_stats_index_synced(cs), "%s: index synced", what)
+		mu := ix.mu
+		buf := make([dynamic]byte, 0, 128, context.temp_allocator)
+		crypto.muhash_insert(&mu, _coin_bytes(&buf, wire.Outpoint{hash = cb0.txid, index = 0}, 0, true, cb0.value, cb0.script[:]))
+		testing.expectf(t, crypto.muhash_finalize(&mu) == scan.muhash, "%s: muhash matches the scan", what)
+		testing.expectf(t, ix.cur.txouts + 1 == scan.txouts, "%s: txouts %d vs scan %d", what, ix.cur.txouts, scan.txouts)
+		testing.expectf(t, ix.cur.total_amount + cb0.value == scan.total_amount, "%s: total_amount", what)
+		testing.expectf(t, ix.cur.bogosize + u64(50 + len(cb0.script)) == scan.bogosize, "%s: bogosize", what)
+		// Every satoshi of subsidy is either in the set or accounted unspendable.
+		r := ix.cur
+		unspendable := r.unspendables_genesis + r.unspendables_bip30 + r.unspendables_scripts + r.unspendables_unclaimed
+		testing.expectf(t, r.total_amount + unspendable == r.total_subsidy, "%s: amount + unspendable == subsidy", what)
+	}
+	check(t, &cs, &cb0, "height 100")
+	at_100 := ix.cur
+	testing.expect_value(t, ix.best_height, 100)
+	testing.expect_value(t, at_100.unspendables_genesis, subsidy)
+
+	// Block 101: tx1 spends block 1's coinbase; tx2 spends tx1 (in-block
+	// spend), burns 600 in an OP_RETURN and pays a 400 fee the coinbase does
+	// not claim.
+	mk :: proc(prev: wire.Outpoint, values: []i64, scripts: [][]byte) -> wire.Tx {
+		ins := make([]wire.Tx_In, 1, context.temp_allocator)
+		ins[0] = wire.Tx_In{previous_output = prev, script_sig = make([]byte, 0, context.temp_allocator), sequence = 0xffffffff}
+		outs := make([]wire.Tx_Out, len(values), context.temp_allocator)
+		for v, i in values {
+			outs[i] = wire.Tx_Out{value = v, script_pubkey = scripts[i]}
+		}
+		return wire.Tx{version = 1, inputs = ins, outputs = outs, locktime = 0}
+	}
+	op_true := []byte{0x51}
+	op_return := []byte{0x6a}
+	tx1 := mk(wire.Outpoint{hash = cb1_txid, index = 0}, {subsidy}, {op_true})
+	tx2 := mk(wire.Outpoint{hash = wire.tx_id(&tx1), index = 0}, {subsidy - 1000, 600}, {op_true, op_return})
+	txs := make([]wire.Tx, 3, context.temp_allocator)
+	txs[0] = consensus.make_coinbase(101, value = consensus.get_block_subsidy(101, &params))
+	txs[1] = tx1
+	txs[2] = tx2
+	ids := make([]crypto.Hash256, 3, context.temp_allocator)
+	for i in 0 ..< 3 {
+		ids[i] = wire.tx_id(&txs[i])
+	}
+	block := wire.Block {
+		header = wire.Block_Header {
+			version     = 0x20000000,
+			prev_hash   = prev_hash,
+			merkle_root = crypto.merkle_root(ids),
+			timestamp   = u32(1231006505 + 101),
+			bits        = params.pow_limit_bits,
+		},
+		txs = txs,
+	}
+	consensus.mine_block(&block, &params)
+	testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+	block_hash := wire.block_header_hash(&block.header) // `block` itself is temp memory
+	check(t, &cs, &cb0, "height 101")
+	at_101 := ix.cur
+	testing.expect_value(t, at_101.unspendables_scripts - at_100.unspendables_scripts, i64(600))
+	testing.expect_value(t, at_101.unspendables_unclaimed - at_100.unspendables_unclaimed, i64(400))
+	testing.expect_value(t, at_101.prevout_spent - at_100.prevout_spent, u128(2 * subsidy))
+	testing.expect_value(t, at_101.new_outputs_ex_coinbase - at_100.new_outputs_ex_coinbase, u128(2 * subsidy - 1000))
+	testing.expect_value(t, at_101.txouts, at_100.txouts + 1) // +coinbase +tx2 -cb1 (tx1's output came and went)
+
+	// Historical lookup, and a restart that finds the index already current.
+	rec, found := coin_stats_index_lookup(&cs, cs.active_chain[100], 100)
+	testing.expect(t, found && rec == at_100, "record for height 100")
+	testing.expect(t, coin_stats_index_catchup(&cs), "catch-up with nothing to do")
+	testing.expect(t, ix.cur == at_101 && ix.best_height == 101, "state reloaded from disk")
+
+	// Rebuilding from the block files gives the same records as the hooks did.
+	testing.expect_value(t, storage.coin_stats_db_reset(&ix.db), storage.Storage_Error.None)
+	testing.expect(t, coin_stats_index_catchup(&cs), "rebuild from block files")
+	testing.expect(t, ix.cur == at_101, "rebuilt record equals the incremental one")
+	rec, found = coin_stats_index_lookup(&cs, cs.active_chain[100], 100)
+	testing.expect(t, found && rec == at_100, "rebuilt record for height 100")
+
+	// Disconnect: back to exactly the height-100 state; the block's record
+	// stays reachable by hash.
+	entry := cs.block_index.entries[block_hash]
+	testing.expect_value(t, invalidate_block(&cs, entry), Chain_Error.None)
+	testing.expect(t, ix.cur == at_100 && ix.best_height == 100, "reverted to height 100")
+	check(t, &cs, &cb0, "after disconnect")
+	rec, found = coin_stats_index_lookup(&cs, entry.hash, 101)
+	testing.expect(t, found && rec == at_101, "reorged-out block still answers by hash")
+
+	// The chain moved while the index was off: catch-up rewinds it.
+	testing.expect_value(t, reconsider_block(&cs, entry), Chain_Error.None)
+	testing.expect(t, ix.cur == at_101, "reconnected")
+	cs.coin_stats = nil
+	testing.expect_value(t, invalidate_block(&cs, entry), Chain_Error.None)
+	cs.coin_stats = ix
+	testing.expect(t, coin_stats_index_catchup(&cs), "catch-up rewinds")
+	testing.expect(t, ix.cur == at_100 && ix.best_height == 100, "rewound to height 100")
+	check(t, &cs, &cb0, "after rewind")
+}

@@ -2707,8 +2707,7 @@ test_named_params_to_positional :: proc(t: ^testing.T) {
 
 // gettxoutsetinfo follows Core: the default computes hash_serialized_3 and
 // the transaction count from a full scan; "muhash" computes MuHash3072;
-// "none" skips the hash; historical queries (a coinstatsindex feature) are
-// refused.
+// "none" skips the hash; historical queries need the coinstatsindex.
 @(test)
 test_gettxoutsetinfo_core_fields :: proc(t: ^testing.T) {
 	srv, cs, mp, params, dir := _make_test_rpc_server(t, "txoutset", 12)
@@ -2817,4 +2816,73 @@ test_rpc_handler_holds_node_lock :: proc(t: ^testing.T) {
 	// And the lock is released afterwards.
 	testing.expect(t, chain.node_try_lock(), "lock free after the RPC")
 	chain.node_unlock()
+}
+
+// gettxoutsetinfo with --coinstatsindex: answered from the index for muhash
+// and none, for the tip and for any earlier block, with Core's extra fields.
+@(test)
+test_gettxoutsetinfo_with_coinstatsindex :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "txoutset_ix", 12)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	// Without the index a height is refused.
+	no_ix := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash")), json.Value(json.Integer(5))))
+	_, no_ix_err := no_ix.error.?
+	testing.expect(t, no_ix_err, "height needs the index")
+
+	ix, ix_ok := chain.coin_stats_index_open(dir)
+	testing.expect(t, ix_ok, "index opens")
+	cs.coin_stats = ix
+	testing.expect(t, chain.coin_stats_index_catchup(cs), "index built from the block files")
+
+	info := _handle_getindexinfo(srv, _make_params()).result.(json.Object)["coinstatsindex"].(json.Object)
+	testing.expect_value(t, info["synced"].(json.Boolean), json.Boolean(true))
+	testing.expect_value(t, info["best_block_height"].(json.Integer), json.Integer(11))
+
+	tip := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash")))).result.(json.Object)
+	testing.expect_value(t, tip["height"].(json.Integer), json.Integer(11))
+	// Genesis is unspendable in the index: 11 coinbases, not the database's 12.
+	testing.expect_value(t, tip["txouts"].(json.Integer), json.Integer(11))
+	_, has_tx := tip["transactions"]
+	testing.expect(t, !has_tx, "no transaction count from the index (Core)")
+	_, has_unsp := tip["total_unspendable_amount"]
+	testing.expect(t, has_unsp, "total_unspendable_amount present")
+	bi := tip["block_info"].(json.Object)
+	testing.expect_value(t, bi["coinbase"].(json.Float), json.Float(50))
+	testing.expect_value(t, bi["prevout_spent"].(json.Float), json.Float(0))
+	_, has_uns := bi["unspendables"].(json.Object)["unclaimed_rewards"]
+	testing.expect(t, has_uns, "unspendables breakdown present")
+	tip_mu := tip["muhash"].(json.String)
+
+	// By height and by hash; a different height has a different set.
+	at5 := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash")), json.Value(json.Integer(5)))).result.(json.Object)
+	testing.expect_value(t, at5["height"].(json.Integer), json.Integer(5))
+	testing.expect_value(t, at5["txouts"].(json.Integer), json.Integer(5))
+	testing.expect(t, at5["muhash"].(json.String) != tip_mu, "muhash differs by height")
+	by_hash := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash")), json.Value(at5["bestblock"].(json.String)))).result.(json.Object)
+	testing.expect_value(t, by_hash["muhash"].(json.String), at5["muhash"].(json.String))
+	g := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("none")), json.Value(json.Integer(0)))).result.(json.Object)
+	testing.expect_value(t, g["txouts"].(json.Integer), json.Integer(0))
+	testing.expect_value(t, g["block_info"].(json.Object)["unspendables"].(json.Object)["genesis_block"].(json.Float), json.Float(50))
+
+	// use_index=false scans instead (and then sees the database's 12 coins).
+	scan := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash")), json.Value(json.Null(nil)), json.Value(json.Boolean(false)))).result.(json.Object)
+	testing.expect_value(t, scan["txouts"].(json.Integer), json.Integer(12))
+	_, scan_has_tx := scan["transactions"]
+	testing.expect(t, scan_has_tx, "scan path reports transactions")
+
+	// Refusals, as in Core.
+	for bad in ([][]json.Value {
+		{json.Value(json.String("hash_serialized_3")), json.Value(json.Integer(5))},
+		{json.Value(json.String("muhash")), json.Value(json.Integer(5)), json.Value(json.Boolean(false))},
+		{json.Value(json.String("muhash")), json.Value(json.Integer(99))},
+		{json.Value(json.String("muhash")), json.Value(json.Integer(-1))},
+	}) {
+		arr := make(json.Array, len(bad), context.temp_allocator)
+		copy(arr[:], bad)
+		r := _handle_gettxoutsetinfo(srv, json.Value(arr))
+		_, e := r.error.?
+		testing.expect(t, e, "refused")
+	}
 }

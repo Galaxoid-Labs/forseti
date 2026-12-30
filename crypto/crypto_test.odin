@@ -2,7 +2,9 @@ package btccrypto
 
 import "core:c"
 import "core:encoding/hex"
+import "core:log"
 import "core:testing"
+import "core:time"
 
 // Helper: decode hex string to byte slice (temp allocated).
 hex_decode :: proc(s: string) -> []u8 {
@@ -816,4 +818,75 @@ test_muhash_core_vectors :: proc(t: ^testing.T) {
 	over.numerator = num3072_from_bytes(all_ones[:])
 	over_hash := muhash_finalize(&over)
 	testing.expect_value(t, string(hex.encode(over_hash[:], context.temp_allocator)), "3a31e6903aff0de9f62f9a9f7f8b861de76ce2cda09822b90014319ae5dc2271")
+}
+
+// Modular inverse by Fermat, a^(p-2): slow and obviously right — the oracle
+// for the safegcd port.
+_num3072_inverse_fermat :: proc(a: ^Num3072) -> Num3072 {
+	// p - 2 = 2^3072 - PRIME_DIFF - 2: every limb all-ones except the lowest.
+	exp: Num3072
+	for i in 0 ..< MUHASH_LIMBS {
+		exp[i] = max(u64)
+	}
+	exp[0] = max(u64) - MUHASH_PRIME_DIFF - 1
+
+	result: Num3072
+	result[0] = 1
+	base := a^
+	for limb := MUHASH_LIMBS - 1; limb >= 0; limb -= 1 {
+		for bit := 63; bit >= 0; bit -= 1 {
+			sq := result
+			_num3072_mul(&result, &sq)
+			if (exp[limb] >> uint(bit)) & 1 == 1 {
+				_num3072_mul(&result, &base)
+			}
+		}
+	}
+	return result
+}
+
+@(test)
+test_muhash_inverse_matches_fermat :: proc(t: ^testing.T) {
+	one: Num3072
+	one[0] = 1
+	for seed in 0 ..< 24 {
+		element: [32]byte
+		element[0] = byte(seed)
+		element[7] = 0xa5
+		a := _muhash_to_num(element[:])
+		switch seed {
+		case 0: a = one
+		case 1: a = {}; a[0] = 2
+		case 2:
+			// modulus - 1
+			for i in 0 ..< MUHASH_LIMBS { a[i] = max(u64) }
+			a[0] = max(u64) - MUHASH_PRIME_DIFF
+		case 3: a = {}; a[47] = 1 << 63
+		}
+		_num3072_reduce(&a)
+		fast := _num3072_inverse(&a)
+		slow := _num3072_inverse_fermat(&a)
+		testing.expectf(t, fast == slow, "inverse mismatch for seed %d", seed)
+		prod := a
+		_num3072_mul(&prod, &fast)
+		testing.expectf(t, prod == one, "a * a^-1 != 1 for seed %d", seed)
+	}
+}
+
+@(test)
+test_muhash_finalize_speed :: proc(t: ^testing.T) {
+	m: MuHash
+	muhash_init(&m)
+	element: [32]byte
+	start := time.tick_now()
+	for i in 0 ..< 200 {
+		element[0] = byte(i)
+		muhash_insert(&m, element[:])
+		element[1] = 1
+		muhash_remove(&m, element[:])
+		_ = muhash_finalize(&m)
+	}
+	per := time.tick_since(start) / 200
+	log.infof("muhash: insert + remove + finalize = %v", per)
+	testing.expect(t, per < 5 * time.Millisecond, "finalize should not need an exponentiation")
 }

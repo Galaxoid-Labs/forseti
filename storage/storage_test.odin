@@ -903,3 +903,53 @@ test_utxo_set_hash_matches_reference_serialization :: proc(t: ^testing.T) {
 	testing.expect_value(t, plain.txouts, u64(3))
 	testing.expect_value(t, plain.hash, ([32]byte){})
 }
+
+@(test)
+test_coin_stats_db_round_trip :: proc(t: ^testing.T) {
+	dir := make_test_dir("coinstatsdb")
+	defer remove_test_dir(dir)
+	db, err := coin_stats_db_open(dir)
+	testing.expect_value(t, err, Storage_Error.None)
+	defer coin_stats_db_close(&db)
+
+	_, _, _, found := coin_stats_db_state(&db)
+	testing.expect(t, !found, "fresh index has no state")
+
+	rec := Coin_Stats_Record {
+		txouts = 7, bogosize = 511, total_amount = 123_456_789, total_subsidy = 5_000_000_000,
+		prevout_spent = u128(max(u64)) * 3, new_outputs_ex_coinbase = u128(max(u64)) + 9, coinbase = 77,
+		unspendables_genesis = 1, unspendables_bip30 = 2, unspendables_scripts = 3, unspendables_unclaimed = 4,
+	}
+	rec.muhash[0] = 0xab
+	rec.muhash[31] = 0xcd
+	enc := coin_stats_record_encode(&rec)
+	dec, dec_ok := coin_stats_record_decode(enc[:])
+	testing.expect(t, dec_ok && dec == rec, "record round-trips, 128-bit sums included")
+
+	hash_a, hash_b, parent: Hash256
+	hash_a[0] = 1
+	hash_b[0] = 2
+	parent[0] = 9
+	num: [COIN_STATS_NUMERATOR_SIZE]byte
+	num[0] = 5
+	testing.expect_value(t, coin_stats_db_put(&db, 300, hash_a, &rec, num[:]), Storage_Error.None)
+	bh, bheight, bnum, has := coin_stats_db_state(&db)
+	testing.expect(t, has && bh == hash_a && bheight == 300 && bnum == num, "state follows the put")
+
+	got, ok := coin_stats_db_lookup(&db, hash_a, 300)
+	testing.expect(t, ok && got == rec, "lookup by height")
+	_, ok = coin_stats_db_lookup(&db, hash_b, 300)
+	testing.expect(t, !ok, "another block at that height is not answered from the slot")
+
+	// Reorg: a goes out, b takes the height slot; both stay answerable.
+	testing.expect_value(t, coin_stats_db_revert(&db, hash_a, &rec, parent, 299, num[:]), Storage_Error.None)
+	bh, bheight, _, _ = coin_stats_db_state(&db)
+	testing.expect(t, bh == parent && bheight == 299, "state moved to the parent")
+	rec_b := rec
+	rec_b.txouts = 8
+	testing.expect_value(t, coin_stats_db_put(&db, 300, hash_b, &rec_b, num[:]), Storage_Error.None)
+	got, ok = coin_stats_db_lookup(&db, hash_a, 300)
+	testing.expect(t, ok && got == rec, "reorged-out block by hash")
+	got, ok = coin_stats_db_lookup(&db, hash_b, 300)
+	testing.expect(t, ok && got == rec_b, "new block by height")
+}

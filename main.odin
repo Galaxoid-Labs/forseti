@@ -122,6 +122,7 @@ CLI_Config :: struct {
 	assumevalid:        int  `args:"name=assumevalid" usage:"Skip script verification below height (0=disable; default: network-specific)."`,
 	prune_mb:           int  `args:"name=prune" usage:"Delete old block files, keep usage under target MB (min 550, 0=off)."`,
 	txindex:            bool `args:"name=txindex" usage:"Full transaction index for getrawtransaction (default: 0; incompatible with --prune)."`,
+	coinstatsindex:     bool `args:"name=coinstatsindex" usage:"Coin statistics index: gettxoutsetinfo for any height, and instantly at the tip (default: 0)."`,
 	index_addresses:    bool `args:"name=index-addresses" usage:"Scripthash (address) index for the wallet backend / Esplora server (default: 0; incompatible with --prune)."`,
 	esplora:            string `args:"name=esplora" usage:"Serve the Esplora REST API for BDK/wallet clients: 1 (127.0.0.1:3000) or addr:port (requires --index-addresses; default: off)."`,
 	block_filter_index: Filter_Index_Flag `args:"name=blockfilterindex" usage:"BIP 158 compact block filter index: 0, 1, or basic (default: 0)."`,
@@ -603,6 +604,11 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 	if "txindex" not_in cli_seen {
 		if val, found := _ini_get(&m, cfg.network, "txindex"); found {
 			cfg.txindex = val == "1" || val == "true"
+		}
+	}
+	if "coinstatsindex" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "coinstatsindex"); found {
+			cfg.coinstatsindex = val == "1" || val == "true"
 		}
 	}
 	if "index-addresses" not_in cli_seen {
@@ -1260,6 +1266,24 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 			return
 		}
 		chain.Boot_Stage = ""
+	}
+
+	// Open the coin statistics index if enabled, and bring it to the tip from
+	// the block files (so it can be switched on for an existing datadir).
+	if cfg.coinstatsindex {
+		ix, ix_ok := chain.coin_stats_index_open(cfg.data_dir)
+		if !ix_ok {
+			log.error("Failed to open the coin statistics index")
+			return
+		}
+		cs.coin_stats = ix
+		chain.Boot_Stage = "Building coin statistics index"
+		if !chain.coin_stats_index_catchup(cs) {
+			log.error("Coin statistics index could not be built (block data missing — pruned before the index was enabled?)")
+			return
+		}
+		chain.Boot_Stage = ""
+		log.info("Coin statistics index enabled (gettxoutsetinfo for any height)")
 	}
 
 	// Open the address (scripthash) index if enabled (prune-incompatible: history

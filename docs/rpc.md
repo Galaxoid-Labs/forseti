@@ -69,7 +69,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getrawmempool` | Yes | `verbose`, or `mempool_sequence` for `{txids, mempool_sequence}` |
 | `gettxout` | Yes | |
 | `gettxoutproof` | Yes | Partial merkle tree proof |
-| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` is instant on datadirs with rolling UTXO stats (no `transactions`/`bogosize` then). No historical heights (no coinstatsindex). `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
+| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` is instant on datadirs with rolling UTXO stats (no `transactions`/`bogosize` then). With `--coinstatsindex`, `"muhash"` and `"none"` are answered from the index instead (unless `use_index` is false): instantly, for the tip or any block given as `hash_or_height` (height or hash, including blocks reorged out), with Core's extra fields `total_unspendable_amount` and `block_info` (`prevout_spent`, `coinbase`, `new_outputs_ex_coinbase`, `unspendable`, `unspendables` by cause) and without `transactions`/`disk_size`. As in Core, the index counts the genesis coinbase as unspendable. Without the index a specific block is refused. `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
 | `gettxspendingprevout` | Yes | Mempool scan for the tx spending each outpoint |
 | `importmempool` | — | assumeutxo/snapshot-adjacent (not implemented) |
 | `loadtxoutset` | — | assumeutxo (not implemented) |
@@ -167,7 +167,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `deriveaddresses` | Yes | pkh/wpkh/sh(wpkh)/tr (BIP86)/multi/sortedmulti/wsh/addr; xpub + wildcard ranges |
 | `estimatesmartfee` | Yes | Confirmation-tracking estimator (Core CBlockPolicyEstimator port, 3 decay horizons, `fee_estimates.dat` persistence); falls back to the mempool floor until it has observed enough history |
 | `getdescriptorinfo` | Yes | Checksum + canonical form; watch-only (xprv/WIF rejected) |
-| `getindexinfo` | Yes | Reports block filter index + txindex |
+| `getindexinfo` | Yes | Reports block filter index, txindex and coinstatsindex |
 | `getzmqnotifications` | Yes | The configured `--zmqpub*` publishers |
 | `signmessagewithprivkey` | Yes | |
 | `validateaddress` | Yes | |

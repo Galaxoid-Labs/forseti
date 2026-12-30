@@ -618,8 +618,10 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	// gettxoutsetinfo ( hash_type hash_or_height use_index ), like Core:
 	// hash_type defaults to "hash_serialized_3", which reads the whole UTXO
-	// set; "muhash" does too (MuHash3072); "none" skips the hash. There is no
-	// coinstatsindex, so a historical hash_or_height is refused.
+	// set; "muhash" (MuHash3072) and "none" are answered from the
+	// coinstatsindex when it is enabled (--coinstatsindex) and use_index is
+	// not false — instantly, and for any block given as hash_or_height.
+	// Without the index they scan too ("none": rolling statistics if valid).
 	hash_type := "hash_serialized_3"
 	if ht, ht_ok := _get_string_param(params, 0); ht_ok {
 		hash_type = ht
@@ -629,13 +631,112 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	case:
 		return _make_error(.Invalid_Params, fmt.tprintf("'%s' is not a valid hash_type", hash_type), srv._current_id)
 	}
-	if v, given := _get_param(params, 1); given {
-		if _, is_null := v.(json.Null); !is_null && v != nil {
-			return _make_error(.Invalid_Params, "Querying specific block heights requires coinstatsindex", srv._current_id)
-		}
-	}
 	want_hash := hash_type == "hash_serialized_3"
 	want_muhash := hash_type == "muhash"
+	index_requested := _get_bool_param(params, 2, true)
+	has_index := srv.chain.coin_stats != nil
+
+	// The block asked about: the tip unless hash_or_height says otherwise.
+	target: ^chain.Block_Index_Entry
+	if v, given := _get_param(params, 1); given {
+		if _, is_null := v.(json.Null); !is_null && v != nil {
+			if !has_index {
+				return _make_error(.Invalid_Params, "Querying specific block heights requires coinstatsindex", srv._current_id)
+			}
+			if want_hash {
+				return _make_error(.Invalid_Params, "hash_serialized_3 hash type cannot be queried for a specific block", srv._current_id)
+			}
+			if !index_requested {
+				return _make_error(.Invalid_Params, "Cannot set use_index to false when querying for a specific block", srv._current_id)
+			}
+			#partial switch hv in v {
+			case json.Integer, json.Float:
+				h, _ := _get_int_param(params, 1)
+				_, tip_h := chain.chain_tip(srv.chain)
+				if h < 0 {
+					return _make_error(.Invalid_Params, fmt.tprintf("Target block height %d is negative", h), srv._current_id)
+				}
+				if int(h) > tip_h {
+					return _make_error(.Invalid_Params, fmt.tprintf("Target block height %d after current tip %d", h, tip_h), srv._current_id)
+				}
+				target = srv.chain.block_index.entries[srv.chain.active_chain[h]]
+			case json.String:
+				bh, bh_ok := _hex_to_hash(string(hv))
+				if !bh_ok {
+					return _make_error(.Invalid_Params, "hash_or_height must be a block hash or a height", srv._current_id)
+				}
+				e, found := srv.chain.block_index.entries[bh]
+				if !found {
+					return _make_error(.Block_Not_Found, "Block not found", srv._current_id)
+				}
+				target = e
+			case:
+				return _make_error(.Invalid_Params, "hash_or_height must be a block hash or a height", srv._current_id)
+			}
+		}
+	}
+
+	// Index path (Core: used for muhash/none whenever the index exists and
+	// was not declined).
+	if has_index && index_requested && !want_hash {
+		if target == nil {
+			tip_hash, tip_h := chain.chain_tip(srv.chain)
+			if tip_h < 0 {
+				return _make_error(.Internal_Error, "Unable to read UTXO set", srv._current_id)
+			}
+			target = srv.chain.block_index.entries[tip_hash]
+		}
+		ix := srv.chain.coin_stats
+		// A block reorged out of the chain can be above the indexed tip and
+		// still have a record (kept by hash), so height alone decides only
+		// for blocks on the active chain.
+		on_active := target.height < len(srv.chain.active_chain) && srv.chain.active_chain[target.height] == target.hash
+		if !ix.synced || (on_active && target.height > ix.best_height) {
+			return _make_error(.Internal_Error, fmt.tprintf("Unable to get data because coinstatsindex is still syncing. Current height: %d", ix.best_height), srv._current_id)
+		}
+		st, st_ok := chain.coin_stats_index_lookup(srv.chain, target.hash, target.height)
+		if !st_ok {
+			return _make_error(.Internal_Error, "Unable to read UTXO set", srv._current_id)
+		}
+		prev: storage.Coin_Stats_Record
+		if target.height > 0 {
+			p, p_ok := chain.coin_stats_index_lookup(srv.chain, target.prev_hash, target.height - 1)
+			if !p_ok {
+				return _make_error(.Internal_Error, "Unable to read UTXO set", srv._current_id)
+			}
+			prev = p
+		}
+		unspendable := st.unspendables_genesis + st.unspendables_bip30 + st.unspendables_scripts + st.unspendables_unclaimed
+		prev_unspendable := prev.unspendables_genesis + prev.unspendables_bip30 + prev.unspendables_scripts + prev.unspendables_unclaimed
+		btc :: proc(sat: i64) -> json.Value {
+			return json.Value(json.Float(_satoshi_to_btc(sat)))
+		}
+
+		obj := make(json.Object, 10, context.temp_allocator)
+		obj["height"] = json.Value(json.Integer(i64(target.height)))
+		obj["bestblock"] = json.Value(json.String(_hash_to_hex(target.hash)))
+		obj["txouts"] = json.Value(json.Integer(i64(st.txouts)))
+		obj["bogosize"] = json.Value(json.Integer(i64(st.bogosize)))
+		if want_muhash {
+			obj["muhash"] = json.Value(json.String(_hash_to_hex(Hash256(st.muhash))))
+		}
+		obj["total_amount"] = btc(st.total_amount)
+		obj["total_unspendable_amount"] = btc(unspendable)
+
+		info := make(json.Object, 5, context.temp_allocator)
+		info["prevout_spent"] = btc(i64(u64(st.prevout_spent - prev.prevout_spent)))
+		info["coinbase"] = btc(i64(u64(st.coinbase - prev.coinbase)))
+		info["new_outputs_ex_coinbase"] = btc(i64(u64(st.new_outputs_ex_coinbase - prev.new_outputs_ex_coinbase)))
+		info["unspendable"] = btc(unspendable - prev_unspendable)
+		uns := make(json.Object, 4, context.temp_allocator)
+		uns["genesis_block"] = btc(st.unspendables_genesis - prev.unspendables_genesis)
+		uns["bip30"] = btc(st.unspendables_bip30 - prev.unspendables_bip30)
+		uns["scripts"] = btc(st.unspendables_scripts - prev.unspendables_scripts)
+		uns["unclaimed_rewards"] = btc(st.unspendables_unclaimed - prev.unspendables_unclaimed)
+		info["unspendables"] = json.Value(uns)
+		obj["block_info"] = json.Value(info)
+		return _make_result(json.Value(obj), srv._current_id)
+	}
 
 	// Fast path ("none" only): rolling stats maintained by the coins cache.
 	// Instant, but cannot say how many transactions the outputs belong to.
@@ -3306,6 +3407,12 @@ _handle_getindexinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 		ti["synced"] = json.Value(json.Boolean(has_best && best_height >= tip_height))
 		ti["best_block_height"] = json.Value(json.Integer(i64(best_height)))
 		obj["txindex"] = json.Value(ti)
+	}
+	if ix := srv.chain.coin_stats; ix != nil {
+		ci := make(json.Object, 2, context.temp_allocator)
+		ci["synced"] = json.Value(json.Boolean(chain.coin_stats_index_synced(srv.chain)))
+		ci["best_block_height"] = json.Value(json.Integer(i64(max(ix.best_height, 0))))
+		obj["coinstatsindex"] = json.Value(ci)
 	}
 	return _make_result(json.Value(obj), srv._current_id)
 }
