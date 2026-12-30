@@ -785,11 +785,6 @@ main :: proc() {
 	// First-run setup wizard: writes a config and exits, before any of the
 	// normal config-load / chain-init machinery.
 	if cfg.wizard {
-		when !PLATFORM_HAS_TUI {
-			fmt.eprintln("Error: --wizard needs a terminal UI that is not available on Windows. Write forseti.conf by hand (see contrib/forseti.conf.sample).")
-			_g_exit_code = 1
-			return
-		}
 		tui.run_wizard()
 		return
 	}
@@ -882,7 +877,7 @@ main :: proc() {
 	}
 	when !PLATFORM_HAS_TUI {
 		if cfg.tui {
-			fmt.eprintln("Error: --tui is not available on Windows. Use --gui, or forseti-gui from another machine.")
+			fmt.eprintln("Error: --tui inside the node is not available on Windows (its log cannot be moved off the console). Use --gui, or run `forseti-gui --tui --connect=...` in a second window.")
 			_g_exit_code = 1
 			return
 		}

@@ -26,3 +26,4 @@ deps/rocksdb/
 *.lib
 deps/build-windows/
 deps/zstd/
+deps/pdcurses/

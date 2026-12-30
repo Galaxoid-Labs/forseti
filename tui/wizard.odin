@@ -1,4 +1,3 @@
-#+build !windows
 // First-run setup wizard (`forseti --wizard`): a small ncurses flow that
 // asks the handful of decisions that genuinely vary per user, writes a
 // forseti.conf into the chosen data directory, creates that directory, and
@@ -12,7 +11,6 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:sys/posix"
 
 // lxdialog color pairs (10+ to avoid the dashboard's 1..6).
 D_SCREEN     :: 10
@@ -63,7 +61,7 @@ Wiz_State :: struct {
 // Entry point. Returns true if a config was written, false if cancelled.
 run_wizard :: proc() -> bool {
 	// Interactive-only: a piped/redirected stdin would spin getch() on EOF.
-	if !posix.isatty(posix.STDIN_FILENO) {
+	if !_stdin_is_terminal() {
 		fmt.eprintln("The setup wizard needs an interactive terminal (a TTY).")
 		return false
 	}
@@ -142,8 +140,10 @@ _print_next_steps :: proc(st: ^Wiz_State, conf_path: string) {
 	fmt.println("  START THE NODE (everything else comes from the conf):")
 	fmt.printfln("      ./forseti --datadir=%s              # foreground, logs to terminal", dd)
 	fmt.printfln("      ./forseti --datadir=%s --gui        # desktop dashboard window", dd)
-	fmt.printfln("      ./forseti --datadir=%s --tui        # terminal dashboard (SSH-friendly)", dd)
-	fmt.printfln("      ./forseti --datadir=%s --daemon     # background, logs to %s/debug.log", dd, dd)
+	when ODIN_OS != .Windows {
+		fmt.printfln("      ./forseti --datadir=%s --tui        # terminal dashboard (SSH-friendly)", dd)
+		fmt.printfln("      ./forseti --datadir=%s --daemon     # background, logs to %s/debug.log", dd, dd)
+	}
 	fmt.println()
 	if st.adv_esplora {
 		fmt.println("  WALLET BACKEND (Esplora REST — point BDK / a wallet at it):")
@@ -155,16 +155,12 @@ _print_next_steps :: proc(st: ^Wiz_State, conf_path: string) {
 		fmt.println("  REST wallet backend (http://127.0.0.1:3000) for BDK / wallet clients.")
 		fmt.println()
 	}
-	if st.adv_indexaddr || st.adv_esplora {
+	if (st.adv_indexaddr || st.adv_esplora) && HAS_FD_LIMIT {
 		// The address index opens thousands of RocksDB SST files. Detect this
 		// machine's HARD limit and only nag (with a paste-ready fix) if it's too
 		// low — forseti raises soft->hard at startup, but can't exceed the hard
 		// limit, so a low hard limit must be raised at the OS level (root).
-		hard: u64 = 0
-		lim: posix.rlimit
-		if posix.getrlimit(.NOFILE, &lim) == .OK {
-			hard = u64(lim.rlim_max)
-		}
+		hard := _hard_fd_limit()
 		if hard >= 65536 {
 			fmt.printfln("  Open-file limit: %d — fine for the address index. ✓", hard)
 			fmt.println()
@@ -804,16 +800,30 @@ _rpc_port :: proc(network: string) -> int {
 // --- small utilities ---
 
 _default_datadir :: proc() -> string {
-	home := os.get_env("HOME", context.temp_allocator)
+	when ODIN_OS == .Windows {
+		// Same place the node defaults to.
+		if base := os.get_env("LOCALAPPDATA", context.temp_allocator); len(base) > 0 {
+			return fmt.tprintf("%s\\Forseti", base)
+		}
+	}
+	home := _home_dir()
 	if len(home) == 0 {
 		return "./forseti-data"
 	}
 	return fmt.tprintf("%s/.forseti", home)
 }
 
+_home_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		return os.get_env("USERPROFILE", context.temp_allocator)
+	} else {
+		return os.get_env("HOME", context.temp_allocator)
+	}
+}
+
 _expand_home :: proc(path: string) -> string {
-	if strings.has_prefix(path, "~/") || path == "~" {
-		home := os.get_env("HOME", context.temp_allocator)
+	if strings.has_prefix(path, "~/") || strings.has_prefix(path, "~\\") || path == "~" {
+		home := _home_dir()
 		if len(home) > 0 {
 			return fmt.tprintf("%s%s", home, path[1:])
 		}

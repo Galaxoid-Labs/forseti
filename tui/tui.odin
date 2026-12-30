@@ -1,4 +1,3 @@
-#+build !windows
 // Terminal dashboard over p2p.Node_Status — the same data the GUI renders,
 // for the places the GUI can't go (SSH sessions on headless servers).
 // Panels mirror gui/: header, sync progress + ETA, peer table, network

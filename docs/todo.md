@@ -32,7 +32,9 @@ belongs in the commit and in the relevant doc).
   has not been built, tested or run on a Windows machine. First thing to
   check: a dry run of the release workflow (`gh workflow run release.yml`).
   Unknowns: the C/C++ library build under MSVC/clang-cl, the event loop
-  (IOCP) under real load, and file handling in the test suites.
+  (IOCP) under real load, file handling in the test suites, and the
+  PDCurses-backed wizard and `forseti-gui --tui` (colors, line drawing, keys,
+  resize) in a real console.
 - **The deployed nodes run old binaries.** The two long-running mainnet
   nodes predate the December audit fixes and need redeploying.
 

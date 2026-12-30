@@ -9,7 +9,9 @@ import win "core:sys/windows"
 
 DEFAULT_DATA_DIR :: "%LOCALAPPDATA%\\Forseti"
 
-// No fork() and no ncurses: --daemon, --tui and --wizard are refused.
+// No fork(), and no way to move a running process's log off the console:
+// --daemon and the in-process --tui are refused. (--wizard and
+// `forseti-gui --tui` work.)
 PLATFORM_HAS_DAEMON :: false
 PLATFORM_HAS_TUI    :: false
 

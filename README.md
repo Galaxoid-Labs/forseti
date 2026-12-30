@@ -105,8 +105,8 @@ bitcoin-cli -rpcport=38332 -rpccookiefile=$HOME/forseti-signet/.cookie stop
 Requires the Odin compiler, LLVM 15+, `make`, plus `cmake` and zstd
 (`libzstd-dev` / `brew install zstd`) for the address-index engine — full
 details in [docs/build.md](docs/build.md). On Windows, build with
-`.\build.ps1` (Visual Studio + `clang-cl`; no terminal UI, wizard or
-`--daemon` there) — see [docs/build.md](docs/build.md#windows).
+`.\build.ps1` (Visual Studio + `clang-cl`; no `--daemon` or in-node
+`--tui` there) — see [docs/build.md](docs/build.md#windows).
 
 ### Setup wizard
 

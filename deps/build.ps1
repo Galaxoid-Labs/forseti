@@ -1,6 +1,6 @@
 # Windows counterpart of deps/build.sh: builds the static libraries the node
-# links against into deps\lib\ (ripemd160, leveldb, sha256, secp256k1, zstd,
-# rocksdb), all against the static C runtime (/MT), which is what Odin links.
+# links against into deps\lib\ (ripemd160, leveldb, sha256, secp256k1,
+# pdcurses, zstd, rocksdb), all against the static C runtime (/MT), which is what Odin links.
 #
 # Needs: Visual Studio 2022+ with the C++ workload (cl, lib, cmake, ninja),
 # LLVM's clang-cl on PATH or from the Visual Studio installer (the SHA-256
@@ -128,6 +128,29 @@ Invoke-Native cmake ($CMakeCommon + @(
 ))
 Invoke-Native cmake @('--build', $dir)
 Copy-BuiltLibrary $dir @('libsecp256k1.lib', 'secp256k1.lib') 'secp256k1.lib'
+
+Write-Host '=== Building PDCurses (terminal dashboard + setup wizard) ==='
+# Console port, wide characters, UTF-8 strings. Public domain.
+$PdcTag = '3.9'
+$pdcSrc = Join-Path $Deps 'pdcurses'
+if (Test-Path (Join-Path $Lib 'pdcurses.lib')) {
+    Write-Host 'pdcurses.lib already present - skipping'
+} else {
+    if (-not (Test-Path $pdcSrc)) {
+        Invoke-Native git @('clone', '--depth', '1', '--branch', $PdcTag, 'https://github.com/wmcbrine/PDCurses.git', $pdcSrc)
+    }
+    $pdcOut = Join-Path $Build 'pdcurses'
+    New-Item -ItemType Directory -Force -Path $pdcOut | Out-Null
+    $pdcObjs = @()
+    $pdcFiles = @(Get-ChildItem (Join-Path $pdcSrc 'pdcurses\*.c')) + @(Get-ChildItem (Join-Path $pdcSrc 'wincon\*.c'))
+    foreach ($file in $pdcFiles) {
+        $obj = Join-Path $pdcOut ($file.BaseName + '.obj')
+        Invoke-Native cl @('/nologo', '/c', '/O2', '/MT', '/DPDC_WIDE', '/DPDC_FORCE_UTF8', "/I$pdcSrc", "/Fo$obj", $file.FullName)
+        $pdcObjs += $obj
+    }
+    Invoke-Native lib (@('/nologo', "/OUT:$(Join-Path $Lib 'pdcurses.lib')") + $pdcObjs)
+    Write-Host 'Built pdcurses.lib'
+}
 
 # RocksDB is the engine for the optional --index-addresses index only. It is
 # slow to compile, so it is skipped when rocksdb.lib is already there — delete

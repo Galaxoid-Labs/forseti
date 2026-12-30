@@ -87,9 +87,11 @@ skipped once `deps\lib\rocksdb.lib` exists.
 
 **What is different on Windows:**
 - The default data directory is `%LOCALAPPDATA%\Forseti`.
-- No `--tui` and no `--wizard` (both need ncurses) — use `--gui`, or
-  `forseti-gui` from another machine, and write `forseti.conf` by hand from
-  `contrib/forseti.conf.sample`.
+- `--wizard` and `forseti-gui --tui` use PDCurses (cloned and built by
+  `deps\build.ps1`) in place of ncurses.
+- No `--tui` inside the node itself: the node's log cannot be moved off the
+  console once it is running. Use `--gui`, or run
+  `forseti-gui --tui --connect=...` in a second window.
 - No `--daemon` (no `fork`). Run it under a service manager, or
   `start /b forseti.exe ... > debug.log 2>&1`.
 - The `.cookie` file has no mode bits; it inherits the data directory's
@@ -97,7 +99,8 @@ skipped once `deps\lib\rocksdb.lib` exists.
 
 The platform-specific code is in `platform_posix.odin` /
 `platform_windows.odin` (daemon, data-directory lock, cookie file, random
-bytes), `rpc/poll_*.odin`, `crypto/rand_*.odin` and `tui/tui_windows.odin`.
+bytes), `rpc/poll_*.odin`, `crypto/rand_*.odin`, `tui/wizard_*.odin` and
+`ncurses/pdcurses_windows.odin` (the same curses names bound to PDCurses).
 
 
 ## Testing

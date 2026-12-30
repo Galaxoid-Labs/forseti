@@ -12,7 +12,7 @@ import "core:sys/posix"
 
 DEFAULT_DATA_DIR :: "/tmp/forseti-data"
 
-// --daemon, --tui and --wizard need fork() and ncurses.
+// --daemon needs fork(); the in-process --tui needs the log moved to a file.
 PLATFORM_HAS_DAEMON :: true
 PLATFORM_HAS_TUI    :: true
 
