@@ -618,16 +618,14 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	// gettxoutsetinfo ( hash_type hash_or_height use_index ), like Core:
 	// hash_type defaults to "hash_serialized_3", which reads the whole UTXO
-	// set; "none" skips the hash. There is no coinstatsindex, so "muhash" and
-	// a historical hash_or_height are refused.
+	// set; "muhash" does too (MuHash3072); "none" skips the hash. There is no
+	// coinstatsindex, so a historical hash_or_height is refused.
 	hash_type := "hash_serialized_3"
 	if ht, ht_ok := _get_string_param(params, 0); ht_ok {
 		hash_type = ht
 	}
 	switch hash_type {
-	case "hash_serialized_3", "none":
-	case "muhash":
-		return _make_error(.Invalid_Params, "muhash is not supported (no coinstatsindex)", srv._current_id)
+	case "hash_serialized_3", "muhash", "none":
 	case:
 		return _make_error(.Invalid_Params, fmt.tprintf("'%s' is not a valid hash_type", hash_type), srv._current_id)
 	}
@@ -637,10 +635,11 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		}
 	}
 	want_hash := hash_type == "hash_serialized_3"
+	want_muhash := hash_type == "muhash"
 
 	// Fast path ("none" only): rolling stats maintained by the coins cache.
 	// Instant, but cannot say how many transactions the outputs belong to.
-	if !want_hash && srv.chain.coins.stats_valid {
+	if !want_hash && !want_muhash && srv.chain.coins.stats_valid {
 		tip_hash, height := chain.chain_tip(srv.chain)
 		obj := make(json.Object, 8, context.temp_allocator)
 		obj["height"] = json.Value(json.Integer(height))
@@ -657,7 +656,7 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 		return _make_error(.Internal_Error, "Unable to flush the chainstate to disk", srv._current_id)
 	}
 	tip_hash, height := chain.chain_tip(srv.chain)
-	stats := storage.utxo_db_scan_set(srv.chain.coins.db, want_hash)
+	stats := storage.utxo_db_scan_set(srv.chain.coins.db, want_hash, want_muhash)
 
 	obj := make(json.Object, 10, context.temp_allocator)
 	obj["height"] = json.Value(json.Integer(height))
@@ -666,6 +665,9 @@ _handle_gettxoutsetinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	obj["bogosize"] = json.Value(json.Integer(i64(stats.bogosize)))
 	if want_hash {
 		obj["hash_serialized_3"] = json.Value(json.String(_hash_to_hex(Hash256(stats.hash))))
+	}
+	if want_muhash {
+		obj["muhash"] = json.Value(json.String(_hash_to_hex(Hash256(stats.muhash))))
 	}
 	obj["transactions"] = json.Value(json.Integer(i64(stats.transactions)))
 	obj["disk_size"] = json.Value(json.Integer(i64(stats.txouts) * 100))

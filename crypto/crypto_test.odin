@@ -745,3 +745,75 @@ test_address_decoders_reject_hostile_lengths :: proc(t: ^testing.T) {
 	_, _, ok5 := wif_decode("1111111111111111111111111111111111111111111111111z")
 	testing.expect(t, !ok5, "mostly-'1' WIF must be rejected")
 }
+
+// MuHash3072 against Bitcoin Core's own vectors (src/test/crypto_tests.cpp,
+// muhash_tests).
+_muhash_from_int :: proc(i: byte) -> MuHash {
+	m: MuHash
+	muhash_init(&m)
+	element: [32]byte
+	element[0] = i
+	muhash_insert(&m, element[:])
+	return m
+}
+
+_reversed_hex :: proc(h: [32]byte) -> string {
+	r: [32]byte
+	for i in 0 ..< 32 {
+		r[i] = h[31 - i]
+	}
+	return string(hex.encode(r[:], context.temp_allocator))
+}
+
+@(test)
+test_muhash_core_vectors :: proc(t: ^testing.T) {
+	// FromInt(0) * FromInt(1) / FromInt(2)
+	acc: MuHash
+	muhash_init(&acc)
+	e0, e1, e2: [32]byte
+	e1[0] = 1
+	e2[0] = 2
+	muhash_insert(&acc, e0[:])
+	muhash_insert(&acc, e1[:])
+	muhash_remove(&acc, e2[:])
+	out := muhash_finalize(&acc)
+	testing.expect_value(t, _reversed_hex(out), "10d312b100cbd32ada024a6646e40d3482fcff103668d2625f10002a607d5863")
+
+	// Order does not matter, and finalize leaves the accumulator usable.
+	acc2: MuHash
+	muhash_init(&acc2)
+	muhash_remove(&acc2, e2[:])
+	muhash_insert(&acc2, e1[:])
+	muhash_insert(&acc2, e0[:])
+	testing.expect_value(t, muhash_finalize(&acc2), out)
+	testing.expect_value(t, muhash_finalize(&acc2), out)
+
+	// Inserting then removing the same elements gives the empty set's hash.
+	empty: MuHash
+	muhash_init(&empty)
+	empty_hash := muhash_finalize(&empty)
+	z: MuHash
+	muhash_init(&z)
+	muhash_insert(&z, e1[:])
+	muhash_insert(&z, e2[:])
+	muhash_remove(&z, e2[:])
+	muhash_remove(&z, e1[:])
+	testing.expect_value(t, muhash_finalize(&z), empty_hash)
+
+	// Serialization of FromInt(1) * FromInt(2): the numerator's 384 bytes.
+	ser := _muhash_from_int(1)
+	muhash_insert(&ser, e2[:])
+	bytes := num3072_to_bytes(&ser.numerator)
+	testing.expect_value(t, string(hex.encode(bytes[:], context.temp_allocator)), "1fa093295ea30a6a3acdc7b3f770fa538eff537528e990e2910e40bbcfd7f6696b1256901929094694b56316de342f593303dd12ac43e06dce1be1ff8301c845beb15468fff0ef002dbf80c29f26e6452bccc91b5cb9437ad410d2a67ea847887fa3c6a6553309946880fe20db2c73fe0641adbd4e86edfee0d9f8cd0ee1230898873dc13ed8ddcaf045c80faa082774279007a2253f8922ee3ef361d378a6af3ddaf180b190ac97e556888c36b3d1fb1c85aab9ccd46e3deaeb7b7cf5db067a7e9ff86b658cf3acd6662bbcce37232daa753c48b794356c020090c831a8304416e2aa7ad633c0ddb2f11be1be316a81be7f7e472071c042cb68faef549c221ebff209273638b741aba5a81675c45a5fa92fea4ca821d7a324cb1e1a2ccd3b76c4228ec8066dad2a5df6e1bd0de45c7dd5de8070bdb46db6c554cf9aefc9b7b2bbf9f75b1864d9f95005314593905c0109b71f703d49944ae94477b51dac10a816bb6d1c700bafabc8bd86fac8df24be519a2f2836b16392e18036cb13e48c5c")
+
+	// Overflow: internal value 2^3072 - 1, larger than the modulus.
+	all_ones: [MUHASH_BYTES]byte
+	for i in 0 ..< MUHASH_BYTES {
+		all_ones[i] = 0xff
+	}
+	over: MuHash
+	muhash_init(&over)
+	over.numerator = num3072_from_bytes(all_ones[:])
+	over_hash := muhash_finalize(&over)
+	testing.expect_value(t, string(hex.encode(over_hash[:], context.temp_allocator)), "3a31e6903aff0de9f62f9a9f7f8b861de76ce2cda09822b90014319ae5dc2271")
+}

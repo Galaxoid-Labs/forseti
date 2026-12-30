@@ -2706,8 +2706,9 @@ test_named_params_to_positional :: proc(t: ^testing.T) {
 }
 
 // gettxoutsetinfo follows Core: the default computes hash_serialized_3 and
-// the transaction count from a full scan; "none" skips the hash; muhash and
-// historical queries (coinstatsindex features) are refused.
+// the transaction count from a full scan; "muhash" computes MuHash3072;
+// "none" skips the hash; historical queries (a coinstatsindex feature) are
+// refused.
 @(test)
 test_gettxoutsetinfo_core_fields :: proc(t: ^testing.T) {
 	srv, cs, mp, params, dir := _make_test_rpc_server(t, "txoutset", 12)
@@ -2737,11 +2738,17 @@ test_gettxoutsetinfo_core_fields :: proc(t: ^testing.T) {
 	testing.expect(t, !none_has_hash, "no hash with hash_type none")
 	testing.expect_value(t, none_obj["txouts"].(json.Integer), json.Integer(12))
 
-	for bad in ([]string{"muhash", "bogus"}) {
-		r := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String(bad))))
-		_, e := r.error.?
-		testing.expect(t, e, "unsupported hash_type refused")
-	}
+	mu := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("muhash"))))
+	mu_obj := mu.result.(json.Object)
+	mh, has_mu := mu_obj["muhash"].(json.String)
+	testing.expect(t, has_mu && len(mh) == 64 && mh != h, "muhash present and distinct")
+	_, mu_has_ser := mu_obj["hash_serialized_3"]
+	testing.expect(t, !mu_has_ser, "only the requested hash is returned")
+	testing.expect_value(t, mu_obj["transactions"].(json.Integer), json.Integer(12))
+
+	bad := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("bogus"))))
+	_, bad_err := bad.error.?
+	testing.expect(t, bad_err, "unknown hash_type refused")
 	hist := _handle_gettxoutsetinfo(srv, _make_params(json.Value(json.String("none")), json.Value(json.Integer(5))))
 	_, hist_err := hist.error.?
 	testing.expect(t, hist_err, "historical query refused")

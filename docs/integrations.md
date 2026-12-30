@@ -245,7 +245,7 @@ Verified 2026-12-29 with enforcer `b743632aed` on the eCash Signet:
 | Reorgs | Follows six- and eight-block rollbacks and reconnects (forced with `invalidateblock` / `reconsiderblock`) through the ZMQ events |
 | `--enable-mempool` | Initial mempool sync completes; four of six mempool transactions vetoed through `prioritisetransaction`; stays in step through a forced reorg |
 | `--enable-block-template-server` | Serves a template; same height, previous block, bits, target, signet challenge and transaction set as Forseti's own `getblocktemplate` |
-| `--enable-wallet` | Not exercised (needs an Electrum or Esplora server as well) |
+| `--enable-wallet` | With `--wallet-sync-source esplora --wallet-esplora-url http://127.0.0.1:3000` pointed at Forseti's own Esplora server (`--index-addresses --esplora=1`): wallet created, synced, addresses issued, no errors. Not exercised: funding it and making deposits or withdrawals |
 
 The enforcer picks its fork from the node's user agent (`/eCash…` or
 `/Satoshi:…`). On `--network=ecash` Forseti reports `/eCash Forseti:x.y.z/`,

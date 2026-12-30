@@ -69,7 +69,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getrawmempool` | Yes | `verbose`, or `mempool_sequence` for `{txids, mempool_sequence}` |
 | `gettxout` | Yes | |
 | `gettxoutproof` | Yes | Partial merkle tree proof |
-| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"none"` is instant on datadirs with rolling UTXO stats (no `transactions`/`bogosize` then). No `muhash`, no historical heights (no coinstatsindex). Checked against Core's published snapshot hash for signet height 160,000 |
+| `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` is instant on datadirs with rolling UTXO stats (no `transactions`/`bogosize` then). No historical heights (no coinstatsindex). `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
 | `gettxspendingprevout` | Yes | Mempool scan for the tx spending each outpoint |
 | `importmempool` | — | assumeutxo/snapshot-adjacent (not implemented) |
 | `loadtxoutset` | — | assumeutxo (not implemented) |

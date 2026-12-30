@@ -881,6 +881,22 @@ test_utxo_set_hash_matches_reference_serialization :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.bogosize, u64(3 * 50 + 1 + 3 + 0))
 	testing.expect_value(t, stats.hash, ([32]byte)(want))
 
+	// MuHash over the same serialization, built here element by element in a
+	// different order (it must not matter).
+	mu: crypto.MuHash
+	crypto.muhash_init(&mu)
+	off := 0
+	lens := []int{36 + 4 + 8 + 1 + 0, 36 + 4 + 8 + 1 + 3, 36 + 4 + 8 + 1 + 1}
+	starts := []int{0, lens[0], lens[0] + lens[1]}
+	for idx in ([]int{2, 0, 1}) {
+		crypto.muhash_insert(&mu, ref[starts[idx]:starts[idx] + lens[idx]])
+	}
+	_ = off
+	with_mu := utxo_db_scan_set(&db, false, true)
+	testing.expect_value(t, with_mu.muhash, crypto.muhash_finalize(&mu))
+	testing.expect_value(t, with_mu.hash, ([32]byte){})
+	testing.expect_value(t, with_mu.transactions, u64(2))
+
 	// Without the hash the counts are the same and the hash stays zero.
 	plain := utxo_db_scan_set(&db, false)
 	testing.expect_value(t, plain.transactions, u64(2))

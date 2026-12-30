@@ -3,6 +3,7 @@ package storage
 import "core:c"
 import "core:crypto/sha2"
 import "core:slice"
+import crypto "../crypto"
 import "../wire"
 
 UTXO_Coin :: struct {
@@ -296,6 +297,7 @@ UTXO_Set_Stats :: struct {
 	bogosize:     u64,
 	total_amount: i64,
 	hash:         [32]byte, // hash_serialized_3 (internal byte order); zero unless requested
+	muhash:       [32]byte, // MuHash3072 of the set (internal byte order); zero unless requested
 }
 
 // One pass over the UTXO database (the coins cache must have been flushed).
@@ -306,7 +308,9 @@ UTXO_Set_Stats :: struct {
 //   || CompactSize(script length) || script.
 // Keys are txid || vout(LE), so LevelDB already yields txids in Core's order;
 // outputs of one txid are re-sorted numerically (LE bytes do not sort that way).
-utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool) -> (stats: UTXO_Set_Stats) {
+// With want_muhash, computes Core's `muhash` instead/as well: MuHash3072 over
+// the same per-coin serialization (order-independent).
+utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool, want_muhash := false) -> (stats: UTXO_Set_Stats) {
 	iter := leveldb_create_iterator(db.store.chainstate_db, db.store.read_opts)
 	defer leveldb_iter_destroy(iter)
 
@@ -324,6 +328,9 @@ utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool) -> (stats: UTXO_Set_Stat
 
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
+	mu: crypto.MuHash
+	crypto.muhash_init(&mu)
+	need_bytes := want_hash || want_muhash
 
 	flush_group :: proc(ctx: ^sha2.Context_256, group: ^[dynamic]Pending, buf: ^[dynamic]byte, stats: ^UTXO_Set_Stats, want_hash: bool) {
 		if len(group) == 0 {
@@ -373,13 +380,16 @@ utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool) -> (stats: UTXO_Set_Stat
 				stats.txouts += 1
 				stats.total_amount += transmute(i64)amt
 				stats.bogosize += u64(32 + 4 + 4 + 8 + 2 + max(script_len, 0))
-				if want_hash {
+				if need_bytes {
 					start := len(buf)
 					append(&buf, ..key[:36])
 					append(&buf, byte(code), byte(code >> 8), byte(code >> 16), byte(code >> 24))
 					append(&buf, ..val[5:]) // amount || CompactSize || script: already CTxOut's encoding
 					vout := u32(key[32]) | u32(key[33]) << 8 | u32(key[34]) << 16 | u32(key[35]) << 24
 					append(&group, Pending{vout, start, len(buf) - start})
+					if want_muhash {
+						crypto.muhash_insert(&mu, buf[start:])
+					}
 				} else if len(group) == 0 {
 					append(&group, Pending{}) // marks "this txid has outputs" for the count
 				}
@@ -389,6 +399,9 @@ utxo_db_scan_set :: proc(db: ^UTXO_DB, want_hash: bool) -> (stats: UTXO_Set_Stat
 	}
 	flush_group(&ctx, &group, &buf, &stats, want_hash)
 
+	if want_muhash {
+		stats.muhash = crypto.muhash_finalize(&mu)
+	}
 	if want_hash {
 		first: [32]byte
 		sha2.final(&ctx, first[:])
