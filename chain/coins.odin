@@ -56,6 +56,11 @@ Coins_Cache :: struct {
 	flush_deleted:    int,
 	flush_failed:     bool,
 	sync_files:    [2]^storage.Flat_File_Manager, // blk + rev: fsynced before any tip marker is written
+	// Crash recovery only: its flushes rewrite the OLD tip marker before the
+	// stats are loaded (stats_valid is still false). The stored counters are
+	// atomic with that tip and stay correct, so the flush must leave the key
+	// alone — deleting it cost every crashed node its instant gettxoutsetinfo.
+	stats_keep_key: bool,
 	flush_give_up:    bool, // set by flush_join after repeated failures: stop respawning the worker
 	// Live flush state for the GUI (written by the flushing thread, read
 	// cross-thread by the status snapshot — plain ints, torn reads harmless).
@@ -140,10 +145,19 @@ coins_cache_destroy :: proc(cc: ^Coins_Cache) {
 // DB-level straggler sweep so the replay reads the (swept) DB as the sole source
 // of truth — a live cache entry the sweep can't see would otherwise mask a stale
 // coin and trip BIP30 on re-connect.
+// Capacity for the map that replaces one that held `prev_len` entries. The
+// cache refills to about the same size after every flush/eviction; starting
+// again at 1024 buckets meant ~13 rehashes (each copying everything inserted
+// so far) on the way back to ten million entries.
+_next_cache_capacity :: proc(prev_len: int) -> int {
+	return clamp(prev_len / 2, 1024, 16 * 1024 * 1024)
+}
+
 coins_cache_evict_all :: proc(cc: ^Coins_Cache) {
 	coins_cache_flush_join(cc)
+	prev_len := len(cc.cache)
 	delete(cc.cache)
-	cc.cache = make(map[wire.Outpoint]Cache_Entry, 1024, cc.allocator)
+	cc.cache = make(map[wire.Outpoint]Cache_Entry, _next_cache_capacity(prev_len), cc.allocator)
 	cc.mem_usage = 0
 	virtual.arena_destroy(&cc.script_arena)
 	_ = virtual.arena_init_growing(&cc.script_arena, 64 * 1024 * 1024)
@@ -518,7 +532,7 @@ coins_cache_flush :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height: int, 
 		if cc.stats_valid {
 			blob := _utxo_stats_blob(cc.stat_count, cc.stat_amount)
 			storage.ldb_batch_put(tip_batch, transmute([]byte)string(UTXO_STATS_KEY), blob[:])
-		} else {
+		} else if !cc.stats_keep_key {
 			storage.ldb_batch_delete(tip_batch, transmute([]byte)string(UTXO_STATS_KEY))
 		}
 		berr = storage.ldb_batch_write(cc.db.store.chainstate_db, cc.db.store.sync_opts, tip_batch)
@@ -535,8 +549,9 @@ coins_cache_flush :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height: int, 
 	if _effective_usage(cc) >= cc.budget {
 		log.infof("Cache over budget (%d MB effective / %d MB), full eviction (%d entries)",
 			_effective_usage(cc) / (1024 * 1024), cc.budget / (1024 * 1024), len(cc.cache))
+		prev_len := len(cc.cache)
 		delete(cc.cache)
-		cc.cache = make(map[wire.Outpoint]Cache_Entry, 1024, cc.allocator)
+		cc.cache = make(map[wire.Outpoint]Cache_Entry, _next_cache_capacity(prev_len), cc.allocator)
 		cc.mem_usage = 0
 		// Destroy + re-init returns ALL script memory (live and dead) to the
 		// OS in one shot — this is what stops the cross-cycle RSS ratchet.

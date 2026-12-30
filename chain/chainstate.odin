@@ -38,6 +38,8 @@ Chain_State :: struct {
 	// no script size cap, so a fixed arena can be exhausted by a single input
 	// (mainnet 899747: 3.95MB single-input tx) — silent alloc failures then panic.
 	verify_arena:   virtual.Arena,
+	pending_arena:  virtual.Arena, // per-block scratch of connect_pending_blocks (lazily created)
+	pending_arena_ready: bool,
 	verify_alloc:   mem.Allocator,
 	// Parallel script verification
 	verify_pool:    thread.Pool,
@@ -74,6 +76,7 @@ Chain_State :: struct {
 	halt_height: int,         // 0 = healthy; else validation is stuck at this height
 	halt_error:  Chain_Error, // why
 	recovery_failed: bool, // crash recovery could not reconcile — refuse to run
+	abandon_on_destroy: bool, // TESTS ONLY: chain_state_destroy skips the final flush, like a killed process
 	// BIP300/301 drivechain (off = zero-cost, no state touched)
 	// Optional observer of every block connected to / disconnected from the
 	// active chain (ZMQ `sequence`). Called with the node lock held, after the
@@ -338,7 +341,7 @@ chain_state_init :: proc(cs: ^Chain_State, data_dir: string, params: ^consensus.
 		frontier := start_tip_height
 		h := start_tip_hash
 		for {
-			nxt := cs.block_index.by_prev[h]
+			nxt := block_index_next(&cs.block_index, h, frontier)
 			if nxt == nil || !(.Has_Data in nxt.status || nxt.buffered) {
 				break
 			}
@@ -448,10 +451,13 @@ chain_state_destroy :: proc(cs: ^Chain_State) {
 	// the flush is idempotent (absolute-value puts, tip marker written LAST), so a
 	// transient failure (disk full, EIO) may clear and save an unnecessary
 	// recovery; a hard failure (corruption) fails again and we flag it loudly.
-	ferr := coins_cache_flush(&cs.coins, tip_hash, tip_height, dc_blob)
-	if ferr != .None {
-		log.errorf("Final UTXO flush failed at height %d (%v) — retrying once...", tip_height, ferr)
+	ferr: Chain_Error
+	if !cs.abandon_on_destroy { // tests only: behave like a killed process
 		ferr = coins_cache_flush(&cs.coins, tip_hash, tip_height, dc_blob)
+		if ferr != .None {
+			log.errorf("Final UTXO flush failed at height %d (%v) — retrying once...", tip_height, ferr)
+			ferr = coins_cache_flush(&cs.coins, tip_hash, tip_height, dc_blob)
+		}
 	}
 	if ferr != .None {
 		Shutdown_Flush_Failed = true
@@ -490,9 +496,18 @@ chain_state_destroy :: proc(cs: ^Chain_State) {
 	block_index_destroy(&cs.block_index)
 	delete(cs.active_chain)
 	virtual.arena_destroy(&cs.verify_arena)
+	if cs.pending_arena_ready {
+		virtual.arena_destroy(&cs.pending_arena)
+		cs.pending_arena_ready = false
+	}
 }
 
 // Get current tip hash and height.
+chain_tip_hash :: proc(cs: ^Chain_State) -> Hash256 {
+	h, _ := chain_tip(cs)
+	return h
+}
+
 chain_tip :: proc(cs: ^Chain_State) -> (Hash256, int) {
 	if len(cs.active_chain) == 0 {
 		return HASH_ZERO, -1
@@ -524,6 +539,14 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 	if .Failed in entry.status {
 		log.warnf("Refusing to connect block %d: it is marked invalid", height)
 		return .Consensus_Error
+	}
+
+	// A block connects only on top of the current tip. Every caller is meant
+	// to guarantee that; applying a block anywhere else would spend and create
+	// coins against the wrong UTXO set.
+	if height != len(cs.active_chain) || (height > 0 && entry.prev_hash != cs.active_chain[height - 1]) {
+		log.warnf("Refusing to connect block %d: it does not extend the active tip (%d)", height, len(cs.active_chain) - 1)
+		return .Invalid_Prev_Block
 	}
 
 	// Use pre-computed txids (from raw-byte hashing during deserialization) when available.
@@ -1060,6 +1083,12 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 
 	// 5. Update entry status and pop active chain
 	entry.status -= {.Valid_Chain}
+	// Persist it: an in-memory-only strip left BOTH branches marked active in
+	// the index after a reorg, and the next start chose between them by height.
+	{
+		rec := block_index_to_record(entry)
+		storage.index_db_put(&cs.index_db, rec)
+	}
 
 	pop(&cs.active_chain)
 	if cs.block_event != nil {
@@ -1441,6 +1470,10 @@ accept_block :: proc(cs: ^Chain_State, block: ^wire.Block) -> Chain_Error {
 		return herr
 	}
 
+	if .Valid_Chain in entry.status || .Has_Data in entry.status {
+		return .Block_Already_Known
+	}
+
 	// If this block was staged in RAM for a later connect, the atomic store+connect
 	// path supersedes it — drop the stale staged copy so it isn't leaked.
 	if entry.buffered {
@@ -1464,8 +1497,19 @@ accept_block :: proc(cs: ^Chain_State, block: ^wire.Block) -> Chain_Error {
 	entry.data_size = loc.data_size
 	entry.status += {.Has_Data}
 
-	// Connect block
-	return connect_block(cs, block, entry)
+	// Extends the tip: connect it.
+	tip_hash, tip_height := chain_tip(cs)
+	if entry.height == tip_height + 1 && (entry.height == 0 || entry.prev_hash == tip_hash) {
+		return connect_block(cs, block, entry)
+	}
+
+	// Anything else (submitblock with a competing or an old block) is only
+	// stored. It used to be connected regardless, on top of whatever the tip
+	// was. Record where the data is, then switch to its branch if that is now
+	// the most-work chain with all its blocks available.
+	rec := block_index_to_record(entry)
+	storage.index_db_put(&cs.index_db, rec)
+	return activate_best_chain(cs)
 }
 
 // Stage a downloaded block in RAM without connecting it or touching disk.
@@ -1474,7 +1518,9 @@ accept_block :: proc(cs: ^Chain_State, block: ^wire.Block) -> Chain_Error {
 // NOT marked Has_Data until it is actually on disk, so a crash before it connects
 // just re-downloads it — the recovery invariant (every persisted/connected block
 // has on-disk data) is preserved. Used during sync for out-of-order arrivals.
-buffer_block :: proc(cs: ^Chain_State, block: ^wire.Block) -> Chain_Error {
+// `raw`, when given, is the block's exact canonical serialization (the P2P
+// message it was parsed from) and is copied instead of serializing again.
+buffer_block :: proc(cs: ^Chain_State, block: ^wire.Block, raw: []byte = nil) -> Chain_Error {
 	header := block.header
 	entry, herr := accept_block_header(cs, &header)
 	if herr != .None {
@@ -1486,13 +1532,19 @@ buffer_block :: proc(cs: ^Chain_State, block: ^wire.Block) -> Chain_Error {
 		return .None
 	}
 
-	// Serialize once into a buffer we own until the block connects.
-	w := wire.writer_init()
-	defer wire.writer_destroy(&w)
-	wire.serialize_block(&w, block)
-	src := wire.writer_bytes(&w)
-	buf := make([]byte, len(src))
-	copy(buf, src)
+	// One buffer we own until the block connects.
+	buf: []byte
+	if len(raw) > 0 {
+		buf = make([]byte, len(raw))
+		copy(buf, raw)
+	} else {
+		w := wire.writer_init()
+		defer wire.writer_destroy(&w)
+		wire.serialize_block(&w, block)
+		src := wire.writer_bytes(&w)
+		buf = make([]byte, len(src))
+		copy(buf, src)
+	}
 
 	cs.block_buffer[entry.hash] = buf
 	cs.block_buffer_bytes += len(buf)
@@ -1535,11 +1587,18 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 	// Per-block scratch arena: each block deserialization allocates txs, scripts,
 	// and witness data. Without per-iteration cleanup, connecting thousands of
 	// blocks leaks gigabytes into the caller's temp_allocator.
-	block_arena_buf := make([]byte, 64 * 1024 * 1024) // 64 MB scratch
-	defer delete(block_arena_buf)
-	block_arena: mem.Arena
-	mem.arena_init(&block_arena, block_arena_buf)
-	block_alloc := mem.arena_allocator(&block_arena)
+	// The arena lives in the chain state and GROWS: this used to be a fresh,
+	// zero-filled 64 MB heap block on every call (one call per received
+	// block), and a fixed one — a block whose working set passed 64 MB got
+	// nil allocations.
+	if !cs.pending_arena_ready {
+		if aerr := virtual.arena_init_growing(&cs.pending_arena, 16 * 1024 * 1024); aerr != nil {
+			return 0, .Storage_Error
+		}
+		cs.pending_arena_ready = true
+	}
+	defer virtual.arena_free_all(&cs.pending_arena)
+	block_alloc := virtual.arena_allocator(&cs.pending_arena)
 
 	// Limit blocks per call so the caller (P2P thread) isn't blocked too long.
 	// Remaining blocks are picked up on the next incoming block message.
@@ -1552,7 +1611,7 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 		genesis_hash := cs.block_index.genesis.hash
 		// Check if block 1 (child of genesis) exists and has data available —
 		// either already on disk (Has_Data) or staged in RAM (buffered).
-		child := cs.block_index.by_prev[genesis_hash]
+		child := block_index_next(&cs.block_index, genesis_hash, 0)
 		if child != nil && (.Has_Data in child.status || child.buffered) {
 			cs.block_index.genesis.status += {.Valid_Chain}
 			append(&cs.active_chain, genesis_hash)
@@ -1566,20 +1625,9 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 	for connected < MAX_CONNECT_BATCH {
 		tip_hash, _ := chain_tip(cs)
 
-		// O(1) child lookup via by_prev index.
-		next_entry := cs.block_index.by_prev[tip_hash]
-		// by_prev remembers one child per block. If that child was marked
-		// invalid (invalidateblock, or a failed reorg branch), follow the
-		// best header's path instead when it runs through this tip.
-		if next_entry != nil && .Failed in next_entry.status {
-			next_entry = nil
-			tip_height := len(cs.active_chain) - 1
-			if bh := cs.block_index.best_header; bh != nil && bh.height > tip_height {
-				if a := block_index_get_ancestor(bh, tip_height + 1); a != nil && a.prev_hash == tip_hash && .Failed not_in a.status {
-					next_entry = a
-				}
-			}
-		}
+		// The child on the way to the best header (or the remembered one);
+		// never a block marked invalid.
+		next_entry := block_index_next(&cs.block_index, tip_hash, len(cs.active_chain) - 1)
 		if next_entry == nil || .Valid_Chain in next_entry.status {
 			return connected, .None
 		}
@@ -1602,7 +1650,7 @@ connect_pending_blocks :: proc(cs: ^Chain_State, redownload: ^[dynamic]Hash256 =
 
 		// Reset arena for this block — frees block data AND connect_block's
 		// temp allocations (seen map, undo_coins, spent_outputs) from prev iteration.
-		mem.arena_free_all(&block_arena)
+		virtual.arena_free_all(&cs.pending_arena)
 		context.temp_allocator = block_alloc
 
 		// Read block from disk (with pre-computed txids from raw bytes).
@@ -1797,23 +1845,100 @@ _rollback_applied_txs :: proc(cs: ^Chain_State, block: ^wire.Block, txids: []Has
 // those flags so connect_pending_blocks can replay them.
 _recover_from_meta :: proc(cs: ^Chain_State) {
 	meta_hash, meta_height, ok := _read_meta_tip(&cs.store)
-	if !ok {
-		// No meta tip yet (fresh DB) — nothing to recover.
-		return
-	}
 
-	// Find the highest Valid_Chain entry in the block index.
+	// The tip the index believes in: the most-work entry marked Valid_Chain.
 	best_valid: ^Block_Index_Entry = nil
 	for _, entry in cs.block_index.entries {
 		if .Valid_Chain in entry.status {
-			if best_valid == nil || entry.height > best_valid.height {
+			if best_valid == nil {
+				best_valid = entry
+				continue
+			}
+			cmp := consensus.u256_compare(entry.chain_work, best_valid.chain_work)
+			if cmp > 0 || (cmp == 0 && entry.height > best_valid.height) {
 				best_valid = entry
 			}
 		}
 	}
 
+	if !ok {
+		// No tip marker: nothing was ever flushed. On a fresh datadir there is
+		// nothing connected either. But if the node was killed before its
+		// FIRST flush, the index already says blocks are connected while the
+		// UTXO database holds nothing (or the first chunks of a flush that
+		// never committed). Start over from the block files: empty the UTXO
+		// set and un-connect everything; the startup drain replays it.
+		if best_valid == nil || best_valid.height == 0 {
+			return
+		}
+		log.warnf("Crash recovery: %d block(s) connected but no UTXO flush ever completed — replaying them from the block files", best_valid.height)
+		swept := storage.utxo_db_sweep_above_height(&cs.utxo_db, -1)
+		if swept > 0 {
+			log.warnf("Crash recovery: removed %d UTXO(s) left by the interrupted first flush", swept)
+		}
+		for _, entry in cs.block_index.entries {
+			if .Valid_Chain in entry.status {
+				entry.status -= {.Valid_Chain}
+				rec := block_index_to_record(entry)
+				storage.index_db_put(&cs.index_db, rec)
+			}
+		}
+		return
+	}
+
 	if best_valid == nil {
 		return
+	}
+
+	// The block the UTXO database was last committed at.
+	meta_entry, meta_known := cs.block_index.entries[meta_hash]
+	if !meta_known {
+		log.errorf("Crash recovery: the UTXO set is at block %x (height %d) but the block index does not know that block — refusing to start (reindex or resync needed)", meta_hash[:8], meta_height)
+		cs.recovery_failed = true
+		return
+	}
+
+	// `base` = the block the UTXO set is rolled back to. Normally the index
+	// tip descends from the flushed tip and base IS the flushed tip. After a
+	// crash during (or right after) a reorg the two are on different
+	// branches: the database may hold any mix of the old branch's state and
+	// writes of the new one, so both are undone down to their fork point.
+	base := meta_entry
+	descends := best_valid.height >= meta_entry.height && block_index_get_ancestor(best_valid, meta_entry.height) == meta_entry
+	if !descends {
+		x, y := best_valid, meta_entry
+		if x.height > y.height { x = block_index_get_ancestor(x, y.height) }
+		if y != nil && x != nil && y.height > x.height { y = block_index_get_ancestor(y, x.height) }
+		for x != nil && y != nil && x != y {
+			x = x.prev
+			y = y.prev
+		}
+		if x == nil || y == nil {
+			log.errorf("Crash recovery: index tip %d and flushed tip %d share no ancestor — refusing to start", best_valid.height, meta_height)
+			cs.recovery_failed = true
+			return
+		}
+		base = x
+		log.warnf("Crash recovery: index tip (height %d) is not on the flushed tip's chain (height %d) — rolling both back to their fork at height %d",
+			best_valid.height, meta_height, base.height)
+		// The rolling stats describe the set at the flushed tip, not at the fork.
+		storage.ldb_del(cs.store.chainstate_db, cs.store.sync_opts, transmute([]byte)string(UTXO_STATS_KEY))
+	}
+
+	cs.coins.stats_keep_key = descends
+	defer cs.coins.stats_keep_key = false
+
+	// Everything to undo, newest first per branch: the index branch, then
+	// (after a reorg only) the flushed branch.
+	to_undo := make([dynamic]^Block_Index_Entry, 0, 64, context.allocator)
+	defer delete(to_undo)
+	for e := best_valid; e != nil && e != base; e = e.prev {
+		append(&to_undo, e)
+	}
+	if !descends {
+		for e := meta_entry; e != nil && e != base; e = e.prev {
+			append(&to_undo, e)
+		}
 	}
 
 	// If the block index extends beyond the meta tip, the UTXO set on disk
@@ -1827,10 +1952,10 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 	// subset of writes landed (Bitcoin Core's ReplayBlocks approach).
 	// Blocks in this range are above the last flush point, so pruning has
 	// never touched their block/undo data.
-	if best_valid.height > meta_height {
+	if len(to_undo) > 0 {
 		Boot_Stage = "Recovering from unclean shutdown (rolling back blocks)"
-		log.infof("Crash recovery: index tip %d > meta tip %d, rolling back %d blocks via undo data",
-			best_valid.height, meta_height, best_valid.height - meta_height)
+		log.infof("Crash recovery: index tip %d, flushed tip %d — rolling back %d block(s) to height %d via undo data",
+			best_valid.height, meta_height, len(to_undo), base.height)
 
 		// The rolled-back range (meta_height, best_valid.height] is where a
 		// pre-crash partial flush may have stranded coins in the DB. Those blocks
@@ -1838,18 +1963,20 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 		// the crash tip must NOT be marked Fresh (else a later spend leaks the
 		// stale DB copy — the 775k-805k UTXO inflation, 2026-07-09). Coins above
 		// this mark are genuinely new (clean DB) and keep the Fresh fast path.
-		cs.coins.fresh_unsafe_at_or_below = best_valid.height
+		cs.coins.fresh_unsafe_at_or_below = max(best_valid.height, meta_height)
 
 		// Records written before format v3 lack undo locations — rebuild
 		// them from the rev files before rolling back.
 		needs_rebuild := false
-		for entry := best_valid; entry != nil && entry.height > meta_height; entry = entry.prev {
+		for entry in to_undo {
 			if .Has_Undo in entry.status && entry.undo_size == 0 {
 				needs_rebuild = true
 				break
 			}
 		}
-		if needs_rebuild && !_rebuild_undo_locations(cs, meta_height, best_valid) {
+		// (The rebuild aligns the rev stream with ONE chain; it cannot serve
+		// a two-branch rollback.)
+		if needs_rebuild && (!descends || !_rebuild_undo_locations(cs, meta_height, best_valid)) {
 			// REFUSE to run: proceeding once advanced the meta tip over an
 			// unreconciled UTXO set (bookmark said 734,886, data didn't),
 			// converting a repairable state into a lying one.
@@ -1870,10 +1997,10 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 		cs.coins.budget = min(cs.coins.budget, RECOVERY_COINS_BUDGET_CAP) // bound rollback memory
 		defer cs.coins.budget = saved_budget
 
-		Boot_Rollback_Total = best_valid.height - meta_height
+		Boot_Rollback_Total = len(to_undo)
 		Boot_Rollback_Done = 0
-		Boot_Target = meta_height // rolling back DOWN toward the meta tip
-		for entry := best_valid; entry != nil && entry.height > meta_height; entry = entry.prev {
+		Boot_Target = base.height // rolling back DOWN toward the base
+		for entry in to_undo {
 			Boot_Rollback_Done += 1
 			Boot_Height = entry.height
 			if Boot_Rollback_Done % 5000 == 0 {
@@ -1901,8 +2028,10 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 		}
 
 		// Final flush: commit any remaining corrections so the UTXO set on disk
-		// is exactly @meta_height BEFORE the index tip is stripped down to it.
-		if ferr := coins_cache_flush(&cs.coins, meta_hash, meta_height); ferr != .None {
+		// is exactly @base BEFORE the index tip is stripped down to it. (The
+		// mid-rollback flushes above keep the OLD tip marker, so an interrupted
+		// recovery starts again from the same place.)
+		if ferr := coins_cache_flush(&cs.coins, base.hash, base.height); ferr != .None {
 			log.errorf("Crash recovery: final rollback flush failed (%v) — refusing to start", ferr)
 			cs.recovery_failed = true
 			return
@@ -1916,10 +2045,10 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 		// above meta_height provably cannot exist @meta_height, so sweep-delete
 		// any that remain. The cache holds only <=meta_height live entries here, so
 		// this touches nothing it knows about. O(DB) but recovery is rare.
-		swept := storage.utxo_db_sweep_above_height(&cs.utxo_db, meta_height)
+		swept := storage.utxo_db_sweep_above_height(&cs.utxo_db, base.height)
 		if swept > 0 {
-			log.warnf("Crash recovery: swept %d stray UTXO(s) created above meta tip %d (partial-flush stragglers)",
-				swept, meta_height)
+			log.warnf("Crash recovery: swept %d stray UTXO(s) created above height %d (partial-flush stragglers)",
+				swept, base.height)
 		}
 
 		// Drop the cache so the forward replay reads the swept DB as the sole
@@ -1930,7 +2059,7 @@ _recover_from_meta :: proc(cs: ^Chain_State) {
 		coins_cache_evict_all(&cs.coins)
 
 		for _, entry in cs.block_index.entries {
-			if .Valid_Chain in entry.status && entry.height > meta_height {
+			if .Valid_Chain in entry.status && entry.height > base.height {
 				entry.status -= {.Valid_Chain}
 				// PERSIST the strip: in-memory-only stripping left the DB
 				// records claiming Valid_Chain up to the crash tip, so every
@@ -2160,17 +2289,28 @@ _rollback_block_for_recovery :: proc(cs: ^Chain_State, entry: ^Block_Index_Entry
 		data_offset = entry.data_offset,
 		data_size   = entry.data_size,
 	}
+	// A block the index knows but whose bytes are not (all) on disk. Every
+	// flush fsyncs the block files BEFORE it writes anything to the UTXO
+	// database, so a block that did not survive (power cut) cannot have left
+	// any effect there: there is nothing to undo. Skip it and have it
+	// downloaded again. (If the file is instead damaged, the replay that
+	// follows fails loudly on the first input it cannot find — never silently.)
+	skip_unreadable :: proc(cs: ^Chain_State, entry: ^Block_Index_Entry, why: string) -> Chain_Error {
+		log.warnf("recovery rollback %d: block data unreadable (%s) — nothing of it can be in the UTXO set; it will be downloaded again", entry.height, why)
+		entry.status -= {.Has_Data, .Has_Undo}
+		rec := block_index_to_record(entry)
+		storage.index_db_put(&cs.index_db, rec)
+		free_all(context.temp_allocator)
+		return .None
+	}
 	raw, rerr := storage.block_db_read_raw(&cs.block_db, loc, context.temp_allocator)
 	if rerr != .None {
-		log.errorf("recovery rollback %d: block read failed (%v) file=%d off=%d size=%d",
-			entry.height, rerr, entry.file_num, entry.data_offset, entry.data_size)
-		return .Storage_Error
+		return skip_unreadable(cs, entry, "read failed")
 	}
 	r := wire.reader_init(raw)
 	block, derr := wire.deserialize_block(&r, context.temp_allocator)
 	if derr != nil {
-		log.errorf("recovery rollback %d: block deserialize failed (%v)", entry.height, derr)
-		return .Storage_Error
+		return skip_unreadable(cs, entry, "does not parse")
 	}
 
 	undo: Block_Undo
@@ -2245,18 +2385,48 @@ _rebuild_active_chain :: proc(cs: ^Chain_State) {
 		return
 	}
 
-	// Find the tip: entry with highest height that has Valid_Chain status
+	// The tip is the block the UTXO set was committed at (recovery has just
+	// brought the two into agreement). The index alone cannot say: after a
+	// reorg, blocks of both branches may still be marked Valid_Chain, and
+	// "highest marked block" picked between them by height.
 	tip: ^Block_Index_Entry = nil
-	for _, entry in cs.block_index.entries {
-		if .Valid_Chain in entry.status {
-			if tip == nil || entry.height > tip.height {
-				tip = entry
+	from_meta := false
+	if meta_hash, _, ok := _read_meta_tip(&cs.store); ok {
+		if e, found := cs.block_index.entries[meta_hash]; found {
+			tip = e
+			from_meta = true
+		}
+	}
+	if tip == nil {
+		// No tip marker (fresh datadir): fall back to the index.
+		for _, entry in cs.block_index.entries {
+			if .Valid_Chain in entry.status {
+				if tip == nil || entry.height > tip.height {
+					tip = entry
+				}
 			}
 		}
 	}
 
 	if tip == nil {
 		return
+	}
+	defer if from_meta {
+		// Make the index agree: every block of this chain is connected, no
+		// other block is. (Fixes marks left by reorgs of older versions.)
+		for _, entry in cs.block_index.entries {
+			on_chain := entry.height < len(cs.active_chain) && cs.active_chain[entry.height] == entry.hash
+			if on_chain == (.Valid_Chain in entry.status) {
+				continue
+			}
+			if on_chain {
+				entry.status += {.Valid_Chain}
+			} else {
+				entry.status -= {.Valid_Chain}
+			}
+			rec := block_index_to_record(entry)
+			storage.index_db_put(&cs.index_db, rec)
+		}
 	}
 
 	// Walk from tip to genesis to collect the chain

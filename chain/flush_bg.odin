@@ -54,7 +54,7 @@ coins_cache_flush_begin :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height:
 	cc.frozen = cc.cache
 	cc.frozen_arena = cc.script_arena
 	cc.frozen_mem = max(cc.mem_usage, int(cc.frozen_arena.total_used) + len(cc.frozen) * CACHE_ENTRY_OVERHEAD)
-	cc.cache = make(map[wire.Outpoint]Cache_Entry, 1024, cc.allocator)
+	cc.cache = make(map[wire.Outpoint]Cache_Entry, _next_cache_capacity(len(cc.frozen)), cc.allocator)
 	cc.script_arena = {}
 	_ = virtual.arena_init_growing(&cc.script_arena, 64 * 1024 * 1024)
 	cc.mem_usage = 0
@@ -264,6 +264,19 @@ _pre_flush_sync :: proc(cc: ^Coins_Cache) -> bool {
 	for mgr in cc.sync_files {
 		if mgr != nil && storage.flat_file_sync(mgr) != .None {
 			log.errorf("UTXO flush: could not sync block/undo files to disk — not writing a new tip")
+			return false
+		}
+	}
+	// The block index too: its records are written unsynced as blocks connect,
+	// and the tip about to be committed must never be ahead of the index that
+	// describes it (after a power cut the node would find a UTXO set for
+	// blocks its index does not know). One synced write flushes the index
+	// database's log, including everything written before it. The key is not
+	// 32 bytes, so the index loader skips it.
+	if cc.db != nil && cc.db.store != nil && cc.db.store.index_db != nil {
+		key := transmute([]byte)string("idxsync")
+		if storage.ldb_put(cc.db.store.index_db, cc.db.store.sync_opts, key, {1}) != .None {
+			log.errorf("UTXO flush: could not sync the block index to disk — not writing a new tip")
 			return false
 		}
 	}

@@ -46,7 +46,7 @@ utxo_db_get :: proc(db: ^UTXO_DB, outpoint: wire.Outpoint, allocator := context.
 utxo_db_put :: proc(db: ^UTXO_DB, outpoint: wire.Outpoint, coin: UTXO_Coin) -> Storage_Error {
 	key := _utxo_key(outpoint)
 	total_size := 13 + 5 + len(coin.script)
-	value_buf: [10240]byte
+	value_buf: [10240]byte = --- // every byte used is written by the encoder; zeroing 10 KB per coin dominated the flush
 	if total_size <= 10240 {
 		value_len := _utxo_encode_value_into(value_buf[:], coin)
 		return ldb_put(db.store.chainstate_db, db.store.write_opts, key[:], value_buf[:value_len])

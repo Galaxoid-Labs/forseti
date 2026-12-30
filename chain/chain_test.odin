@@ -3107,3 +3107,273 @@ test_coin_stats_index_matches_utxo_set :: proc(t: ^testing.T) {
 	testing.expect(t, ix.cur == at_100 && ix.best_height == 100, "rewound to height 100")
 	check(t, &cs, &cb0, "after rewind")
 }
+
+// --- 2026-12-30: forks, off-tip blocks and recovery ---
+
+// NOTE: test blocks live in the temp allocator, which a restart's recovery
+// resets — take the txids BEFORE reopening the chain state.
+_coin_exists :: proc(cs: ^Chain_State, txid: Hash256) -> bool {
+	_, found := coins_cache_get(&cs.coins, wire.Outpoint{hash = txid, index = 0})
+	return found
+}
+
+_cb_exists :: proc(cs: ^Chain_State, block: ^wire.Block) -> bool {
+	_, found := coins_cache_get(&cs.coins, wire.Outpoint{hash = wire.tx_id(&block.txs[0]), index = 0})
+	return found
+}
+
+// A block handed to accept_block that does not extend the tip (submitblock
+// with a competing block) must be stored, not applied on top of the tip.
+@(test)
+test_accept_block_off_tip_is_stored_then_reorged :: proc(t: ^testing.T) {
+	dir := make_test_dir("offtip")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	prev := HASH_ZERO
+	a: [3]wire.Block
+	for i in 0 ..< 3 {
+		a[i] = make_chain_block(i, prev, &params)
+		testing.expect_value(t, accept_block(&cs, &a[i]), Chain_Error.None)
+		prev = wire.block_header_hash(&a[i].header)
+	}
+	a_tip, _ := chain_tip(&cs)
+	fork := cs.active_chain[0]
+
+	// A competing block at height 1: same work as A1, so no reorg.
+	s1 := make_chain_block(1, fork, &params, t_off = 4242)
+	testing.expect_value(t, accept_block(&cs, &s1), Chain_Error.None)
+	tip, h := chain_tip(&cs)
+	testing.expect_value(t, h, 2)
+	testing.expect(t, tip == a_tip, "tip must not move for a side-branch block")
+	testing.expect(t, !_cb_exists(&cs, &s1), "side-branch coinbase must not enter the UTXO set")
+	testing.expect(t, _cb_exists(&cs, &a[2]), "active chain untouched")
+	testing.expect_value(t, accept_block(&cs, &s1), Chain_Error.Block_Already_Known)
+
+	// Extend the side branch past A: the third block makes it heavier.
+	s2 := make_chain_block(2, wire.block_header_hash(&s1.header), &params, t_off = 4242)
+	testing.expect_value(t, accept_block(&cs, &s2), Chain_Error.None)
+	_, h = chain_tip(&cs)
+	testing.expect_value(t, h, 2)
+	testing.expect(t, !_cb_exists(&cs, &s2), "equal work: still not connected")
+	s3 := make_chain_block(3, wire.block_header_hash(&s2.header), &params, t_off = 4242)
+	testing.expect_value(t, accept_block(&cs, &s3), Chain_Error.None)
+	tip, h = chain_tip(&cs)
+	testing.expect_value(t, h, 3)
+	testing.expect(t, tip == wire.block_header_hash(&s3.header), "heavier side branch becomes the chain")
+	testing.expect(t, _cb_exists(&cs, &s1) && _cb_exists(&cs, &s3), "side branch connected")
+	testing.expect(t, !_cb_exists(&cs, &a[1]) && !_cb_exists(&cs, &a[2]), "old branch disconnected")
+
+	// connect_block itself refuses a block that is not the tip's child.
+	stray := make_chain_block(2, wire.block_header_hash(&a[1].header), &params, t_off = 99)
+	e, herr := accept_block_header(&cs, &stray.header)
+	testing.expect_value(t, herr, Chain_Error.None)
+	testing.expect_value(t, connect_block(&cs, &stray, e), Chain_Error.Invalid_Prev_Block)
+}
+
+// After a reorg and a restart the node must be on the branch its UTXO set
+// belongs to, with the old branch no longer marked connected.
+@(test)
+test_restart_after_reorg :: proc(t: ^testing.T) {
+	dir := make_test_dir("reorg_restart")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+
+	a: [3]wire.Block
+	a_txid: [3]Hash256
+	b_tip: Hash256
+	old_hashes: [2]Hash256
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		prev := HASH_ZERO
+		for i in 0 ..< 3 {
+			a[i] = make_chain_block(i, prev, &params)
+			a_txid[i] = wire.tx_id(&a[i].txs[0])
+			testing.expect_value(t, accept_block(&cs, &a[i]), Chain_Error.None)
+			prev = wire.block_header_hash(&a[i].header)
+		}
+		old_hashes = {wire.block_header_hash(&a[1].header), wire.block_header_hash(&a[2].header)}
+		b_tip = _store_branch(t, &cs, &params, 1, cs.active_chain[0], 3, t_off = 5151)
+		testing.expect_value(t, activate_best_chain(&cs), Chain_Error.None)
+		tip, _ := chain_tip(&cs)
+		testing.expect(t, tip == b_tip, "reorged to B")
+
+		// What an older version left behind: the old branch still marked.
+		for hsh in old_hashes {
+			e := cs.block_index.entries[hsh]
+			e.status += {.Valid_Chain}
+			storage.index_db_put(&cs.index_db, block_index_to_record(e))
+		}
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		defer chain_state_destroy(&cs)
+		tip, h := chain_tip(&cs)
+		testing.expect_value(t, h, 3)
+		testing.expect(t, tip == b_tip, "restart stays on the reorged branch")
+		for hsh in old_hashes {
+			testing.expect(t, .Valid_Chain not_in cs.block_index.entries[hsh].status, "old branch no longer marked connected")
+		}
+		testing.expect(t, !_coin_exists(&cs, a_txid[2]), "old branch coin absent")
+		testing.expect(t, _coin_exists(&cs, a_txid[0]), "shared coin present")
+	}
+}
+
+// Killed before the first UTXO flush: the index says blocks are connected,
+// the UTXO database is empty. The chain must be replayed from the block files.
+@(test)
+test_recovery_when_nothing_was_ever_flushed :: proc(t: ^testing.T) {
+	dir := make_test_dir("noflush")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+
+	blocks: [5]wire.Block
+	txids: [5]Hash256
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		prev := HASH_ZERO
+		for i in 0 ..< 5 {
+			blocks[i] = make_chain_block(i, prev, &params)
+			txids[i] = wire.tx_id(&blocks[i].txs[0])
+			testing.expect_value(t, accept_block(&cs, &blocks[i]), Chain_Error.None)
+			prev = wire.block_header_hash(&blocks[i].header)
+		}
+		cs.abandon_on_destroy = true
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		defer chain_state_destroy(&cs)
+		_, h := chain_tip(&cs)
+		testing.expect_value(t, h, 4)
+		for i in 1 ..< 5 {
+			testing.expect(t, _coin_exists(&cs, txids[i]), fmt.tprintf("coinbase %d is back after the replay", i))
+		}
+	}
+}
+
+// Killed after a reorg but before the next flush: the UTXO database is at the
+// OLD tip, the index is on the new branch. Both are rolled back to the fork
+// and the new branch is replayed.
+@(test)
+test_recovery_after_unflushed_reorg :: proc(t: ^testing.T) {
+	dir := make_test_dir("reorg_crash")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+
+	a: [5]wire.Block
+	a_txid: [5]Hash256
+	b_tip: Hash256
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		prev := HASH_ZERO
+		for i in 0 ..< 5 {
+			a[i] = make_chain_block(i, prev, &params)
+			a_txid[i] = wire.tx_id(&a[i].txs[0])
+			testing.expect_value(t, accept_block(&cs, &a[i]), Chain_Error.None)
+			prev = wire.block_header_hash(&a[i].header)
+		}
+		testing.expect(t, flush_chainstate(&cs), "flush at the old tip")
+
+		b_tip = _store_branch(t, &cs, &params, 2, cs.active_chain[1], 5, t_off = 6161)
+		testing.expect_value(t, activate_best_chain(&cs), Chain_Error.None)
+		tip, h := chain_tip(&cs)
+		testing.expect_value(t, h, 6)
+		testing.expect(t, tip == b_tip, "reorged to B")
+		cs.abandon_on_destroy = true
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		defer chain_state_destroy(&cs)
+		tip, h := chain_tip(&cs)
+		testing.expect_value(t, h, 6)
+		testing.expect(t, tip == b_tip, "recovered onto the new branch")
+		testing.expect(t, _coin_exists(&cs, a_txid[1]), "shared block's coin kept")
+		for i in 2 ..< 5 {
+			testing.expect(t, !_coin_exists(&cs, a_txid[i]), fmt.tprintf("old-branch coin %d removed", i))
+		}
+		testing.expect(t, check_utxo_consistency(&cs), "UTXO set is consistent after recovery")
+	}
+}
+
+// At a fork, the child that has block data must be found even when another
+// child (headers only) was seen first.
+@(test)
+test_next_block_prefers_the_sibling_with_data :: proc(t: ^testing.T) {
+	dir := make_test_dir("fork_next")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	prev := HASH_ZERO
+	for i in 0 ..< 3 {
+		block := make_chain_block(i, prev, &params)
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev = wire.block_header_hash(&block.header)
+	}
+
+	// Header only, seen first (so it is the best header and the by_prev child).
+	x := make_chain_block(3, prev, &params, t_off = 1)
+	_, herr := accept_block_header(&cs, &x.header)
+	testing.expect_value(t, herr, Chain_Error.None)
+	// The block that actually arrives.
+	y := make_chain_block(3, prev, &params, t_off = 2)
+	testing.expect_value(t, buffer_block(&cs, &y), Chain_Error.None)
+
+	n, cerr := connect_pending_blocks(&cs)
+	testing.expect_value(t, cerr, Chain_Error.None)
+	testing.expect_value(t, n, 1)
+	tip, h := chain_tip(&cs)
+	testing.expect_value(t, h, 3)
+	testing.expect(t, tip == wire.block_header_hash(&y.header), "connected the sibling that has data")
+}
+
+// Crash recovery used to delete the rolling UTXO counters (its flushes ran
+// before they were loaded), turning gettxoutsetinfo into a full scan forever.
+@(test)
+test_recovery_keeps_rolling_utxo_stats :: proc(t: ^testing.T) {
+	dir := make_test_dir("stats_crash")
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+	want_count, want_amount: i64
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		prev := HASH_ZERO
+		for i in 0 ..< 8 {
+			block := make_chain_block(i, prev, &params)
+			testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+			prev = wire.block_header_hash(&block.header)
+			if i == 4 {
+				testing.expect(t, flush_chainstate(&cs), "flush at height 4")
+			}
+		}
+		testing.expect(t, cs.coins.stats_valid, "stats tracked from genesis")
+		want_count, want_amount = cs.coins.stat_count, cs.coins.stat_amount
+		cs.abandon_on_destroy = true
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+		defer chain_state_destroy(&cs)
+		_, h := chain_tip(&cs)
+		testing.expect_value(t, h, 7)
+		testing.expect(t, cs.coins.stats_valid, "stats still valid after crash recovery")
+		testing.expect_value(t, cs.coins.stat_count, want_count)
+		testing.expect_value(t, cs.coins.stat_amount, want_amount)
+	}
+}

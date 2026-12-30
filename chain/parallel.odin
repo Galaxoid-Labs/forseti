@@ -42,44 +42,68 @@ Script_Check_Batch :: struct {
 	caches: [dynamic]script.Sighash_Cache, // one per non-coinbase tx
 }
 
-// Thread pool worker: verifies a single script check.
+// A run of consecutive checks handed to one pool task. One task per CHECK
+// (as it was) costs a task allocation, a pool-mutex round trip, an arena
+// acquire/release and a wait-group update per input — tens of thousands per
+// block, all contended.
+Script_Check_Chunk :: struct {
+	checks:  []Script_Check,
+	base:    int, // index of checks[0] in the block's check list
+	control: ^Script_Check_Control,
+}
+
+// Checks per task are sized so each worker gets several tasks (script costs
+// are uneven: one slow tapscript must not leave the other workers idle).
+SCRIPT_CHUNKS_PER_WORKER :: 8
+SCRIPT_CHUNK_MAX         :: 64
+
+// Thread pool worker: verifies one chunk of script checks.
 //
 // ORDERING: wait_group_done is the linearization point — the moment it fires,
 // the dispatching thread's wait returns and the memory holding the checks,
-// control struct, and task data may be recycled. Everything the worker needs
-// (cs, wg) is captured into locals first, and ALL cleanup (arena free/release)
-// happens before done. Nothing shared may be touched after done. A defer here
-// runs after done and is a use-after-free.
+// chunks, control struct, and task data may be recycled. Everything the worker
+// needs (cs, wg) is captured into locals first, and ALL cleanup (arena
+// free/release) happens before done. Nothing shared may be touched after
+// done. A defer here runs after done and is a use-after-free.
 script_check_worker :: proc(task: thread.Task) {
-	check := cast(^Script_Check)task.data
-	cs := check.control.cs
-	wg := check.control.wg
+	chunk := cast(^Script_Check_Chunk)task.data
+	ctrl := chunk.control
+	cs := ctrl.cs
+	wg := ctrl.wg
 
 	// Acquire a growing arena from the pool (grows past its 8 MB initial block
 	// for oversized tapscripts; free_all releases the overflow blocks).
 	arena := _arena_pool_acquire(cs)
 	context.temp_allocator = virtual.arena_allocator(arena)
 
-	verifier := script.Script_Verifier {
-		tx            = check.tx,
-		input_idx     = check.input_idx,
-		amount        = check.amount,
-		flags         = check.flags,
-		spent_outputs = check.spent_outputs,
-		sighash_cache = check.sighash_cache,
-	}
+	for i in 0 ..< len(chunk.checks) {
+		// Another worker already found the block invalid: nothing left to learn.
+		if sync.atomic_load(&ctrl.first_error) != 0 {
+			break
+		}
+		check := &chunk.checks[i]
+		verifier := script.Script_Verifier {
+			tx            = check.tx,
+			input_idx     = check.input_idx,
+			amount        = check.amount,
+			flags         = check.flags,
+			spent_outputs = check.spent_outputs,
+			sighash_cache = check.sighash_cache,
+		}
 
-	serr := script.verify_script(&verifier, check.script_sig, check.script_pubkey, check.witness)
+		serr := script.verify_script(&verifier, check.script_sig, check.script_pubkey, check.witness)
+		virtual.arena_free_all(arena)
 
-	if serr != .None {
-		// First error wins — store atomically.
-		_, ok := sync.atomic_compare_exchange_strong(&check.control.first_error, i32(0), i32(serr))
-		if ok {
-			sync.atomic_store(&check.control.error_check_idx, i32(task.user_index))
+		if serr != .None {
+			// First error wins — store atomically.
+			_, ok := sync.atomic_compare_exchange_strong(&ctrl.first_error, i32(0), i32(serr))
+			if ok {
+				sync.atomic_store(&ctrl.error_check_idx, i32(chunk.base + i))
+			}
+			break
 		}
 	}
 
-	virtual.arena_free_all(arena)
 	_arena_pool_release(cs, arena)
 	sync.wait_group_done(wg)
 }
@@ -147,17 +171,23 @@ verify_checks_parallel :: proc(
 		cs          = cs,
 	}
 
-	// Wire control into each check.
-	for i in 0 ..< len(checks) {
-		checks[i].control = &ctrl
+	// Cut the checks into chunks, one pool task each.
+	workers := max(cs.script_threads, 1)
+	chunk_size := clamp(len(checks) / (workers * SCRIPT_CHUNKS_PER_WORKER), 1, SCRIPT_CHUNK_MAX)
+	n_chunks := (len(checks) + chunk_size - 1) / chunk_size
+	chunks := make([]Script_Check_Chunk, n_chunks, context.temp_allocator)
+	for c in 0 ..< n_chunks {
+		lo := c * chunk_size
+		hi := min(lo + chunk_size, len(checks))
+		chunks[c] = Script_Check_Chunk{checks = checks[lo:hi], base = lo, control = &ctrl}
 	}
 
-	// Add all checks to the wait group before adding tasks.
-	sync.wait_group_add(wg, len(checks))
+	// Add all chunks to the wait group before adding tasks.
+	sync.wait_group_add(wg, n_chunks)
 
 	// Dispatch tasks to pool.
-	for i in 0 ..< len(checks) {
-		thread.pool_add_task(pool, context.allocator, script_check_worker, &checks[i], user_index = i)
+	for c in 0 ..< n_chunks {
+		thread.pool_add_task(pool, context.allocator, script_check_worker, &chunks[c], user_index = c)
 	}
 
 	// Block until all checks complete.

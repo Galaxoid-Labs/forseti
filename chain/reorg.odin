@@ -130,6 +130,8 @@ activate_best_chain :: proc(cs: ^Chain_State, allow_tie := false) -> Chain_Error
 			for j in i ..< len(branch) {
 				branch[j].status += {.Failed}
 				branch[j].status -= {.Valid_Chain}
+				frec := block_index_to_record(branch[j])
+				storage.index_db_put(&cs.index_db, frec)
 			}
 			// Undo the branch blocks we already connected (newest first).
 			for j := i - 1; j >= 0; j -= 1 {

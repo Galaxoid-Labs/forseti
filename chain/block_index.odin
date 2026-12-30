@@ -36,6 +36,10 @@ Block_Index_Entry :: struct {
 Block_Index :: struct {
 	entries:     map[Hash256]^Block_Index_Entry,
 	by_prev:     map[Hash256]^Block_Index_Entry, // prev_hash -> child entry (for O(1) next-block lookup)
+	// Parents with more than one child (forks — rare): every child, including
+	// the one in by_prev. Lets block_index_next find a sibling that has data
+	// when the remembered child never gets any.
+	siblings:    map[Hash256][dynamic]^Block_Index_Entry,
 	genesis:     ^Block_Index_Entry,
 	best_header: ^Block_Index_Entry,
 	allocator:   mem.Allocator,
@@ -46,6 +50,7 @@ block_index_init :: proc(capacity: int = 1024, allocator := context.allocator) -
 	idx: Block_Index
 	idx.entries = make(map[Hash256]^Block_Index_Entry, max(capacity, 1024), allocator)
 	idx.by_prev = make(map[Hash256]^Block_Index_Entry, max(capacity, 1024), allocator)
+	idx.siblings = make(map[Hash256][dynamic]^Block_Index_Entry, 16, allocator)
 	idx.allocator = allocator
 	return idx
 }
@@ -63,6 +68,10 @@ block_index_destroy :: proc(idx: ^Block_Index) {
 	delete(idx.slab)
 	delete(idx.entries)
 	delete(idx.by_prev)
+	for _, list in idx.siblings {
+		delete(list)
+	}
+	delete(idx.siblings)
 }
 
 MAX_PLAUSIBLE_HEIGHT :: 100_000_000 // ~1,900 years of 10-minute blocks
@@ -119,7 +128,7 @@ block_index_load :: proc(idx: ^Block_Index, db: ^storage.Index_DB) {
 			if found {
 				entry.prev = parent
 			}
-			idx.by_prev[entry.prev_hash] = entry
+			_index_link_child(idx, entry)
 		}
 		if entry.height > max_h { max_h = entry.height }
 	}
@@ -211,7 +220,10 @@ block_index_add :: proc(idx: ^Block_Index, header: ^wire.Block_Header, height: i
 	}
 
 	idx.entries[hash] = entry
-	idx.by_prev[header.prev_hash] = entry
+	// First child seen keeps the slot (a later sibling must not hide it);
+	// the best-header branch below takes it over when this one leads to more
+	// work. block_index_next is what forward walks should use.
+	_index_link_child(idx, entry)
 
 	// Set genesis if height 0
 	if height == 0 {
@@ -226,10 +238,62 @@ block_index_add :: proc(idx: ^Block_Index, header: ^wire.Block_Header, height: i
 	if .Valid_Header in status {
 		if idx.best_header == nil || consensus.u256_compare(entry.chain_work, idx.best_header.chain_work) > 0 {
 			idx.best_header = entry
+			idx.by_prev[header.prev_hash] = entry
 		}
 	}
 
 	return entry
+}
+
+// Record `entry` as a child of its parent: the first child takes the by_prev
+// slot; from the second on, all of them are also listed in `siblings`.
+_index_link_child :: proc(idx: ^Block_Index, entry: ^Block_Index_Entry) {
+	first, has := idx.by_prev[entry.prev_hash]
+	if !has || first == nil {
+		idx.by_prev[entry.prev_hash] = entry
+		return
+	}
+	if first == entry {
+		return
+	}
+	list := idx.siblings[entry.prev_hash]
+	if list == nil {
+		list = make([dynamic]^Block_Index_Entry, 0, 2, idx.allocator)
+		append(&list, first)
+	}
+	for e in list {
+		if e == entry { return }
+	}
+	append(&list, entry)
+	idx.siblings[entry.prev_hash] = list
+}
+
+// The block that follows `tip` (at `tip_height`) on the way forward: the child
+// that leads to the best header when the best header descends from the tip,
+// otherwise the remembered child. by_prev alone holds ONE child per block, so
+// at a fork it can point at a sibling that will never get data and hide the
+// one that has it; a block with data (on disk or staged) is preferred.
+// Blocks marked Failed are never returned.
+block_index_next :: proc(idx: ^Block_Index, tip_hash: Hash256, tip_height: int) -> ^Block_Index_Entry {
+	has_data :: proc(e: ^Block_Index_Entry) -> bool {
+		return e != nil && (.Has_Data in e.status || e.buffered)
+	}
+	on_best: ^Block_Index_Entry
+	if bh := idx.best_header; bh != nil && bh.height > tip_height {
+		if a := block_index_get_ancestor(bh, tip_height + 1); a != nil && a.prev_hash == tip_hash && .Failed not_in a.status {
+			on_best = a
+		}
+	}
+	remembered := idx.by_prev[tip_hash]
+	if remembered != nil && .Failed in remembered.status {
+		remembered = nil
+	}
+	if has_data(on_best) { return on_best }
+	if has_data(remembered) { return remembered }
+	for e in idx.siblings[tip_hash] {
+		if .Failed not_in e.status && has_data(e) { return e }
+	}
+	return on_best != nil ? on_best : remembered
 }
 
 // O(log n) ancestor lookup via skip list.
