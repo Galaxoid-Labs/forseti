@@ -545,6 +545,9 @@ _handle_sendrawtransaction :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_
 		case .RBF_Too_Many_Evictions:
 			msg = "RBF rejected: too many potential replacements (>100)"
 			code = .Verify_Error
+		case .RBF_Spends_Conflict:
+			msg = "RBF rejected: replacement spends a transaction it conflicts with"
+			code = .Verify_Error
 		case:
 			msg = fmt.tprintf("Mempool rejection: %v", mp_err)
 			code = .Verify_Error
@@ -580,7 +583,7 @@ _handle_getmempoolinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	obj["loaded"] = json.Value(json.Boolean(true))
 	obj["size"] = json.Value(json.Integer(count))
 	obj["bytes"] = json.Value(json.Integer(srv.mp.usage))
-	obj["usage"] = json.Value(json.Integer(srv.mp.usage))
+	obj["usage"] = json.Value(json.Integer(srv.mp.mem_usage))
 	obj["total_fee"] = json.Value(json.Float(_satoshi_to_btc(total_fee)))
 	obj["maxmempool"] = json.Value(json.Integer(srv.mp.config.max_mempool_mb * 1_000_000))
 	obj["mempoolminfee"] = json.Value(json.Float(_satoshi_to_btc(srv.mp.min_fee)))
@@ -1905,6 +1908,9 @@ _mempool_error_string :: proc(err: mempool.Mempool_Error) -> string {
 	case .RBF_Insufficient_Fee:    return "insufficient-fee"
 	case .RBF_Fee_Too_Low:         return "insufficient-fee"
 	case .RBF_Too_Many_Evictions:  return "too-many-potential-replacements"
+	case .RBF_Spends_Conflict:     return "bad-txns-spends-conflicting-tx"
+	case .Non_Final:               return "non-final"
+	case .Chain_Limit_Exceeded:    return "too-long-mempool-chain"
 	case:                          return "unknown"
 	}
 }
@@ -4258,37 +4264,42 @@ _select_template_txs :: proc(srv: ^RPC_Server) -> (selected: [dynamic]chain.Mine
 		return
 	}
 
-	sorted := make([dynamic]^mempool.Mempool_Entry, 0, len(srv.mp.entries), context.temp_allocator)
+	// Sort by effective feerate (fee + prioritisation delta) descending; ties
+	// by txid so the template is the same on every call.
+	Cand :: struct { e: ^mempool.Mempool_Entry, fee: i64 }
+	sorted := make([dynamic]Cand, 0, len(srv.mp.entries), context.temp_allocator)
 	for _, e in srv.mp.entries {
-		append(&sorted, e)
+		append(&sorted, Cand{e, mempool.mempool_selection_fee(srv.mp, e)})
 	}
-	// Sort by effective feerate (fee + prioritisation delta) descending.
-	for i in 1 ..< len(sorted) {
-		j := i
-		for j > 0 {
-			a, b := sorted[j], sorted[j - 1]
-			fa := mempool.mempool_selection_fee(srv.mp, a)
-			fb := mempool.mempool_selection_fee(srv.mp, b)
-			if fa * i64(b.vsize) <= fb * i64(a.vsize) { break }
-			sorted[j], sorted[j - 1] = sorted[j - 1], sorted[j]
-			j -= 1
-		}
-	}
+	slice.sort_by(sorted[:], proc(a, b: Cand) -> bool {
+		// i128: a prioritisation delta can be near the i64 limits.
+		l := i128(a.fee) * i128(b.e.vsize)
+		r := i128(b.fee) * i128(a.e.vsize)
+		if l != r { return l > r }
+		ta, tb := a.e.txid, b.e.txid
+		return string(ta[:]) < string(tb[:])
+	})
 
-	MAX_TEMPLATE_WEIGHT :: 4_000_000 - 4000 // coinbase reserve
+	// Core's defaults: 4,000 weight and 400 sigops are held back for the
+	// coinbase. A block over either limit is invalid, so both bind here.
+	MAX_TEMPLATE_WEIGHT :: 4_000_000 - 4000
+	MAX_TEMPLATE_SIGOPS :: 80_000 - 400
 	weight := 0
+	sigops := 0
 	in_template := make(map[Hash256]bool, len(sorted), context.temp_allocator)
 
 	for {
 		progressed := false
-		for e in sorted {
+		for c in sorted {
+			e := c.e
 			if e.txid in in_template { continue }
-			if weight + e.vsize * 4 > MAX_TEMPLATE_WEIGHT { continue }
+			if weight + e.weight > MAX_TEMPLATE_WEIGHT { continue }
+			if sigops + e.sigop_cost > MAX_TEMPLATE_SIGOPS { continue }
 			// A transaction prioritised below zero is never mined (Core's
 			// blockmintxfee floor) — this is how an external validator such
 			// as the CUSF enforcer vetoes a transaction. Its descendants
 			// drop out with it: their parent never enters the template.
-			if mempool.mempool_selection_fee(srv.mp, e) < 0 { continue }
+			if c.fee < 0 { continue }
 			eligible := true
 			for inp in e.tx.inputs {
 				parent := inp.previous_output.hash
@@ -4302,7 +4313,8 @@ _select_template_txs :: proc(srv: ^RPC_Server) -> (selected: [dynamic]chain.Mine
 			append(&selected, chain.Mine_Tx{tx = e.tx, txid = e.txid, wtxid = e.wtxid})
 			append(&entries, e)
 			total_fees += e.fee // real fees fund the coinbase, deltas only order
-			weight += e.vsize * 4
+			weight += e.weight
+			sigops += e.sigop_cost
 			progressed = true
 		}
 		if !progressed { break }
@@ -4394,8 +4406,8 @@ _handle_getblocktemplate :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 		t["hash"] = json.Value(json.String(_hash_to_hex(s.wtxid)))
 		t["depends"] = json.Value(depends)
 		t["fee"] = json.Value(json.Integer(e.fee))
-		t["sigops"] = json.Value(json.Integer(0)) // not tracked per-tx (documented)
-		t["weight"] = json.Value(json.Integer(i64(e.vsize * 4)))
+		t["sigops"] = json.Value(json.Integer(i64(e.sigop_cost)))
+		t["weight"] = json.Value(json.Integer(i64(e.weight)))
 		append(&txs_json, json.Value(t))
 	}
 

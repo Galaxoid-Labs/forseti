@@ -147,7 +147,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 
 | Method | Status | Notes |
 |--------|--------|-------|
-| `getblocktemplate` | Yes | segwit rule required; `rules` as Core lists them (`csv`, `!segwit`, `!signet`, active version-bits deployments), `vbavailable` and `version` from Core's ComputeBlockVersion; feerate-ordered selection with in-mempool parents; mode=proposal; per-tx sigops reported as 0; no longpoll |
+| `getblocktemplate` | Yes | segwit rule required; `rules` as Core lists them (`csv`, `!segwit`, `!signet`, active version-bits deployments), `vbavailable` and `version` from Core's ComputeBlockVersion; feerate-ordered selection with in-mempool parents; weight and sigop budgets enforced, per-tx `sigops`/`weight` as Core; mode=proposal; no longpoll |
 | `getmininginfo` | Yes | |
 | `getnetworkhashps` | Yes | |
 | `getprioritisedtransactions` | Yes | Dumps the mempool fee-delta map (in_mempool, modified_fee) |

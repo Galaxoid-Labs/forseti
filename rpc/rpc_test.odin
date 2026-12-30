@@ -132,6 +132,8 @@ _make_test_rpc_server :: proc(
 
 	mp := new(mempool.Mempool)
 	mempool.mempool_init(mp, cs, params)
+	// The test chains pay to bare OP_TRUE, which is not a standard thing to spend.
+	mp.config.accept_non_std = true
 
 	srv := new(RPC_Server)
 	rpc_server_init(srv, cs, mp, params, 0)

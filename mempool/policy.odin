@@ -9,6 +9,15 @@ MAX_STANDARD_TX_WEIGHT :: 400_000          // 100 kvB
 MIN_STANDARD_TX_VERSION :: i32(1)
 MAX_STANDARD_TX_VERSION :: i32(2)
 MAX_STANDARD_SIGOPS :: 4000
+MAX_STANDARD_TX_SIGOPS_COST :: 16_000     // MAX_BLOCK_SIGOPS_COST / 5
+MIN_STANDARD_TX_NONWITNESS_SIZE :: 65      // smaller txs can be confused with a Merkle inner node
+MAX_STANDARD_SCRIPTSIG_SIZE :: 1650
+MAX_P2SH_SIGOPS :: 15
+MAX_STANDARD_P2WSH_SCRIPT_SIZE :: 3600
+MAX_STANDARD_P2WSH_STACK_ITEMS :: 100
+MAX_STANDARD_P2WSH_STACK_ITEM_SIZE :: 80
+MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE :: 80
+BYTES_PER_SIGOP :: 20                      // -bytespersigop default
 MAX_STANDARD_SCRIPTPUBKEY_SIZE :: 10_000
 MAX_OP_RETURN_SIZE :: 83                   // Bitcoin Core -datacarriersize default (OP_RETURN + push + 80 bytes data)
 MAX_OP_RETURN_COUNT :: 1                    // -datacarriercount default: max OP_RETURN outputs/tx (1 = pre-Core-v30; v30 relaxed to many)
@@ -24,6 +33,16 @@ check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_
 	weight := consensus.get_tx_weight(tx)
 	if weight > MAX_STANDARD_TX_WEIGHT {
 		return .Non_Standard
+	}
+
+	// 2b. Core: "tx-size-small" — the non-witness serialization must be at
+	// least 65 bytes.
+	{
+		w := wire.writer_init(context.temp_allocator)
+		wire.serialize_tx_no_witness(&w, tx)
+		if wire.writer_len(&w) < MIN_STANDARD_TX_NONWITNESS_SIZE {
+			return .Non_Standard
+		}
 	}
 
 	// Resolve config values (use defaults if no config provided)
@@ -46,7 +65,12 @@ check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_
 		// Must be a standard output type
 		stype := script.classify_script(spk)
 		if stype == .Non_Standard {
-			return .Non_Standard
+			// Bare multisig is standard up to 3 keys (Core IsStandard), when
+			// -permitbaremultisig allows it at all.
+			_, n_keys, is_multisig := script.match_bare_multisig(spk)
+			if !is_multisig || n_keys > 3 || !permit_bare_multisig {
+				return .Non_Standard
+			}
 		}
 
 		// OP_RETURN: reject if datacarrier disabled, over the size limit, or if the
@@ -67,13 +91,6 @@ check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_
 			}
 		}
 
-		// Bare multisig: reject if not permitted
-		// Note: our classify_script already classifies bare multisig as Non_Standard,
-		// so this check only matters if classify_script is extended to recognize it.
-		if !permit_bare_multisig && _is_bare_multisig(spk) {
-			return .Non_Standard
-		}
-
 		// OP_RETURN outputs are exempt from dust check
 		if stype != .Null_Data {
 			if _is_dust_with_fee(&tx.outputs[i], dust_relay_fee) {
@@ -89,6 +106,10 @@ check_tx_policy :: proc(tx: ^wire.Tx, config: ^Mempool_Config = nil) -> Mempool_
 
 	// 4. All scriptSig must be push-only
 	for i in 0 ..< len(tx.inputs) {
+		// Core: "scriptsig-size" — 1650 bytes covers a 15-of-15 P2SH multisig.
+		if len(tx.inputs[i].script_sig) > MAX_STANDARD_SCRIPTSIG_SIZE {
+			return .Non_Standard
+		}
 		if len(tx.inputs[i].script_sig) > 0 && !script.is_push_only(tx.inputs[i].script_sig) {
 			return .Non_Standard
 		}
@@ -115,22 +136,100 @@ _is_dust_with_fee :: proc(output: ^wire.Tx_Out, dust_relay_fee: i64) -> bool {
 	return output.value < get_dust_threshold(output.script_pubkey, dust_relay_fee)
 }
 
-// Check if a script is bare multisig: OP_m <pubkeys...> OP_n OP_CHECKMULTISIG
-_is_bare_multisig :: proc(spk: []byte) -> bool {
-	if len(spk) < 3 {
-		return false
+// Core's AreInputsStandard: every spent output must be a standard type that
+// is spendable today, and a P2SH redeem script may hold at most 15 sigops.
+// spent_outputs[i] is the output input i spends.
+check_inputs_standard :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out) -> bool {
+	for i in 0 ..< len(tx.inputs) {
+		spk := spent_outputs[i].script_pubkey
+		#partial switch script.classify_script(spk) {
+		case .Non_Standard:
+			// Bare multisig is a known type whatever its size (TxoutType::MULTISIG).
+			if _, _, ok := script.match_bare_multisig(spk); !ok {
+				return false
+			}
+		case .Witness_Unknown:
+			// Pay-to-anchor is the one known program in this class.
+			if !script.is_pay_to_anchor(spk) {
+				return false
+			}
+		case .P2SH:
+			redeem, ok := consensus.p2sh_redeem_script(tx.inputs[i].script_sig)
+			if !ok || len(tx.inputs[i].script_sig) == 0 {
+				return false
+			}
+			if consensus.count_sigops_accurate(redeem) > MAX_P2SH_SIGOPS {
+				return false
+			}
+		}
 	}
-	// Last byte must be OP_CHECKMULTISIG (0xae)
-	if spk[len(spk) - 1] != 0xae {
-		return false
-	}
-	// First byte: OP_1..OP_16 (0x51..0x60)
-	if spk[0] < 0x51 || spk[0] > 0x60 {
-		return false
-	}
-	// Second-to-last byte: OP_1..OP_16 (n)
-	if spk[len(spk) - 2] < 0x51 || spk[len(spk) - 2] > 0x60 {
-		return false
+	return true
+}
+
+// Core's IsWitnessStandard: limits on the witness of each input.
+check_witness_standard :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out) -> bool {
+	for i in 0 ..< len(tx.inputs) {
+		if i >= len(tx.witness) || len(tx.witness[i]) == 0 {
+			continue
+		}
+		wit := tx.witness[i]
+		prev := spent_outputs[i].script_pubkey
+
+		// Witness stuffing on pay-to-anchor.
+		if script.is_pay_to_anchor(prev) {
+			return false
+		}
+
+		p2sh := false
+		if script.classify_script(prev) == .P2SH {
+			redeem, ok := consensus.p2sh_redeem_script(tx.inputs[i].script_sig)
+			if !ok || len(tx.inputs[i].script_sig) == 0 {
+				return false
+			}
+			prev = redeem
+			p2sh = true
+		}
+
+		version, program, is_wit := script.is_witness_program(prev)
+		if !is_wit {
+			return false // a witness with nothing to consume it
+		}
+
+		if version == 0 && len(program) == 32 {
+			if len(wit[len(wit) - 1]) > MAX_STANDARD_P2WSH_SCRIPT_SIZE {
+				return false
+			}
+			items := len(wit) - 1
+			if items > MAX_STANDARD_P2WSH_STACK_ITEMS {
+				return false
+			}
+			for j in 0 ..< items {
+				if len(wit[j]) > MAX_STANDARD_P2WSH_STACK_ITEM_SIZE {
+					return false
+				}
+			}
+		}
+
+		if version == 1 && len(program) == 32 && !p2sh {
+			stack := wit
+			if len(stack) >= 2 && len(stack[len(stack) - 1]) > 0 && stack[len(stack) - 1][0] == 0x50 {
+				return false // annexes are non-standard
+			}
+			if len(stack) >= 2 {
+				control := stack[len(stack) - 1]
+				stack = stack[:len(stack) - 2] // drop control block and script
+				if len(control) == 0 {
+					return false
+				}
+				if control[0] & 0xfe == 0xc0 {
+					for item in stack {
+						if len(item) > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE {
+							return false
+						}
+					}
+				}
+			}
+		}
 	}
 	return true
 }

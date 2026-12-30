@@ -84,6 +84,41 @@ classify_script :: proc(s: []byte) -> Script_Type {
 	return .Non_Standard
 }
 
+// Bare multisig in the form relay policy cares about:
+//   OP_m <key>... OP_n OP_CHECKMULTISIG   with 1 <= m <= n <= 16
+// where every key is a direct push of a 33- or 65-byte key whose header byte
+// agrees with its length. (Core's MatchMultisig also accepts n up to 20 written
+// as pushed numbers; relay only ever allows n <= 3.)
+match_bare_multisig :: proc(s: []byte) -> (m: int, n: int, ok: bool) {
+	l := len(s)
+	if l < 3 || s[l - 1] != u8(Opcode.OP_CHECKMULTISIG) { return }
+	if s[0] < u8(Opcode.OP_1) || s[0] > u8(Opcode.OP_16) { return }
+	if s[l - 2] < u8(Opcode.OP_1) || s[l - 2] > u8(Opcode.OP_16) { return }
+	m = int(s[0]) - int(Opcode.OP_1) + 1
+	n = int(s[l - 2]) - int(Opcode.OP_1) + 1
+	keys := 0
+	i := 1
+	for i < l - 2 {
+		size := int(s[i])
+		if size == 33 {
+			if i + 34 > l - 2 || (s[i + 1] != 0x02 && s[i + 1] != 0x03) { return 0, 0, false }
+		} else if size == 65 {
+			if i + 66 > l - 2 || (s[i + 1] != 0x04 && s[i + 1] != 0x06 && s[i + 1] != 0x07) { return 0, 0, false }
+		} else {
+			return 0, 0, false
+		}
+		i += 1 + size
+		keys += 1
+	}
+	if keys != n || m > n { return 0, 0, false }
+	return m, n, true
+}
+
+// Pay-to-anchor: OP_1 <0x4e73>.
+is_pay_to_anchor :: proc(s: []byte) -> bool {
+	return len(s) == 4 && s[0] == u8(Opcode.OP_1) && s[1] == 0x02 && s[2] == 0x4e && s[3] == 0x73
+}
+
 // Check if a script is a witness program: OP_n <2-40 bytes>.
 // Returns the version (0-16), the program data, and whether it matched.
 is_witness_program :: proc(s: []byte) -> (version: int, program: []byte, ok: bool) {

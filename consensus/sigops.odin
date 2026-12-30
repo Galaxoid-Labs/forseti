@@ -123,6 +123,25 @@ _witness_sigops :: proc(version: int, program: []byte, witness: [][]byte) -> int
 	return 0 // taproot and future versions are budgeted per input, not here
 }
 
+// The redeem script of a P2SH spend: the last item its scriptSig pushes
+// (false when the scriptSig is not push-only or does not parse).
+p2sh_redeem_script :: proc(script_sig: []byte) -> (redeem: []byte, ok: bool) {
+	return _last_push(script_sig)
+}
+
+// Total sigop cost of a non-coinbase transaction (Core's GetTransactionSigOpCost):
+// legacy sigops x4, plus P2SH x4 and witness x1 for its inputs.
+tx_sigop_cost :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out) -> int {
+	legacy := 0
+	for i in 0 ..< len(tx.inputs) {
+		legacy += count_legacy_sigops(tx.inputs[i].script_sig)
+	}
+	for i in 0 ..< len(tx.outputs) {
+		legacy += count_legacy_sigops(tx.outputs[i].script_pubkey)
+	}
+	return legacy * WITNESS_SCALE_FACTOR + tx_input_sigop_cost(tx, spent_outputs, true, true)
+}
+
 // P2SH (x4) + witness (x1) sigop cost of one non-coinbase transaction's inputs.
 // spent_outputs[i] is the output input i spends.
 tx_input_sigop_cost :: proc(tx: ^wire.Tx, spent_outputs: []wire.Tx_Out, p2sh: bool, witness: bool) -> int {

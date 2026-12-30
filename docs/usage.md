@@ -194,7 +194,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--maxmempool=<MB>` | Maximum mempool size in megabytes | `300` |
+| `--maxmempool=<MB>` | Maximum mempool memory in megabytes (estimated heap use, like Core — not the sum of transaction sizes) | `300` |
 | `--mempoolexpiry=<hours>` | Evict transactions older than N hours | `336` (14 days) |
 | `--mempoolfullrbf=<0\|1>` | Allow full replace-by-fee | `1` |
 | `--limitancestorcount=<N>` | Max unconfirmed ancestor count per tx | `25` |
@@ -208,6 +208,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--datacarriersize=<bytes>` | Max OP_RETURN script size | `83` (eCash: `100000`) |
 | `--datacarriercount=<N>` | Max OP_RETURN outputs per transaction | `1` (eCash: unlimited) |
 | `--permitbaremultisig=<0\|1>` | Allow bare multisig outputs | `1` |
+| `--acceptnonstdtxn=<0\|1>` | Relay and mine non-standard transactions (test networks only; refused on the main chain) | `0` |
 | `--blocksonly` | Disable tx relay, only sync blocks | `false` |
 | `--persistmempool=<0\|1>` | Save/load mempool on shutdown/startup | `1` |
 

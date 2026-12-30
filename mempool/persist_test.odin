@@ -46,6 +46,8 @@ test_mempool_save_load_roundtrip :: proc(t: ^testing.T) {
 	// Create a fresh mempool on the same chain state and load.
 	mp2 := new(Mempool)
 	mempool_init(mp2, cs, params)
+	// The test chains pay to bare OP_TRUE, which is not a standard thing to spend.
+	mp2.config.accept_non_std = true
 	defer {
 		mempool_destroy(mp2)
 		free(mp2)
@@ -106,6 +108,8 @@ test_mempool_save_empty :: proc(t: ^testing.T) {
 	// Load into fresh mempool.
 	mp2 := new(Mempool)
 	mempool_init(mp2, cs, params)
+	// The test chains pay to bare OP_TRUE, which is not a standard thing to spend.
+	mp2.config.accept_non_std = true
 	defer {
 		mempool_destroy(mp2)
 		free(mp2)

@@ -143,6 +143,7 @@ CLI_Config :: struct {
 	datacarrier_size:         int          `args:"name=datacarriersize" usage:"Max OP_RETURN script size (default: 83; eCash network 100000)."`,
 	datacarrier_count:        int          `args:"name=datacarriercount" usage:"Max OP_RETURN outputs per tx (default: 1 = pre-v30 single; raise to allow multiple; eCash network unlimited)."`,
 	permit_bare_multisig:     bool         `args:"name=permitbaremultisig" usage:"Allow bare multisig outputs (default: 1)."`,
+	accept_non_std_txn:       bool         `args:"name=acceptnonstdtxn" usage:"Relay and mine non-standard transactions (test networks only; default: 0)."`,
 	blocks_only:              bool         `args:"name=blocksonly" usage:"Disable tx relay, only sync blocks (default: 0)."`,
 	persist_mempool:          bool         `args:"name=persistmempool" usage:"Save/load mempool on shutdown/startup (default: 1)."`,
 
@@ -525,6 +526,12 @@ _load_config_file :: proc(path: string, cfg: ^CLI_Config, cli_seen: map[string]b
 			if n, parse_ok := strconv.parse_int(val); parse_ok {
 				cfg.datacarrier_count = max(n, 0)
 			}
+		}
+	}
+
+	if "acceptnonstdtxn" not_in cli_seen {
+		if val, found := _ini_get(&m, cfg.network, "acceptnonstdtxn"); found {
+			cfg.accept_non_std_txn = val == "1" || val == "true" || val == "yes"
 		}
 	}
 
@@ -1347,6 +1354,12 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		os.exit(ok ? 0 : 1)
 	}
 
+	// Core: "acceptnonstdtxn is not currently supported for main chain".
+	if cfg.accept_non_std_txn && (cfg.network == "mainnet" || cfg.network == "ecash") {
+		log.error("--acceptnonstdtxn is not supported on the main chain")
+		os.exit(1)
+	}
+
 	// Initialize mempool with config from CLI/config file.
 	mp_config := mempool.Mempool_Config{
 		max_mempool_mb          = cfg.max_mempool_mb,
@@ -1362,6 +1375,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		datacarrier_size        = cfg.datacarrier_size,
 		datacarrier_count       = cfg.datacarrier_count,
 		permit_bare_multisig    = cfg.permit_bare_multisig,
+		accept_non_std          = cfg.accept_non_std_txn,
 		fullrbf                 = cfg.mempool_fullrbf,
 		max_rbf_evictions       = 100,
 		persist_mempool         = cfg.persist_mempool,

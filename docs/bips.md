@@ -6,7 +6,7 @@
 | 13 | Address Format for P2SH | Address encoding/decoding |
 | 14 | Protocol Version and User Agent | P2P version handshake (`/Forseti:x.y.z/` subversion; `/eCash Forseti:x.y.z/` on `--network=ecash` only) |
 | 16 | Pay to Script Hash | Script interpreter (P2SH evaluation) |
-| 22 | getblocktemplate (Fundamentals) | RPC (getblocktemplate/submitblock; partial — no longpoll, greedy feerate selection, per-tx sigops reported 0) |
+| 22 | getblocktemplate (Fundamentals) | RPC (getblocktemplate/submitblock; partial — no longpoll, greedy feerate selection) |
 | 23 | getblocktemplate (Pooled Mining) | RPC (mode=proposal, coinbaseaux/target/mutable fields) |
 | 30 | Duplicate Transactions | Consensus validation (reject duplicate coinbase txids) |
 | 31 | Pong Message | P2P (ping nonce → pong reply, liveness/RTT) |

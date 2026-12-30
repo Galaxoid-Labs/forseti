@@ -89,7 +89,7 @@
 
 # ── Mempool policy (Bitcoin Core defaults shown) ────────────────────────
 
-# maxmempool = 300            # MiB
+# maxmempool = 300            # MB of memory (not of transaction bytes)
 # mempoolexpiry = 336         # hours (14 days)
 # mempoolfullrbf = 1
 # blocksonly = 0              # disable tx relay, only sync blocks
@@ -104,6 +104,7 @@
 # datacarrier = 1             # allow OP_RETURN outputs
 # datacarriersize = 83
 # permitbaremultisig = 1
+# acceptnonstdtxn = 0         # test networks only: skip the standardness checks
 # limitancestorcount = 25
 # limitancestorsize = 101     # kvB
 # limitdescendantcount = 25

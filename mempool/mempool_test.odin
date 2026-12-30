@@ -3,6 +3,7 @@ package mempool
 import "../chain"
 import "../consensus"
 import crypto "../crypto"
+import "../script"
 import "../wire"
 import "core:fmt"
 import "core:math/rand"
@@ -127,6 +128,8 @@ _make_test_mempool :: proc(t: ^testing.T, name: string, num_blocks: int) -> (^Me
 
 	mp := new(Mempool)
 	mempool_init(mp, cs, params)
+	// The test chains pay to bare OP_TRUE, which is not a standard thing to spend.
+	mp.config.accept_non_std = true
 
 	return mp, cs, params, dir
 }
@@ -404,6 +407,7 @@ test_mempool_policy_dust :: proc(t: ^testing.T) {
 
 	tx := wire.Tx{version = 1, inputs = inputs, outputs = outputs, locktime = 0}
 
+	mp.config.accept_non_std = false // the output policy is what is under test
 	err := mempool_add(mp, &tx)
 	testing.expect_value(t, err, Mempool_Error.Non_Standard)
 }
@@ -958,7 +962,7 @@ test_mempool_size_limit_eviction :: proc(t: ^testing.T) {
 	// Each real tx is ~85 vbytes. We inflate so that after adding tx3 we exceed 1MB,
 	// and removing one entry (~85 bytes) brings us back under.
 	mp.config.max_mempool_mb = 1
-	mp.usage = 1_000_000  // exactly at limit; adding tx3 will push over
+	mp.mem_usage = 1_000_000  // exactly at limit; adding tx3 will push over
 
 	// Add tx3 with highest fee — should succeed and evict the lowest fee-rate tx
 	cb_txid3 := _get_coinbase_txid(3)
@@ -1510,4 +1514,251 @@ test_mempool_follows_reorg :: proc(t: ^testing.T) {
 	testing.expect_value(t, mempool_count(mp), 0)
 	testing.expect_value(t, len(events) - before, 2)
 	testing.expect(t, !events[before].added && !events[before + 1].added, "both reported removed")
+}
+
+// --- 2026-12-30: Core policy parity ---
+
+// A transaction paying `n_out` bare OP_TRUE outputs (spendable with an empty
+// scriptSig; the test mempool accepts non-standard transactions).
+_make_true_tx :: proc(prevs: []wire.Outpoint, in_value: i64, fee: i64, n_out: int, seq: u32 = 0xffffffff) -> wire.Tx {
+	inputs := make([]wire.Tx_In, len(prevs), context.temp_allocator)
+	for p, i in prevs {
+		inputs[i] = wire.Tx_In{previous_output = p, sequence = seq}
+	}
+	outputs := make([]wire.Tx_Out, n_out, context.temp_allocator)
+	each := (in_value - fee) / i64(n_out)
+	for i in 0 ..< n_out {
+		spk := make([]byte, 1, context.temp_allocator)
+		spk[0] = 0x51
+		outputs[i] = wire.Tx_Out{value = each, script_pubkey = spk}
+	}
+	return wire.Tx{version = 2, inputs = inputs, outputs = outputs}
+}
+
+@(test)
+test_descendant_limit_includes_the_ancestor :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "desc_incl", 101)
+	defer {
+		mempool_destroy(mp); free(mp)
+		chain.chain_state_destroy(cs); free(cs)
+		free(params); _remove_test_dir(dir)
+	}
+	mp.config.limit_descendant_count = 3
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+
+	tx0 := _make_true_tx({{hash = _get_coinbase_txid(0), index = 0}}, subsidy, 10_000, 2)
+	testing.expect_value(t, mempool_add(mp, &tx0), Mempool_Error.None)
+	id0 := wire.tx_id(&tx0)
+	half := (subsidy - 10_000) / 2
+
+	a := _make_true_tx({{hash = id0, index = 0}}, half, 10_000, 1)
+	testing.expect_value(t, mempool_add(mp, &a), Mempool_Error.None)
+	b := _make_true_tx({{hash = id0, index = 1}}, half, 10_000, 1)
+	// tx0 + a + b = 3: exactly at the limit.
+	testing.expect_value(t, mempool_add(mp, &b), Mempool_Error.None)
+
+	// A fourth member of tx0's family. The old check left tx0 itself out of
+	// the count and let this through.
+	c := _make_true_tx({{hash = wire.tx_id(&a), index = 0}}, half - 10_000, 10_000, 1)
+	testing.expect_value(t, mempool_add(mp, &c), Mempool_Error.Chain_Limit_Exceeded)
+}
+
+@(test)
+test_rbf_replacement_may_not_spend_what_it_evicts :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "rbf_selfspend", 102)
+	defer {
+		mempool_destroy(mp); free(mp)
+		chain.chain_state_destroy(cs); free(cs)
+		free(params); _remove_test_dir(dir)
+	}
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+	cb0 := wire.Outpoint{hash = _get_coinbase_txid(0), index = 0}
+
+	// A spends the coinbase; P spends A; B spends P.
+	a := _make_true_tx({cb0}, subsidy, 1000, 1)
+	testing.expect_value(t, mempool_add(mp, &a), Mempool_Error.None)
+	p := _make_true_tx({{hash = wire.tx_id(&a), index = 0}}, subsidy - 1000, 1000, 1)
+	testing.expect_value(t, mempool_add(mp, &p), Mempool_Error.None)
+	p_out := wire.Outpoint{hash = wire.tx_id(&p), index = 0}
+	b := _make_true_tx({p_out}, subsidy - 2000, 1000, 1)
+	testing.expect_value(t, mempool_add(mp, &b), Mempool_Error.None)
+
+	// The replacement conflicts with A (same coinbase) and with B (same P
+	// output) — but P is a descendant of A, so evicting A removes the very
+	// output the replacement spends.
+	r := _make_true_tx({cb0, p_out}, 2 * subsidy - 2000, 1_000_000, 1)
+	testing.expect_value(t, mempool_add(mp, &r), Mempool_Error.RBF_Spends_Conflict)
+	testing.expect_value(t, mempool_count(mp), 3)
+}
+
+@(test)
+test_rbf_needs_higher_feerate_than_direct_conflicts :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "rbf_rate", 101)
+	defer {
+		mempool_destroy(mp); free(mp)
+		chain.chain_state_destroy(cs); free(cs)
+		free(params); _remove_test_dir(dir)
+	}
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+	cb0 := wire.Outpoint{hash = _get_coinbase_txid(0), index = 0}
+
+	small := _make_true_tx({cb0}, subsidy, 10_000, 1)
+	testing.expect_value(t, mempool_add(mp, &small), Mempool_Error.None)
+
+	// Twice the fee, but spread over 40 outputs: a lower feerate.
+	big := _make_true_tx({cb0}, subsidy, 20_000, 40)
+	testing.expect_value(t, mempool_add(mp, &big), Mempool_Error.RBF_Insufficient_Fee)
+
+	// Same size as the original with a higher fee replaces it.
+	better := _make_true_tx({cb0}, subsidy, 20_000, 1)
+	testing.expect_value(t, mempool_add(mp, &better), Mempool_Error.None)
+	testing.expect_value(t, mempool_count(mp), 1)
+}
+
+@(test)
+test_entry_sigops_weight_and_memory :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "entry_acct", 101)
+	defer {
+		mempool_destroy(mp); free(mp)
+		chain.chain_state_destroy(cs); free(cs)
+		free(params); _remove_test_dir(dir)
+	}
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+
+	// One output whose script is ten OP_CHECKSIGs: 10 legacy sigops = cost 40.
+	tx := _make_true_tx({{hash = _get_coinbase_txid(0), index = 0}}, subsidy, 50_000, 1)
+	spk := make([]byte, 10, context.temp_allocator)
+	for i in 0 ..< 10 { spk[i] = 0xac }
+	tx.outputs[0].script_pubkey = spk
+	testing.expect_value(t, mempool_add(mp, &tx), Mempool_Error.None)
+
+	e, found := mempool_get(mp, wire.tx_id(&tx))
+	testing.expect(t, found, "entry")
+	if !found { return }
+	testing.expect_value(t, e.sigop_cost, 40)
+	testing.expect_value(t, e.weight, consensus.get_tx_weight(&tx))
+	testing.expect(t, e.weight < 800, "the real weight is small")
+	// Core charges 20 vbytes per sigop: max(weight, 40*20) / 4.
+	testing.expect_value(t, e.vsize, 200)
+	testing.expect(t, e.mem_usage > e.weight / 4, "memory use exceeds the serialized size")
+	testing.expect_value(t, mp.mem_usage, e.mem_usage)
+
+	mempool_remove(mp, wire.tx_id(&tx))
+	testing.expect_value(t, mp.mem_usage, 0)
+	testing.expect_value(t, mp.usage, 0)
+}
+
+@(test)
+test_policy_matches_core_standardness :: proc(t: ^testing.T) {
+	p2pkh := make([]byte, 25, context.temp_allocator)
+	p2pkh[0] = 0x76; p2pkh[1] = 0xa9; p2pkh[2] = 0x14; p2pkh[23] = 0x88; p2pkh[24] = 0xac
+
+	base :: proc(spk: []byte, script_sig: []byte = nil) -> wire.Tx {
+		inputs := make([]wire.Tx_In, 1, context.temp_allocator)
+		inputs[0] = wire.Tx_In{previous_output = {index = 0}, script_sig = script_sig, sequence = 0xffffffff}
+		inputs[0].previous_output.hash[0] = 1
+		outputs := make([]wire.Tx_Out, 1, context.temp_allocator)
+		outputs[0] = wire.Tx_Out{value = 100_000, script_pubkey = spk}
+		return wire.Tx{version = 2, inputs = inputs, outputs = outputs}
+	}
+
+	// --- outputs / whole tx ---
+	ok_tx := base(p2pkh)
+	testing.expect_value(t, check_tx_policy(&ok_tx), Mempool_Error.None)
+
+	// 4+1+41+1+(8+1+4)+4 = 64 bytes without witness: one short of the minimum.
+	tiny := base([]byte{0x51, 0x02, 0x4e, 0x73})
+	testing.expect_value(t, check_tx_policy(&tiny), Mempool_Error.Non_Standard)
+
+	big_sig := make([]byte, 1651, context.temp_allocator) // 1651 OP_0s: push-only but too long
+	long_sig := base(p2pkh, big_sig)
+	testing.expect_value(t, check_tx_policy(&long_sig), Mempool_Error.Non_Standard)
+
+	multisig :: proc(m, n: int) -> []byte {
+		s := make([dynamic]byte, context.temp_allocator)
+		append(&s, u8(0x50 + m))
+		for _ in 0 ..< n {
+			append(&s, 33, 0x02)
+			for _ in 0 ..< 32 { append(&s, 0x11) }
+		}
+		append(&s, u8(0x50 + n), 0xae)
+		return s[:]
+	}
+	ms3 := base(multisig(1, 3))
+	testing.expect_value(t, check_tx_policy(&ms3), Mempool_Error.None)
+	ms4 := base(multisig(1, 4))
+	testing.expect_value(t, check_tx_policy(&ms4), Mempool_Error.Non_Standard)
+	no_bare := mempool_config_default()
+	no_bare.permit_bare_multisig = false
+	testing.expect_value(t, check_tx_policy(&ms3, &no_bare), Mempool_Error.Non_Standard)
+	m, n, is_ms := script.match_bare_multisig(multisig(2, 3))
+	testing.expect(t, is_ms && m == 2 && n == 3, "match_bare_multisig 2-of-3")
+	_, _, bad_ms := script.match_bare_multisig(multisig(4, 3))
+	testing.expect(t, !bad_ms, "m > n is not multisig")
+
+	// --- inputs ---
+	spend := base(p2pkh)
+	inputs_ok :: proc(tx: ^wire.Tx, spk: []byte) -> bool {
+		spent := []wire.Tx_Out{{value = 200_000, script_pubkey = spk}}
+		return check_inputs_standard(tx, spent)
+	}
+	testing.expect(t, inputs_ok(&spend, p2pkh), "P2PKH input")
+	testing.expect(t, !inputs_ok(&spend, []byte{0x51}), "bare OP_TRUE input is non-standard")
+	testing.expect(t, inputs_ok(&spend, multisig(1, 4)), "bare multisig is a known type to spend")
+	testing.expect(t, inputs_ok(&spend, []byte{0x51, 0x02, 0x4e, 0x73}), "pay-to-anchor")
+	testing.expect(t, !inputs_ok(&spend, []byte{0x52, 0x02, 0x4e, 0x73}), "unknown witness version")
+
+	p2sh := make([]byte, 23, context.temp_allocator)
+	p2sh[0] = 0xa9; p2sh[1] = 0x14; p2sh[22] = 0x87
+	redeem_spend :: proc(sigops: int) -> wire.Tx {
+		sig := make([dynamic]byte, context.temp_allocator)
+		append(&sig, u8(sigops))
+		for _ in 0 ..< sigops { append(&sig, 0xac) }
+		p := make([]byte, 25, context.temp_allocator)
+		p[0] = 0x76; p[1] = 0xa9; p[2] = 0x14; p[23] = 0x88; p[24] = 0xac
+		inputs := make([]wire.Tx_In, 1, context.temp_allocator)
+		inputs[0] = wire.Tx_In{script_sig = sig[:], sequence = 0xffffffff}
+		outputs := make([]wire.Tx_Out, 1, context.temp_allocator)
+		outputs[0] = wire.Tx_Out{value = 1, script_pubkey = p}
+		return wire.Tx{version = 2, inputs = inputs, outputs = outputs}
+	}
+	r15 := redeem_spend(15)
+	testing.expect(t, inputs_ok(&r15, p2sh), "15 sigops in a redeem script")
+	r16 := redeem_spend(16)
+	testing.expect(t, !inputs_ok(&r16, p2sh), "16 sigops in a redeem script")
+	testing.expect(t, !inputs_ok(&spend, p2sh), "P2SH spend with an empty scriptSig")
+
+	// --- witnesses ---
+	wit_ok :: proc(spk: []byte, items: [][]byte) -> bool {
+		inputs := make([]wire.Tx_In, 1, context.temp_allocator)
+		inputs[0] = wire.Tx_In{sequence = 0xffffffff}
+		outputs := make([]wire.Tx_Out, 1, context.temp_allocator)
+		wit := make([][][]byte, 1, context.temp_allocator)
+		wit[0] = items
+		tx := wire.Tx{version = 2, inputs = inputs, outputs = outputs, witness = wit}
+		spent := []wire.Tx_Out{{value = 1, script_pubkey = spk}}
+		return check_witness_standard(&tx, spent)
+	}
+	blob :: proc(n: int, first: u8 = 0) -> []byte {
+		b := make([]byte, n, context.temp_allocator)
+		if n > 0 { b[0] = first }
+		return b
+	}
+	p2wsh := blob(34); p2wsh[1] = 0x20
+	p2tr := blob(34, 0x51); p2tr[1] = 0x20
+
+	testing.expect(t, wit_ok(p2pkh, nil), "no witness is fine")
+	testing.expect(t, !wit_ok(p2pkh, {blob(1)}), "witness on a non-witness output")
+	testing.expect(t, !wit_ok([]byte{0x51, 0x02, 0x4e, 0x73}, {blob(1)}), "witness on pay-to-anchor")
+	testing.expect(t, wit_ok(p2wsh, {blob(80), blob(3600)}), "P2WSH at the limits")
+	testing.expect(t, !wit_ok(p2wsh, {blob(81), blob(10)}), "P2WSH stack item over 80 bytes")
+	testing.expect(t, !wit_ok(p2wsh, {blob(1), blob(3601)}), "P2WSH script over 3600 bytes")
+	many := make([][]byte, 102, context.temp_allocator)
+	for i in 0 ..< 102 { many[i] = blob(1) }
+	testing.expect(t, !wit_ok(p2wsh, many), "P2WSH with 101 stack items")
+	testing.expect(t, wit_ok(p2tr, {blob(64)}), "taproot key path")
+	testing.expect(t, !wit_ok(p2tr, {blob(64), blob(5, 0x50)}), "taproot annex")
+	testing.expect(t, wit_ok(p2tr, {blob(80), blob(10), blob(33, 0xc0)}), "tapscript item at 80 bytes")
+	testing.expect(t, !wit_ok(p2tr, {blob(81), blob(10), blob(33, 0xc0)}), "tapscript item over 80 bytes")
+	testing.expect(t, wit_ok(p2tr, {blob(81), blob(10), blob(33, 0xc2)}), "other leaf versions are not limited")
 }
