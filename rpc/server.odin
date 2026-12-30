@@ -741,6 +741,14 @@ _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 		}
 	}
 
+	// Named parameters → the positional array the handlers read.
+	req := req
+	if positional, perr := _positional_params(req.method, req.params); perr != "" {
+		return _make_error(.Invalid_Params, perr, srv._current_id)
+	} else {
+		req.params = positional
+	}
+
 	switch req.method {
 	case "getblockchaininfo":
 		return _handle_getblockchaininfo(srv, req.params)

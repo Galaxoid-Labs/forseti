@@ -734,6 +734,12 @@ _parse_connect :: proc(connect: string) -> (address: string, port: int, ok: bool
 	return address, port_val, true
 }
 
+// What the ZMQ block-event hook needs (lives for the whole process).
+Zmq_Events :: struct {
+	z:  ^zmqpkg.Node,
+	mp: ^mempool.Mempool,
+}
+
 main :: proc() {
 	// Start with Info level; --debug flag will switch to Debug after parsing.
 	context.logger = log.create_console_logger(.Info, {.Level, .Time, .Terminal_Color})
@@ -1435,14 +1441,37 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 					cm.sync_mgr.zmq = cm.zmq
 					// `sequence` block events come from the chain itself, so
 					// reorgs and locally mined blocks are reported too.
-					cs.block_event_user = cm.zmq
-					cs.block_event = proc(user: rawptr, hash: chain.Hash256, connected: bool) {
-						z := cast(^zmqpkg.Node)user
+					zmq_events := new(Zmq_Events)
+					zmq_events.z = cm.zmq
+					zmq_events.mp = mp
+					cs.block_event_user = zmq_events
+					cs.block_event = proc(user: rawptr, hash: chain.Hash256, block: ^wire.Block, connected: bool) {
+						ev := cast(^Zmq_Events)user
 						if connected {
-							zmqpkg.notify_block_connect(z, hash)
+							// Core's order: transactions the block conflicts
+							// with leave the mempool (R) before the block is
+							// announced (C).
+							if block != nil {
+								mempool.mempool_remove_conflicts(ev.mp, block)
+							}
+							zmqpkg.notify_block_connect(ev.z, hash)
 						} else {
-							zmqpkg.notify_block_disconnect(z, hash)
+							zmqpkg.notify_block_disconnect(ev.z, hash)
 						}
+					}
+					// Mempool events come from the mempool itself, so every
+					// way in (P2P, sendrawtransaction, Esplora) and every way
+					// out (replacement, eviction, expiry, conflict) is reported.
+					mp.tx_event_user = cm.zmq
+					mp.tx_event = proc(user: rawptr, entry: ^mempool.Mempool_Entry, added: bool, seq: u64) {
+						z := cast(^zmqpkg.Node)user
+						if !added {
+							zmqpkg.notify_tx_removed(z, entry.txid, seq)
+							return
+						}
+						w := wire.writer_init(context.temp_allocator)
+						wire.serialize_tx(&w, &entry.tx)
+						zmqpkg.notify_tx(z, entry.txid, wire.writer_bytes(&w), seq)
 					}
 				}
 			}

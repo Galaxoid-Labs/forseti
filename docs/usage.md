@@ -183,7 +183,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--esplora=<1\|addr:port>` | Serve the built-in [Esplora REST API](integrations.md#built-in-esplora-rest-api-recommended-no-sidecar) for BDK/wallet clients. `1` = `127.0.0.1:3000`, or an `addr:port`. Requires `--index-addresses` | off |
 | `--peerbloomfilters=<0\|1>` | Enable BIP 37 bloom filters + BIP 35 mempool message | `0` |
 | `--rest=<0\|1>` | Serve the unauthenticated REST interface (`GET /rest/...`, Core's `-rest`) on the RPC port — see [rpc.md](rpc.md) | `0` |
-| `--zmqpub<topic>=<tcp://ip:port>` | ZMQ notifications: `hashblock`, `hashtx`, `rawblock`, `rawtx`, `sequence` | off |
+| `--zmqpub<topic>=<tcp://ip:port>` | ZMQ notifications: `hashblock`, `hashtx`, `rawblock`, `rawtx`, `sequence` (block connect/disconnect and mempool add/remove events with Core's mempool sequence numbers; hashes in Core's byte order) | off |
 | `--repairutxo` | Maintenance: sweep stale UTXO entries from local block data, report, exit | — |
 | `--drivechain=<mode>` | BIP 300/301 as the CUSF enforcer defines it: `off`, `track` (follow sidechains, withdrawal bundles and treasuries; reject nothing), or `enforce` (reject violating blocks — see warning in [bips.md](bips.md)). Active on eCash mainnet from block 973,728 and on every test network from genesis; never on Bitcoin mainnet. Can be turned on for an existing unpruned datadir (state is rebuilt from the block files) | `off` |
 | `--debug` | Enable debug logging | `false` |

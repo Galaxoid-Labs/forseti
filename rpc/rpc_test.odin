@@ -2397,6 +2397,21 @@ test_prioritisetransaction :: proc(t: ^testing.T) {
 	e, found := mempool.mempool_get(mp, txid)
 	testing.expect(t, found, "entry exists")
 	testing.expect_value(t, mempool.mempool_selection_fee(mp, e), i64(2000 + 10_000))
+
+	// It is in the template now; prioritised below zero (how an external
+	// validator vetoes a transaction) it is no longer mined, though it stays
+	// in the mempool.
+	selected, _, _ := _select_template_txs(srv)
+	testing.expect_value(t, len(selected), 1)
+	resp = _handle_prioritisetransaction(srv, _make_params(
+		json.Value(json.String(_hash_to_hex(txid))),
+		json.Value(json.Null{}),
+		json.Value(json.Integer(-2_100_000_000_000_000))))
+	_, has_err = resp.error.?
+	testing.expect(t, !has_err, "negative prioritise should not error")
+	selected, _, _ = _select_template_txs(srv)
+	testing.expect_value(t, len(selected), 0)
+	testing.expect(t, mempool.mempool_has(mp, txid), "still in the mempool")
 }
 
 @(test)
@@ -2643,4 +2658,46 @@ test_rest_helpers :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(raw), 80)
 		testing.expect_value(t, crypto.sha256d(raw), hash)
 	}
+}
+
+// Named parameters are rewritten to positions using Core's argument names.
+@(test)
+test_named_params_to_positional :: proc(t: ^testing.T) {
+	parse :: proc(text: string) -> json.Value {
+		v, _ := json.parse_string(text, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+		return v
+	}
+
+	// A gap before the last given argument becomes null.
+	out, msg := _positional_params("prioritisetransaction", parse(`{"txid":"ab","fee_delta":-5}`))
+	testing.expect_value(t, msg, "")
+	arr := out.(json.Array)
+	testing.expect_value(t, len(arr), 3)
+	testing.expect_value(t, arr[0].(json.String), "ab")
+	_, is_null := arr[1].(json.Null)
+	testing.expect(t, is_null, "skipped argument is null")
+	delta, delta_ok := _get_int_param(out, 2)
+	testing.expect(t, delta_ok && delta == -5, "fee_delta lands in position 2")
+	_, dummy_ok := _get_int_param(out, 1)
+	testing.expect(t, !dummy_ok, "null reads as not given")
+
+	// Aliases, and trailing arguments left out.
+	out, msg = _positional_params("getblock", parse(`{"verbose":2,"blockhash":"00"}`))
+	testing.expect_value(t, msg, "")
+	testing.expect_value(t, len(out.(json.Array)), 2)
+	out, msg = _positional_params("getblock", parse(`{"blockhash":"00"}`))
+	testing.expect_value(t, len(out.(json.Array)), 1)
+
+	// Unknown names are refused; an empty object is "no parameters".
+	_, msg = _positional_params("getblock", parse(`{"nope":1}`))
+	testing.expect(t, msg != "", "unknown named parameter refused")
+	out, msg = _positional_params("getblockcount", parse(`{}`))
+	testing.expect_value(t, msg, "")
+	testing.expect_value(t, len(out.(json.Array)), 0)
+
+	// Positional params pass through untouched.
+	out, msg = _positional_params("getblockhash", parse(`[5]`))
+	testing.expect_value(t, msg, "")
+	h, h_ok := _get_int_param(out, 0)
+	testing.expect(t, h_ok && h == 5, "array params unchanged")
 }

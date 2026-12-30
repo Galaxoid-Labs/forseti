@@ -490,7 +490,23 @@ _handle_getmempoolinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 // --- getrawmempool ---
 
 _handle_getrawmempool :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	// getrawmempool ( verbose ) — verbose=true returns {txid: <mempoolentry>}.
+	// getrawmempool ( verbose mempool_sequence ) — verbose=true returns
+	// {txid: <mempoolentry>}; mempool_sequence=true returns the txids together
+	// with the sequence number the next mempool event will carry.
+	want_seq := _get_bool_param(params, 1, false)
+	if want_seq && _get_bool_param(params, 0, false) {
+		return _make_error(.Invalid_Params, "Verbose results cannot contain mempool sequence values.", srv._current_id)
+	}
+	if want_seq {
+		ids := make(json.Array, 0, mempool.mempool_count(srv.mp), context.temp_allocator)
+		for txid, _ in srv.mp.entries {
+			append(&ids, json.Value(json.String(_hash_to_hex(txid))))
+		}
+		obj := make(json.Object, 2, context.temp_allocator)
+		obj["txids"] = json.Value(ids)
+		obj["mempool_sequence"] = json.Value(json.Integer(i64(srv.mp.sequence)))
+		return _make_result(json.Value(obj), srv._current_id)
+	}
 	if _get_bool_param(params, 0, false) {
 		obj := make(json.Object, mempool.mempool_count(srv.mp), context.temp_allocator)
 		for txid, entry in srv.mp.entries {
@@ -3680,7 +3696,7 @@ _generate_blocks :: proc(srv: ^RPC_Server, nblocks: int, spk: []byte, max_tries:
 		if srv.mp != nil {
 			// Remove mined txs the same way a network block would.
 			for sel in selected {
-				mempool.mempool_remove(srv.mp, sel.txid)
+				mempool.mempool_remove(srv.mp, sel.txid, for_block = true)
 			}
 			// The block is connected — advance the mempool tip so finality
 			// (BIP113) tracks it. Without this, tip_height stayed at its init
@@ -3889,6 +3905,11 @@ _select_template_txs :: proc(srv: ^RPC_Server) -> (selected: [dynamic]chain.Mine
 		for e in sorted {
 			if e.txid in in_template { continue }
 			if weight + e.vsize * 4 > MAX_TEMPLATE_WEIGHT { continue }
+			// A transaction prioritised below zero is never mined (Core's
+			// blockmintxfee floor) — this is how an external validator such
+			// as the CUSF enforcer vetoes a transaction. Its descendants
+			// drop out with it: their parent never enters the template.
+			if mempool.mempool_selection_fee(srv.mp, e) < 0 { continue }
 			eligible := true
 			for inp in e.tx.inputs {
 				parent := inp.previous_output.hash
@@ -4264,7 +4285,7 @@ _handle_generateblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	}
 	if srv.mp != nil {
 		for sel in selected {
-			mempool.mempool_remove(srv.mp, sel.txid)
+			mempool.mempool_remove(srv.mp, sel.txid, for_block = true)
 		}
 		mempool.mempool_update_tip(srv.mp)
 	}

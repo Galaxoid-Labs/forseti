@@ -76,7 +76,8 @@ Chain_State :: struct {
 	// Optional observer of every block connected to / disconnected from the
 	// active chain (ZMQ `sequence`). Called with the node lock held, after the
 	// chain has changed; must not call back into the chain.
-	block_event:      proc(user: rawptr, hash: Hash256, connected: bool),
+	// `block` is the block itself (valid only for the duration of the call).
+	block_event:      proc(user: rawptr, hash: Hash256, block: ^wire.Block, connected: bool),
 	block_event_user: rawptr,
 	dc_mode:  drivechain.Mode,
 	dc_params: drivechain.Params,
@@ -848,7 +849,7 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 
 	append(&cs.active_chain, entry.hash)
 	if cs.block_event != nil {
-		cs.block_event(cs.block_event_user, entry.hash, true)
+		cs.block_event(cs.block_event_user, entry.hash, block, true)
 	}
 
 	// 9. Build and store BIP158 compact block filter (if enabled).
@@ -1009,7 +1010,7 @@ disconnect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Ind
 
 	pop(&cs.active_chain)
 	if cs.block_event != nil {
-		cs.block_event(cs.block_event_user, entry.hash, false)
+		cs.block_event(cs.block_event_user, entry.hash, block, false)
 	}
 
 	return .None

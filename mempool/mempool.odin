@@ -99,6 +99,14 @@ Mempool :: struct {
 	// prioritisetransaction fee deltas (sats), applied during block-template
 	// selection. Kept for txids not (yet) in the mempool, like Core.
 	fee_deltas:      map[Hash256]i64,
+	// Core's mempool sequence: starts at 1 and advances on EVERY entry added
+	// or removed. getrawmempool reports the next value; ZMQ `sequence` A/R
+	// events carry the value consumed. Removals caused by a block advance it
+	// without an event (Core publishes nothing for those).
+	sequence:        u64,
+	// Optional observer (ZMQ). `entry` is still alive during the call.
+	tx_event:        proc(user: rawptr, entry: ^Mempool_Entry, added: bool, seq: u64),
+	tx_event_user:   rawptr,
 }
 
 // Set (accumulate) a mining-priority fee delta for a txid.
@@ -117,6 +125,7 @@ mempool_selection_fee :: proc(mp: ^Mempool, entry: ^Mempool_Entry) -> i64 {
 }
 
 mempool_init :: proc(mp: ^Mempool, cs: ^chain.Chain_State, params: ^consensus.Chain_Params, config: Mempool_Config = {}) {
+	mp.sequence = 1
 	mp.entries = make(map[Hash256]^Mempool_Entry, 256)
 	mp.spent_outpoints = make(map[wire.Outpoint]Hash256, 1024)
 	mp.wtxid_index = make(map[Hash256]Hash256, 256)
@@ -373,6 +382,13 @@ mempool_add :: proc(mp: ^Mempool, tx: ^wire.Tx) -> Mempool_Error {
 	mp.entries[txid] = entry
 	mp.wtxid_index[wtxid] = txid
 	mp.usage += vsize
+	{
+		seq := mp.sequence
+		mp.sequence += 1
+		if mp.tx_event != nil {
+			mp.tx_event(mp.tx_event_user, entry, true, seq)
+		}
+	}
 
 	// Record spent outpoints
 	for in_idx in 0 ..< len(tx.inputs) {
@@ -386,10 +402,19 @@ mempool_add :: proc(mp: ^Mempool, tx: ^wire.Tx) -> Mempool_Error {
 }
 
 // Remove a single transaction from the mempool.
-mempool_remove :: proc(mp: ^Mempool, txid: Hash256) {
+// `for_block`: the transaction was confirmed — no removal event is published
+// (subscribers learn it from the block), but the sequence still advances.
+mempool_remove :: proc(mp: ^Mempool, txid: Hash256, for_block := false) {
 	entry, found := mp.entries[txid]
 	if !found {
 		return
+	}
+	{
+		seq := mp.sequence
+		mp.sequence += 1
+		if !for_block && mp.tx_event != nil {
+			mp.tx_event(mp.tx_event_user, entry, false, seq)
+		}
 	}
 
 	// Failure accounting: this path is eviction/expiry/replacement/conflict.
@@ -435,6 +460,37 @@ mempool_remove_recursive :: proc(mp: ^Mempool, txid: Hash256) -> int {
 		}
 		mempool_remove(mp, id)
 		removed += 1
+	}
+	return removed
+}
+
+// Remove the mempool transactions (and their descendants) that spend an input
+// a block transaction also spends. Called while the block is being connected,
+// so subscribers see these removals BEFORE the block-connected event, like
+// Core. mempool_remove_for_block finishes the job afterwards.
+mempool_remove_conflicts :: proc(mp: ^Mempool, block: ^wire.Block) -> int {
+	if len(mp.entries) == 0 {
+		return 0
+	}
+	conflicts := make([dynamic]Hash256, 0, 8, context.temp_allocator)
+	for tx_idx in 1 ..< len(block.txs) {
+		tx := block.txs[tx_idx]
+		for in_idx in 0 ..< len(tx.inputs) {
+			conflicting, found := mp.spent_outpoints[tx.inputs[in_idx].previous_output]
+			if !found {
+				continue
+			}
+			// The same transaction sitting in the mempool is a confirmation,
+			// not a conflict.
+			if conflicting == wire.tx_id(&tx) {
+				break
+			}
+			append(&conflicts, conflicting)
+		}
+	}
+	removed := 0
+	for hash in conflicts {
+		removed += mempool_remove_recursive(mp, hash)
 	}
 	return removed
 }
@@ -490,7 +546,7 @@ mempool_remove_for_block :: proc(mp: ^Mempool, block: ^wire.Block) {
 	}
 
 	for hash in to_remove {
-		mempool_remove(mp, hash)
+		mempool_remove(mp, hash, for_block = true)
 	}
 	for hash in conflicts {
 		mempool_remove_recursive(mp, hash)

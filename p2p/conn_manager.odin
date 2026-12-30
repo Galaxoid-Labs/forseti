@@ -1518,7 +1518,6 @@ _conn_manager_handle_tx :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []
 	}
 
 	log.debugf("Accepted tx %s from peer %d", _hash_to_hex_short(txid), peer_id)
-	zmqpkg.notify_tx(cm.zmq, txid, payload)
 
 	// Look up entry to get wtxid + fee rate for BIP133/339 relay.
 	entry, _ := mempool.mempool_get(cm.mp, txid)

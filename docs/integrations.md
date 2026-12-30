@@ -228,16 +228,33 @@ JSON-RPC, and on signet reads the challenge from `getblocktemplate`.
 On each new block it reads the ZMQ `sequence` event and fetches the block
 with `getblock <hash> 2`; it vetoes a block with `invalidateblock`.
 
-Verified 2026-12-29 with enforcer `b743632aed` in validator mode (no wallet,
-no mempool, no block-template server) on the eCash Signet: all startup checks
-pass, 5,417 blocks sync in under 2 s, its sidechain and treasury state is
-identical to Forseti's own `--drivechain` state, and it follows an eight-block
-rollback and reconnect (forced with `invalidateblock` / `reconsiderblock`)
-through the ZMQ events without error. The enforcer picks its fork
-from the node's user agent (`/eCash…` or `/Satoshi:…`); Forseti's is neither,
-so it assumes Bitcoin parameters on test networks and requires `--fork=ecash`
-on eCash mainnet. Not yet exercised: `--enable-mempool`,
-`--enable-block-template-server` and `--enable-wallet`.
+With `--enable-mempool` it mirrors the node's mempool: it reads
+`getrawmempool` with `mempool_sequence`, follows the `sequence` topic's
+transaction events (`A` added, `R` removed, each carrying the mempool's
+sequence number) and vetoes a transaction by calling `prioritisetransaction`
+with a large negative `fee_delta` (named parameters). Forseti never puts a
+transaction prioritised below zero into a block template. With
+`--enable-block-template-server --coinbase-recipient <address>` the enforcer
+serves `getblocktemplate` to miners from that mirrored mempool.
+
+Verified 2026-12-29 with enforcer `b743632aed` on the eCash Signet:
+
+| Mode | Result |
+|------|--------|
+| Validator (default) | All startup checks pass; 5,418 blocks sync in under 2 s; sidechain and treasury state identical to Forseti's own `--drivechain` state |
+| Reorgs | Follows six- and eight-block rollbacks and reconnects (forced with `invalidateblock` / `reconsiderblock`) through the ZMQ events |
+| `--enable-mempool` | Initial mempool sync completes; four of six mempool transactions vetoed through `prioritisetransaction`; stays in step through a forced reorg |
+| `--enable-block-template-server` | Serves a template; same height, previous block, bits, target, signet challenge and transaction set as Forseti's own `getblocktemplate` |
+| `--enable-wallet` | Not exercised (needs an Electrum or Esplora server as well) |
+
+The enforcer picks its fork from the node's user agent (`/eCash…` or
+`/Satoshi:…`). Forseti's is `/Forseti:…`, so the enforcer warns and assumes
+Bitcoin parameters on test networks, and on eCash mainnet it must be started
+with `--fork=ecash`.
+
+Known difference from Bitcoin Core: when a block is disconnected, Forseti
+does not put its transactions back into the mempool, so no `A` events follow
+a `D` event.
 
 Forseti's own `--drivechain=enforce` applies the same block rules, so the
 enforcer is only needed for what Forseti does not do: the sidechain-facing

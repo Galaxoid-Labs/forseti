@@ -101,3 +101,16 @@ test_hashes_published_in_display_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, shown[31], byte(0))
 	testing.expect_value(t, _display_order(shown), internal)
 }
+
+// Mempool events on `sequence`: hash, label, 8-byte little-endian sequence.
+@(test)
+test_tx_sequence_payload :: proc(t: ^testing.T) {
+	txid: [32]byte
+	for i in 0 ..< 32 { txid[i] = byte(i) }
+	p := _tx_sequence_payload(txid, 'R', 0x0102030405060708)
+	testing.expect_value(t, p[0], byte(31))
+	testing.expect_value(t, p[31], byte(0))
+	testing.expect_value(t, p[32], byte('R'))
+	testing.expect_value(t, p[33], byte(0x08))
+	testing.expect_value(t, p[40], byte(0x01))
+}

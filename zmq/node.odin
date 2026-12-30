@@ -3,7 +3,6 @@
 // Bitcoin Core's exact payload formats.
 package zmq
 
-import "core:sync"
 
 TOPIC_HASHBLOCK :: "hashblock"
 TOPIC_HASHTX    :: "hashtx"
@@ -14,8 +13,6 @@ TOPIC_SEQUENCE  :: "sequence"
 Node :: struct {
 	pubs:        [dynamic]^Publisher,
 	by_topic:    map[string]^Publisher,
-	mempool_seq: u64, // global mempool event counter for the sequence topic
-	seq_mutex:   sync.Mutex,
 }
 
 // topics/endpoints: parallel slices (topic name, endpoint string).
@@ -124,7 +121,9 @@ notify_block_disconnect :: proc(z: ^Node, hash: [32]byte) {
 }
 
 // Transaction accepted to the mempool.
-notify_tx :: proc(z: ^Node, txid: [32]byte, raw_tx: []byte) {
+// A transaction entered the mempool: hashtx, rawtx and `sequence` 'A'.
+// `mempool_seq` is the mempool's own sequence number for this event.
+notify_tx :: proc(z: ^Node, txid: [32]byte, raw_tx: []byte, mempool_seq: u64) {
 	if z == nil {
 		return
 	}
@@ -133,15 +132,28 @@ notify_tx :: proc(z: ^Node, txid: [32]byte, raw_tx: []byte) {
 	if len(raw_tx) > 0 {
 		notify(z.by_topic[TOPIC_RAWTX], TOPIC_RAWTX, raw_tx)
 	}
-	sync.mutex_lock(&z.seq_mutex)
-	z.mempool_seq += 1
-	ms := z.mempool_seq
-	sync.mutex_unlock(&z.seq_mutex)
-	seq_payload: [41]byte
-	copy(seq_payload[:32], t[:])
-	seq_payload[32] = 'A'
-	for i in 0 ..< 8 {
-		seq_payload[33 + i] = byte(ms >> (uint(i) * 8))
+	payload := _tx_sequence_payload(txid, 'A', mempool_seq)
+	notify(z.by_topic[TOPIC_SEQUENCE], TOPIC_SEQUENCE, payload[:])
+}
+
+// A transaction left the mempool without being confirmed (replaced, evicted,
+// expired, conflicted): `sequence` 'R'.
+notify_tx_removed :: proc(z: ^Node, txid: [32]byte, mempool_seq: u64) {
+	if z == nil {
+		return
 	}
-	notify(z.by_topic[TOPIC_SEQUENCE], TOPIC_SEQUENCE, seq_payload[:])
+	payload := _tx_sequence_payload(txid, 'R', mempool_seq)
+	notify(z.by_topic[TOPIC_SEQUENCE], TOPIC_SEQUENCE, payload[:])
+}
+
+// `sequence` body for a mempool event: hash (display order), label,
+// 8-byte little-endian mempool sequence.
+_tx_sequence_payload :: proc(txid: [32]byte, label: byte, mempool_seq: u64) -> (payload: [41]byte) {
+	t := _display_order(txid)
+	copy(payload[:32], t[:])
+	payload[32] = label
+	for i in 0 ..< 8 {
+		payload[33 + i] = byte(mempool_seq >> (uint(i) * 8))
+	}
+	return
 }

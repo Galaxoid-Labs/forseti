@@ -1361,3 +1361,73 @@ test_block_conflict_removes_descendants :: proc(t: ^testing.T) {
 	testing.expect_value(t, mempool_count(mp), 1)
 	delete_key(&mp.spent_outpoints, wire.Outpoint{hash = parent_id, index = 0})
 }
+
+// The mempool sequence starts at 1 and advances on every add and removal.
+// Adds and non-block removals are reported with the value they consumed;
+// a removal caused by a block advances the sequence silently (Core's rules —
+// subscribers such as the CUSF enforcer check these numbers for gaps).
+_Seq_Event :: struct {
+	txid:  Hash256,
+	added: bool,
+	seq:   u64,
+}
+
+@(test)
+test_mempool_sequence_and_events :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "mp_sequence", 102)
+	defer {
+		mempool_destroy(mp)
+		free(mp)
+		chain.chain_state_destroy(cs)
+		free(cs)
+		free(params)
+		_remove_test_dir(dir)
+	}
+
+	events := make([dynamic]_Seq_Event, 0, 8, context.temp_allocator)
+	mp.tx_event_user = &events
+	mp.tx_event = proc(user: rawptr, entry: ^Mempool_Entry, added: bool, seq: u64) {
+		ev := cast(^[dynamic]_Seq_Event)user
+		append(ev, _Seq_Event{entry.txid, added, seq})
+	}
+	testing.expect_value(t, mp.sequence, u64(1))
+
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+	op0 := wire.Outpoint{hash = _get_coinbase_txid(0), index = 0}
+	op1 := wire.Outpoint{hash = _get_coinbase_txid(1), index = 0}
+
+	// Add tx1 (seq 1), replace it with tx2 (R = 2, A = 3).
+	tx1 := _make_spend_tx(op0, subsidy, subsidy - 1000)
+	tx2 := _make_spend_tx(op0, subsidy, subsidy - 5000)
+	testing.expect_value(t, mempool_add(mp, &tx1), Mempool_Error.None)
+	testing.expect_value(t, mempool_add(mp, &tx2), Mempool_Error.None)
+	testing.expect_value(t, len(events), 3)
+	testing.expect_value(t, events[0], _Seq_Event{wire.tx_id(&tx1), true, 1})
+	testing.expect_value(t, events[1], _Seq_Event{wire.tx_id(&tx1), false, 2})
+	testing.expect_value(t, events[2], _Seq_Event{wire.tx_id(&tx2), true, 3})
+	testing.expect_value(t, mp.sequence, u64(4))
+
+	// tx3 (seq 4) is then confirmed: sequence advances, nothing reported.
+	tx3 := _make_spend_tx(op1, subsidy, subsidy - 2000)
+	testing.expect_value(t, mempool_add(mp, &tx3), Mempool_Error.None)
+	mempool_remove(mp, wire.tx_id(&tx3), for_block = true)
+	testing.expect_value(t, len(events), 4)
+	testing.expect_value(t, mp.sequence, u64(6))
+
+	// A block spending tx2's input with a different transaction: tx2 is a
+	// conflict and is reported removed (seq 6).
+	other := _make_spend_tx(op0, subsidy, subsidy - 9000)
+	block: wire.Block
+	block.txs = make([]wire.Tx, 2, context.temp_allocator)
+	block.txs[1] = other
+	testing.expect_value(t, mempool_remove_conflicts(mp, &block), 1)
+	testing.expect_value(t, len(events), 5)
+	testing.expect_value(t, events[4], _Seq_Event{wire.tx_id(&tx2), false, 6})
+	testing.expect_value(t, mempool_count(mp), 0)
+
+	// A block carrying a mempool transaction itself is not a conflict.
+	testing.expect_value(t, mempool_add(mp, &tx3), Mempool_Error.None)
+	block.txs[1] = tx3
+	testing.expect_value(t, mempool_remove_conflicts(mp, &block), 0)
+	testing.expect(t, mempool_has(mp, wire.tx_id(&tx3)), "confirmed tx left for mempool_remove_for_block")
+}

@@ -66,7 +66,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getmempooldescendants` | Yes | Verbose and non-verbose modes |
 | `getmempoolentry` | Yes | |
 | `getmempoolinfo` | Yes | |
-| `getrawmempool` | Yes | |
+| `getrawmempool` | Yes | `verbose`, or `mempool_sequence` for `{txids, mempool_sequence}` |
 | `gettxout` | Yes | |
 | `gettxoutproof` | Yes | Partial merkle tree proof |
 | `gettxoutsetinfo` | Yes | Instant on datadirs with rolling UTXO stats (coinstatsindex-style); full scan on older datadirs |
@@ -112,7 +112,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `getmininginfo` | Yes | |
 | `getnetworkhashps` | Yes | |
 | `getprioritisedtransactions` | Yes | Dumps the mempool fee-delta map (in_mempool, modified_fee) |
-| `prioritisetransaction` | Yes | Fee delta applied in template selection |
+| `prioritisetransaction` | Yes | Fee delta applied in template selection; a transaction prioritised below zero is never put in a template |
 | `submitblock` | Yes | Routed through the P2P control queue (chain single-writer); announces to peers + ZMQ |
 | `submitheader` | Yes | |
 

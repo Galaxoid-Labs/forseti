@@ -2791,7 +2791,7 @@ test_invalidate_and_reconsider_block :: proc(t: ^testing.T) {
 
 	events: _Test_Events
 	cs.block_event_user = &events
-	cs.block_event = proc(user: rawptr, hash: Hash256, connected: bool) {
+	cs.block_event = proc(user: rawptr, hash: Hash256, block: ^wire.Block, connected: bool) {
 		ev := cast(^_Test_Events)user
 		if connected { ev.connected += 1 } else { ev.disconnected += 1 }
 	}
