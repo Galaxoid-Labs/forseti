@@ -15,7 +15,7 @@ forseti/
 ├── chain/                 # UTXO cache, block index (skip list), undo data, chain state, block filter building, address index hooks
 ├── p2p/                   # Peer connections, sync manager, connection manager, address manager, BIP324 v2 transport, inbound listener
 ├── mempool/               # Fee rates, relay policy, validation pipeline, RBF, persistence, configurable limits
-├── rpc/                   # JSON-RPC server (94 methods, threaded + keep-alive + batch) + built-in Esplora REST API
+├── rpc/                   # JSON-RPC server (95 methods, threaded + keep-alive + batch) + built-in Esplora REST API
 ├── descriptor/            # Output descriptors: checksum, BIP32 CKDpub, parser, script/address generation
 ├── drivechain/            # BIP300/301: M1-M6 + BMM codecs, D1/D2 state machine, enforce-mode validation
 ├── zmq/                   # Native ZMTP 3.0 PUB sockets (Core zmqpub* parity, no libzmq)

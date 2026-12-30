@@ -17,9 +17,9 @@ curl -s -u myuser:mypassword \
 bitcoin-cli -rpcport=18443 getblockchaininfo
 ```
 
-## Bitcoin Core RPC Coverage (90 / 95 non-wallet RPCs, v30)
+## Bitcoin Core RPC Coverage (91 / 95 non-wallet RPCs, v30)
 
-The 5 not covered: `dumptxoutset`/`loadtxoutset` (assumeutxo snapshot machinery), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
+The 4 not covered: `loadtxoutset` (starting from an assumeutxo snapshot needs a second, background-validated chainstate), `submitpackage` (package relay), `descriptorprocesspsbt` (needs a signing/private-key descriptor engine; ours is watch-only), and `fundrawtransaction` (wallet).
 
 Plus four forseti-specific methods: `getnodestatus` (feeds the GUI/TUI
 dashboards) and the drivechain views `listsidechains`, `getsidechaininfo`,
@@ -85,7 +85,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 
 | Method | Status | Notes |
 |--------|--------|-------|
-| `dumptxoutset` | — | assumeutxo snapshot machinery (not implemented) |
+| `dumptxoutset` | Yes | Writes the UTXO set as a Core snapshot file (format version 2): `"latest"`, or `"rollback"` to the network's highest assumeutxo height or to `options.rollback` (height or hash; also as the named argument `rollback=`). Rollback works as in Core — invalidate the block above the target, dump, reconsider — under the node lock, so the node does nothing else meanwhile. Checked against Core v30.6 on signet: the files for heights 160,000, 159,990, 159,000 and 158,000 are byte-identical, and so are the replies and errors |
 | `getbestblockhash` | Yes | |
 | `getblock` | Yes | Verbosity 0, 1, 2 |
 | `getblockchaininfo` | Yes | |
@@ -111,7 +111,7 @@ The tables below show every non-wallet RPC from Bitcoin Core. Wallet RPCs are in
 | `gettxoutsetinfo` | Yes | Like Core, the default (`hash_type` `hash_serialized_3`) flushes and scans the whole UTXO set: `txouts`, `transactions`, `bogosize`, `total_amount`, `hash_serialized_3` (Core's snapshot hash). `"muhash"` computes MuHash3072 from the same scan (about 3 µs per coin). `"none"` scans too (no hash; `bogosize` and `transactions` come only from a scan). With `--coinstatsindex`, `"muhash"` and `"none"` are answered from the index instead (unless `use_index` is false): instantly, for the tip or any block given as `hash_or_height` (height or hash, including blocks reorged out), with Core's extra fields `total_unspendable_amount` and `block_info` (`prevout_spent`, `coinbase`, `new_outputs_ex_coinbase`, `unspendable`, `unspendables` by cause) and without `transactions`/`disk_size`. As in Core, the index counts the genesis coinbase as unspendable. Without the index a specific block is refused. `hash_serialized_3` checked against Core's published snapshot hash for signet height 160,000; MuHash against Core's test vectors |
 | `gettxspendingprevout` | Yes | Mempool scan for the tx spending each outpoint |
 | `importmempool` | Yes | Reads a `mempool.dat` in Core's format (version 1 or 2 — Forseti writes version 2) and offers every transaction to the mempool. Options `use_current_time` (default true) and `apply_fee_delta_priority` (default false) as in Core; `apply_unbroadcast_set` is accepted and has no effect (there is no unbroadcast set). Checked both ways against Core v30.6: each node imported the other's file |
-| `loadtxoutset` | — | assumeutxo (not implemented) |
+| `loadtxoutset` | — | Not implemented (needs a second, background-validated chainstate). A snapshot written by `dumptxoutset` loads in Bitcoin Core |
 | `preciousblock` | Yes | Routed through the P2P control queue |
 | `invalidateblock` / `reconsiderblock` | Yes | Core's hidden chain-control RPCs (not counted in the coverage figure): mark a block and its descendants invalid and roll back to its parent / remove the mark. How an external validator vetoes a block |
 | `pruneblockchain` | Yes | Requires `--prune` mode |

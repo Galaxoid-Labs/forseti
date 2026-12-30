@@ -579,6 +579,15 @@ pubkey_tweak_add :: proc(pubkey33: []u8, tweak32: []u8) -> (out: [33]u8, ok: boo
 	return out, true
 }
 
+// Whether a serialized public key (33 or 65 bytes) is a point on the curve
+// (Core's CPubKey::IsFullyValid).
+pubkey_is_valid :: proc(pubkey: []u8) -> bool {
+	ctx := _global_secp256k1_ctx
+	if ctx == nil || (len(pubkey) != 33 && len(pubkey) != 65) { return false }
+	key: Secp256k1_Pubkey
+	return secp256k1_ec_pubkey_parse(ctx, &key, raw_data(pubkey), c.size_t(len(pubkey))) == 1
+}
+
 // Whether 32 bytes are the x coordinate of a point on the curve (a valid
 // BIP340 public key).
 xonly_pubkey_is_valid :: proc(xonly32: []u8) -> bool {

@@ -113,6 +113,7 @@ _ARG_SPECS := [?]struct {
 	{"gettxspendingprevout", 1, {{"outputs", .Array}}},
 	{"help", 0, {{"command", .String}}},
 	{"importmempool", 1, {{"filepath", .String}, {"options", .Object}}},
+	{"dumptxoutset", 1, {{"path", .String}, {"type", .String}, {"options", .Object}}},
 	{"invalidateblock", 1, {{"blockhash", .String}}},
 	{"joinpsbts", 1, {{"txs", .Array}}},
 	{"listbanned", 0, {}},
@@ -145,7 +146,6 @@ _ARG_SPECS := [?]struct {
 	{"waitfornewblock", 0, {{"timeout", .Number}, {"current_tip", .String}}},
 }
 
-@(private = "file")
 _json_type_name :: proc(v: json.Value) -> (name: string, type: Arg_Type) {
 	switch _ in v {
 	case json.Null: return "null", .Any

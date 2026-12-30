@@ -978,3 +978,63 @@ test_index_record_v4_merkle_root :: proc(t: ^testing.T) {
 	testing.expect(t, old.merkle_root == crypto.Hash256{}, "v3 record has no merkle root")
 	testing.expect(t, old.hash == rec.hash, "v3 fields intact")
 }
+
+// Core's snapshot encodings (serialize.h VARINT, compressor.cpp), with the
+// values of Core's own compress_tests / serialize_tests.
+@(test)
+test_snapshot_encodings :: proc(t: ^testing.T) {
+	enc :: proc(v: u64) -> string {
+		b := make([dynamic]byte, 0, 10, context.temp_allocator)
+		snapshot_write_varint(&b, v)
+		return string(b[:])
+	}
+	testing.expect_value(t, enc(0), "\x00")
+	testing.expect_value(t, enc(0x7f), "\x7f")
+	testing.expect_value(t, enc(0x80), "\x80\x00")
+	testing.expect_value(t, enc(0x1234), "\xa3\x34")
+	testing.expect_value(t, enc(0xffff), "\x82\xfe\x7f")
+	testing.expect_value(t, enc(0x123456), "\xc7\xe7\x56")
+	testing.expect_value(t, enc(0x80123456), "\x86\xff\xc7\xe7\x56")
+	testing.expect_value(t, enc(0xffffffff), "\x8e\xfe\xfe\xfe\x7f")
+
+	// compress_tests.cpp: CENT, COIN, 50 COIN, 21M COIN.
+	testing.expect_value(t, snapshot_compress_amount(0), u64(0x0))
+	testing.expect_value(t, snapshot_compress_amount(1), u64(0x1))
+	testing.expect_value(t, snapshot_compress_amount(1_000_000), u64(0x7))
+	testing.expect_value(t, snapshot_compress_amount(100_000_000), u64(0x9))
+	testing.expect_value(t, snapshot_compress_amount(50 * 100_000_000), u64(0x32))
+	testing.expect_value(t, snapshot_compress_amount(21_000_000 * 100_000_000), u64(0x1406f40))
+
+	script :: proc(spk: []byte) -> []byte {
+		b := make([dynamic]byte, 0, 80, context.temp_allocator)
+		snapshot_write_script(&b, spk)
+		return b[:]
+	}
+	p2pkh := make([]byte, 25, context.temp_allocator)
+	p2pkh[0], p2pkh[1], p2pkh[2], p2pkh[23], p2pkh[24] = 0x76, 0xa9, 20, 0x88, 0xac
+	for i in 3 ..< 23 { p2pkh[i] = byte(i) }
+	c1 := script(p2pkh)
+	testing.expect_value(t, len(c1), 21)
+	testing.expect(t, c1[0] == 0x00 && c1[1] == 3 && c1[20] == 22)
+
+	p2sh := make([]byte, 23, context.temp_allocator)
+	p2sh[0], p2sh[1], p2sh[22] = 0xa9, 20, 0x87
+	c2 := script(p2sh)
+	testing.expect(t, len(c2) == 21 && c2[0] == 0x01)
+
+	p2pk := make([]byte, 35, context.temp_allocator)
+	p2pk[0], p2pk[1], p2pk[34] = 33, 0x03, 0xac
+	c3 := script(p2pk)
+	testing.expect(t, len(c3) == 33 && c3[0] == 0x03)
+
+	// An uncompressed "key" that is not on the curve stays uncompressed.
+	bad := make([]byte, 67, context.temp_allocator)
+	bad[0], bad[1], bad[66] = 65, 0x04, 0xac
+	c4 := script(bad)
+	testing.expect_value(t, len(c4), 68)
+	testing.expect_value(t, c4[0], byte(67 + 6))
+
+	other := []byte{0x51}
+	c5 := script(other)
+	testing.expect(t, len(c5) == 2 && c5[0] == 7 && c5[1] == 0x51)
+}

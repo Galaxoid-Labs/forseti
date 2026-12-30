@@ -3354,3 +3354,91 @@ test_drivechain_script_type_name_only_on_ecash :: proc(t: ^testing.T) {
 	testing.expect_value(t, _script_type_name(spk), "drivechain")
 	testing.expect_value(t, _script_type_name([]byte{0xb7, 0x01, 0x00}), "nonstandard")
 }
+
+// dumptxoutset writes Core's snapshot file: header, then per-txid groups.
+@(test)
+test_dumptxoutset_writes_core_snapshot :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "dumptxoutset", 3)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+	srv.data_dir = dir
+	tip_hash, tip_height := chain.chain_tip(cs)
+	testing.expect_value(t, tip_height, 2) // the helper builds genesis + 2 blocks, 3 coins
+
+	call :: proc(srv: ^RPC_Server, args: ..json.Value) -> RPC_Response {
+		arr := make(json.Array, 0, len(args), context.temp_allocator)
+		for a in args { append(&arr, a) }
+		return _handle_dumptxoutset(srv, json.Value(arr))
+	}
+
+	// No type: Core's error.
+	r0 := call(srv, json.Value(json.String("snap.dat")))
+	e0, has0 := r0.error.?
+	testing.expect(t, has0)
+	testing.expect_value(t, e0.message, "Invalid snapshot type \"\" specified. Please specify \"rollback\" or \"latest\"")
+
+	r1 := call(srv, json.Value(json.String("snap.dat")), json.Value(json.String("latest")))
+	_, has1 := r1.error.?
+	testing.expect(t, !has1, "latest snapshot written")
+	obj := r1.result.(json.Object)
+	testing.expect_value(t, obj["coins_written"].(json.Integer), json.Integer(3))
+	testing.expect_value(t, obj["base_height"].(json.Integer), json.Integer(2))
+	testing.expect_value(t, obj["nchaintx"].(json.Integer), json.Integer(3))
+
+	path := string(obj["path"].(json.String))
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	// 'utxo' 0xff | version 2 | magic | base hash | coin count
+	testing.expect(t, len(data) > 51)
+	testing.expect(t, string(data[:5]) == "utxo\xff" && data[5] == 2 && data[6] == 0)
+	m := srv.params.network_magic
+	testing.expect(t, data[7] == byte(m) && data[10] == byte(m >> 24))
+	testing.expect(t, string(data[11:43]) == string(tip_hash[:]))
+	testing.expect(t, data[43] == 3 && data[44] == 0)
+	// Three coinbases, one output each: txid(32) 01 00 | code | amount | script.
+	// A 50 BTC output of script 0x51: VARINT(height*2+1), 0x32, 0x07 0x51.
+	testing.expect_value(t, len(data), 51 + 3 * (32 + 2 + 1 + 1 + 2))
+	rec := data[51:]
+	testing.expect(t, rec[32] == 1 && rec[33] == 0)
+	testing.expect(t, rec[35] == 0x32 && rec[36] == 7 && rec[37] == 0x51)
+
+	// The file is never overwritten.
+	r2 := call(srv, json.Value(json.String("snap.dat")), json.Value(json.String("latest")))
+	e2, has2 := r2.error.?
+	testing.expect(t, has2)
+	testing.expect(t, strings.has_suffix(e2.message, "move it out of the way first"))
+
+	// Roll back to height 1, dump, and return to the tip.
+	opts := make(json.Object, 1, context.temp_allocator)
+	opts["rollback"] = json.Value(json.Integer(1))
+	r3 := call(srv, json.Value(json.String("snap1.dat")), json.Value(json.String("rollback")), json.Value(opts))
+	_, has3 := r3.error.?
+	testing.expect(t, !has3, "rollback snapshot written")
+	obj3 := r3.result.(json.Object)
+	testing.expect_value(t, obj3["coins_written"].(json.Integer), json.Integer(2))
+	testing.expect_value(t, obj3["base_height"].(json.Integer), json.Integer(1))
+	after_hash, after_height := chain.chain_tip(cs)
+	testing.expect_value(t, after_height, 2)
+	testing.expect(t, after_hash == tip_hash, "back at the tip")
+}
+
+// Core's OBJ_NAMED_PARAMS: `dumptxoutset path=… rollback=N` puts rollback
+// into the options object.
+@(test)
+test_named_params_fill_the_options_object :: proc(t: ^testing.T) {
+	parse :: proc(s: string) -> json.Value {
+		v, _ := json.parse_string(s, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+		return v
+	}
+	out, msg := _positional_params("dumptxoutset", parse(`{"path":"u.dat","rollback":7}`))
+	testing.expect_value(t, msg, "")
+	arr := out.(json.Array)
+	testing.expect_value(t, len(arr), 3)
+	_, type_is_null := arr[1].(json.Null)
+	testing.expect(t, type_is_null)
+	opts := arr[2].(json.Object)
+	testing.expect_value(t, opts["rollback"].(json.Integer), json.Integer(7))
+
+	_, msg = _positional_params("dumptxoutset", parse(`{"path":"u.dat","bogus":7}`))
+	testing.expect_value(t, msg, "Unknown named parameter bogus")
+}

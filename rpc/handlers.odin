@@ -2411,6 +2411,7 @@ RPC_METHODS := [?]string{
 	"getdifficulty",
 	"getchainstates",
 	"importmempool",
+	"dumptxoutset",
 	"invalidateblock",
 	"reconsiderblock",
 	"getindexinfo",
@@ -2534,6 +2535,7 @@ _get_method_help :: proc(method: string) -> string {
 	case "getnettotals":         return "getnettotals\nReturns information about network traffic."
 	case "validateaddress":      return "validateaddress \"address\"\nReturn information about the given bitcoin address."
 	case "savemempool":          return "savemempool\nDumps the mempool to disk."
+	case "dumptxoutset":         return "dumptxoutset \"path\" ( \"type\" options )\nWrite the serialized UTXO set to a file, in Bitcoin Core's snapshot format.\ntype: \"latest\" (the current UTXO set) or \"rollback\" (temporarily roll back to a snapshot height, or to options.rollback = height or block hash)."
 	case "importmempool":        return "importmempool \"filepath\" ( options )\nImport a mempool.dat file and attempt to add its contents to the mempool.\nOptions: use_current_time (default true), apply_fee_delta_priority (default false), apply_unbroadcast_set (default false)."
 	case "ping":                        return "ping\nRequests that a ping be sent to all other nodes."
 	case "getmemoryinfo":               return "getmemoryinfo ( \"mode\" )\nReturns an object containing information about memory usage."

@@ -923,6 +923,8 @@ _dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 		return _handle_savemempool(srv, req.params)
 	case "importmempool":
 		return _handle_importmempool(srv, req.params)
+	case "dumptxoutset":
+		return _handle_dumptxoutset(srv, req.params)
 	case "ping":
 		return _handle_ping(srv, req.params)
 	case "getmemoryinfo":

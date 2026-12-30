@@ -37,6 +37,7 @@ _NAMED_PARAMS := [?]struct {
 	{"gettxoutsetinfo", {"hash_type", "hash_or_height", "use_index"}},
 	{"gettxspendingprevout", {"outputs"}},
 	{"importmempool", {"filepath", "options"}},
+	{"dumptxoutset", {"path", "type", "options:rollback"}},
 	{"prioritisetransaction", {"txid", "dummy", "fee_delta"}},
 	{"estimatesmartfee", {"conf_target", "estimate_mode"}},
 	{"invalidateblock", {"blockhash"}},
@@ -136,16 +137,60 @@ _positional_params :: proc(method: string, params: json.Value) -> (out: json.Val
 	last := -1
 	for key, val in obj {
 		idx := -1
-		for spec, i in args {
+		in_options := false
+		for full, i in args {
+			// "options:a,b" = an options object whose keys a and b may also
+			// be given as named arguments (Core's OBJ_NAMED_PARAMS).
+			spec, inner := full, ""
+			for j in 0 ..< len(full) {
+				if full[j] == ':' {
+					spec, inner = full[:j], full[j + 1:]
+					break
+				}
+			}
 			if _arg_matches(spec, key) {
 				idx = i
 				break
 			}
+			for len(inner) > 0 {
+				name := inner
+				rest := ""
+				for j in 0 ..< len(inner) {
+					if inner[j] == ',' {
+						name, rest = inner[:j], inner[j + 1:]
+						break
+					}
+				}
+				if name == key {
+					idx = i
+					in_options = true
+				}
+				inner = rest
+			}
+			if idx >= 0 { break }
 		}
 		if idx < 0 {
 			return params, fmt.tprintf("Unknown named parameter %s", key)
 		}
-		arr[idx] = val
+		if in_options {
+			opts, have := arr[idx].(json.Object)
+			if !have {
+				opts = make(json.Object, 2, context.temp_allocator)
+			}
+			opts[key] = val
+			arr[idx] = json.Value(opts)
+		} else if existing, is_opts := arr[idx].(json.Object); is_opts {
+			// The options object itself, after one of its keys was given
+			// by name: merge.
+			if given, ok := val.(json.Object); ok {
+				for k, v in given { existing[k] = v }
+				arr[idx] = json.Value(existing)
+			} else {
+				arr[idx] = val
+			}
+		} else {
+			arr[idx] = val
+		}
 		last = max(last, idx)
 	}
 	resize(&arr, last + 1)
