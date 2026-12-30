@@ -4249,18 +4249,24 @@ _handle_getdescriptorinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_R
 
 // Parse a range argument: n → [0,n], [begin,end] → as-is.
 _parse_range :: proc(v: json.Value) -> (begin: int, end: int, ok: bool) {
+	// Both ends must be valid unhardened BIP32 child indexes (< 2^31, Core's
+	// "End of range is too high"). Without the upper bound, [0, 2^63-1] made
+	// the callers' `end - begin + 1 > limit` size checks overflow to a
+	// negative number and pass — the derivation loop then ran effectively
+	// forever with the node lock held.
+	MAX_INDEX :: 0x7fff_ffff
 	#partial switch r in v {
 	case json.Integer:
-		if r < 0 { return }
+		if r < 0 || r > MAX_INDEX { return }
 		return 0, int(r), true
 	case json.Float:
-		if r < 0 { return }
+		if !(r >= 0 && r <= MAX_INDEX) { return } // also rejects NaN
 		return 0, int(r), true
 	case json.Array:
 		if len(r) != 2 { return }
 		b, b_ok := r[0].(json.Integer)
 		e, e_ok := r[1].(json.Integer)
-		if !b_ok || !e_ok || b < 0 || e < b { return }
+		if !b_ok || !e_ok || b < 0 || e < b || e > MAX_INDEX { return }
 		return int(b), int(e), true
 	}
 	return

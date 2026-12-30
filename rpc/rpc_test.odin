@@ -2517,3 +2517,31 @@ test_json_depth_limit :: proc(t: ^testing.T) {
 	out := string(_handle_body(&srv, deep))
 	testing.expect(t, strings.contains(out, "-32700") || strings.contains(out, "arse"), "deep body → parse error")
 }
+
+// Range bounds: anything past the BIP32 unhardened limit is refused, so the
+// callers' size checks can never overflow.
+@(test)
+test_parse_range_bounds :: proc(t: ^testing.T) {
+	arr :: proc(b, e: i64) -> json.Value {
+		a := make(json.Array, 2, context.temp_allocator)
+		a[0] = json.Value(json.Integer(b))
+		a[1] = json.Value(json.Integer(e))
+		return json.Value(a)
+	}
+	b, e, ok := _parse_range(arr(5, 20))
+	testing.expect(t, ok && b == 5 && e == 20, "ordinary range")
+	_, _, ok = _parse_range(arr(0, max(i64)))
+	testing.expect(t, !ok, "[0, 2^63-1] must be refused (size check overflowed)")
+	_, _, ok = _parse_range(arr(0, 0x8000_0000))
+	testing.expect(t, !ok, "2^31 is not an unhardened index")
+	_, e, ok = _parse_range(arr(0, 0x7fff_ffff))
+	testing.expect(t, ok && e == 0x7fff_ffff, "2^31-1 is the last valid index")
+	_, _, ok = _parse_range(json.Value(json.Integer(max(i64))))
+	testing.expect(t, !ok, "huge single end")
+	_, _, ok = _parse_range(json.Value(json.Float(1e300)))
+	testing.expect(t, !ok, "huge float end")
+	_, _, ok = _parse_range(arr(-1, 5))
+	testing.expect(t, !ok, "negative begin")
+	_, _, ok = _parse_range(arr(9, 3))
+	testing.expect(t, !ok, "end before begin")
+}
