@@ -241,7 +241,7 @@ _run_steps :: proc(st: ^Wiz_State) -> bool {
 // --- screens ---
 
 _step_network :: proc(st: ^Wiz_State, step, total: int) -> Wiz_Action {
-	opts := []string{"mainnet", "testnet4", "signet", "regtest", "ecash", "ecash-signet", "ecash-refsignet"}
+	opts := []string{"mainnet", "testnet4", "signet", "regtest", "ecash", "ecash-signet"}
 	sel := _index_of(opts, st.network, 0)
 	idx, act := _menu(step, total, "Network",
 		"Which Bitcoin network should this node join?", opts, sel)
@@ -760,7 +760,6 @@ _rpc_port :: proc(network: string) -> int {
 	case "testnet4": return 48332
 	case "signet":   return 38332
 	case "ecash-signet": return 38332
-	case "ecash-refsignet": return 38532
 	case:            return 18443 // regtest
 	}
 }

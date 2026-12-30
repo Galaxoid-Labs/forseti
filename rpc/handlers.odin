@@ -11,6 +11,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "../chain"
+import "../drivechain"
 import "../consensus"
 import crypto "../crypto"
 import "../descriptor"
@@ -1408,7 +1409,7 @@ _bip70_chain_name :: proc(name: string) -> string {
 		return "main"
 	case "testnet3":
 		return "test"
-	case "ecash-signet", "ecash-refsignet":
+	case "ecash-signet":
 		return "signet"
 	}
 	return name // signet, regtest, testnet4 match already
@@ -3634,50 +3635,67 @@ _dc_check_enabled :: proc(srv: ^RPC_Server) -> (RPC_Response, bool) {
 	return {}, true
 }
 
+// Title/description/hash ids live inside the proposal's description bytes
+// (version 0 layout); consensus never parses them, so a description that does
+// not follow the layout is shown as hex only.
+_dc_put_declaration :: proc(obj: ^json.Object, description: []byte, hash: [32]byte) {
+	hash := hash
+	obj["descriptionhex"] = json.Value(json.String(_bytes_to_hex(description)))
+	obj["proposalhash"] = json.Value(json.String(_bytes_to_hex(hash[:])))
+	if d, ok := drivechain.parse_declaration(description); ok {
+		obj["title"] = json.Value(json.String(d.title))
+		obj["description"] = json.Value(json.String(d.description))
+		obj["version"] = json.Value(json.Integer(0))
+		obj["hashid1"] = json.Value(json.String(_bytes_to_hex(d.hash_id_1[:])))
+		obj["hashid2"] = json.Value(json.String(_bytes_to_hex(d.hash_id_2[:])))
+	}
+}
+
 _dc_sidechain_to_json :: proc(srv: ^RPC_Server, n: int) -> json.Object {
 	s := &srv.chain.dc_state.slots[n]
-	obj := make(json.Object, 10, context.temp_allocator)
+	obj := make(json.Object, 12, context.temp_allocator)
 	obj["nsidechain"] = json.Value(json.Integer(i64(n)))
-	obj["title"] = json.Value(json.String(s.title))
-	obj["description"] = json.Value(json.String(s.description))
-	obj["version"] = json.Value(json.Integer(i64(s.version)))
-	obj["hashid1"] = json.Value(json.String(_hash_to_hex(s.hash_id_1)))
-	obj["hashid2"] = json.Value(json.String(_bytes_to_hex(s.hash_id_2[:])))
-	obj["activationheight"] = json.Value(json.Integer(i64(s.activated_h)))
-	if s.ctip_txid != {} {
-		ctip := make(json.Object, 3, context.temp_allocator)
+	_dc_put_declaration(&obj, s.description, s.hash)
+	obj["votecount"] = json.Value(json.Integer(i64(s.vote_count)))
+	obj["proposalheight"] = json.Value(json.Integer(i64(s.proposal_height)))
+	obj["activationheight"] = json.Value(json.Integer(i64(s.activation_height)))
+	if s.has_ctip {
+		ctip := make(json.Object, 4, context.temp_allocator)
 		ctip["txid"] = json.Value(json.String(_hash_to_hex(s.ctip_txid)))
 		ctip["vout"] = json.Value(json.Integer(i64(s.ctip_vout)))
 		ctip["amount"] = json.Value(json.Float(_satoshi_to_btc(s.ctip_amount)))
+		ctip["sequencenumber"] = json.Value(json.Integer(i64(s.treasury_count) - 1))
 		obj["ctip"] = json.Value(ctip)
 	}
 	return obj
 }
 
-// listsidechains: active sidechain slots (D1) plus pending M1 proposals.
+// listsidechains: active sidechain slots plus proposals under vote.
 _handle_listsidechains :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	if resp, enabled := _dc_check_enabled(srv); !enabled {
 		return resp
 	}
 	st := &srv.chain.dc_state
+	dcp := &srv.chain.dc_params
+	height := chain.chain_height(srv.chain)
 
 	active := make(json.Array, 0, context.temp_allocator)
-	for n in 0 ..< len(st.slots) {
-		if !st.slots[n].active { continue }
-		append(&active, json.Value(_dc_sidechain_to_json(srv, n)))
+	for n in st.active {
+		append(&active, json.Value(_dc_sidechain_to_json(srv, int(n))))
 	}
 
 	proposals := make(json.Array, 0, context.temp_allocator)
 	for &p in st.proposals {
-		obj := make(json.Object, 7, context.temp_allocator)
+		obj := make(json.Object, 12, context.temp_allocator)
 		obj["nsidechain"] = json.Value(json.Integer(i64(p.sidechain)))
-		obj["title"] = json.Value(json.String(p.title))
-		obj["description"] = json.Value(json.String(p.description))
-		obj["version"] = json.Value(json.Integer(i64(p.version)))
-		obj["proposalhash"] = json.Value(json.String(_hash_to_hex(p.commitment)))
-		obj["age"] = json.Value(json.Integer(i64(p.age)))
-		obj["fails"] = json.Value(json.Integer(i64(p.fails)))
-		obj["overwriting"] = json.Value(json.Boolean(p.overwriting))
+		_dc_put_declaration(&obj, p.description, p.hash)
+		obj["votecount"] = json.Value(json.Integer(i64(p.vote_count)))
+		obj["proposalheight"] = json.Value(json.Integer(i64(p.proposal_height)))
+		obj["age"] = json.Value(json.Integer(i64(max(height - int(p.proposal_height), 0))))
+		overwriting := st.slots[p.sidechain].active
+		obj["overwriting"] = json.Value(json.Boolean(overwriting))
+		obj["votesneeded"] = json.Value(json.Integer(i64(overwriting ? dcp.bundle_threshold : dcp.slot_threshold) + 1))
+		obj["maxage"] = json.Value(json.Integer(i64(overwriting ? dcp.bundle_max_age : dcp.slot_max_age)))
 		append(&proposals, json.Value(obj))
 	}
 
@@ -3687,7 +3705,7 @@ _handle_listsidechains :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 	return _make_result(json.Value(result), srv._current_id)
 }
 
-// getsidechaininfo <nsidechain>: one active slot from D1.
+// getsidechaininfo <nsidechain>: one active slot.
 _handle_getsidechaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	if resp, enabled := _dc_check_enabled(srv); !enabled {
 		return resp
@@ -3702,8 +3720,8 @@ _handle_getsidechaininfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	return _make_result(json.Value(_dc_sidechain_to_json(srv, n)), srv._current_id)
 }
 
-// listwithdrawalstatus ( nsidechain ): withdrawal bundles (D2), optionally
-// filtered to one sidechain.
+// listwithdrawalstatus ( nsidechain ): pending withdrawal bundles, in
+// proposal order, optionally filtered to one sidechain.
 _handle_listwithdrawalstatus :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 	if resp, enabled := _dc_check_enabled(srv); !enabled {
 		return resp
@@ -3715,16 +3733,21 @@ _handle_listwithdrawalstatus :: proc(srv: ^RPC_Server, params: json.Value) -> RP
 		}
 		filter = n
 	}
+	dcp := &srv.chain.dc_params
+	height := chain.chain_height(srv.chain)
 
 	bundles := make(json.Array, 0, context.temp_allocator)
 	for &b in srv.chain.dc_state.bundles {
 		if filter >= 0 && int(b.sidechain) != filter { continue }
-		obj := make(json.Object, 5, context.temp_allocator)
+		obj := make(json.Object, 6, context.temp_allocator)
 		obj["nsidechain"] = json.Value(json.Integer(i64(b.sidechain)))
-		obj["hash"] = json.Value(json.String(_hash_to_hex(b.hash)))
-		obj["nblocksleft"] = json.Value(json.Integer(i64(b.remaining)))
-		obj["nworkscore"] = json.Value(json.Integer(i64(b.acks)))
-		obj["approved"] = json.Value(json.Boolean(b.approved))
+		// The m6id is a txid: shown byte-reversed like any other.
+		obj["hash"] = json.Value(json.String(_hash_to_hex(b.m6id)))
+		age := max(height - int(b.proposal_height), 0)
+		obj["proposalheight"] = json.Value(json.Integer(i64(b.proposal_height)))
+		obj["nblocksleft"] = json.Value(json.Integer(i64(max(int(dcp.bundle_max_age) - age, 0))))
+		obj["nworkscore"] = json.Value(json.Integer(i64(b.vote_count)))
+		obj["approved"] = json.Value(json.Boolean(b.vote_count > dcp.bundle_threshold))
 		append(&bundles, json.Value(obj))
 	}
 	return _make_result(json.Value(bundles), srv._current_id)

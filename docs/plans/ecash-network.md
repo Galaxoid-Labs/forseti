@@ -60,10 +60,12 @@ Notes:
   the list because a node cannot follow the eCash chain without accepting the
   blocks that contain those transactions. The list is never consulted on a
   Bitcoin network.
-- eCash's `OP_DRIVECHAIN` (`0xb7`) is unrelated to the opcode Forseti's
-  BIP300/301 `drivechain/` package watches (`0xb4`, CUSF enforcer semantics).
-  The reference client contains no M1–M6 / escrow / withdrawal rules;
-  `--drivechain` remains a separate, optional overlay.
+- The base rule only makes a 4-byte `0xb7…` script anyone-can-spend. What
+  turns such an output into a sidechain treasury (M1–M6, BIP301) is the CUSF
+  enforcer's overlay, which Forseti ports as `--drivechain=track|enforce`. On
+  this network it activates at the fork block (973,728) with opcode `0xb7`
+  and eCash's thresholds (bundle: more than 6,048 ACKs within 12,096 blocks).
+  See `docs/bips.md`.
 
 ## eCash Signet — `--network=ecash-signet`
 
@@ -99,39 +101,38 @@ Verified live: a fresh node synced and fully validated the whole chain (5,410
 blocks, 42,105 transactions, every script, every block signature) with no
 rejects; block hashes match the project's explorer.
 
-**Drivechain tracking does NOT work on this network yet.** The chain carries
-sidechain proposals, acks, BMM commitments and escrow outputs, but
-`--drivechain=track|enforce` recognises none of them (`listsidechains` is
-empty; eight sidechains were proposed). The enforcer
-(`LayerTwo-Labs/bip300301_enforcer`) has moved on from what `drivechain/`
-implements: M1 is `slot, version(1 byte), title length, title, description,
-hashID1, hashID2`; the M2 tag is `d6 e1 c5 df`; M4 has tagged encodings; and
-the escrow opcode on this signet changed from `0xb4` to `0xb7` around block
-5,245. Forseti follows the chain exactly as the network's own Bitcoin Core
-nodes do — without the drivechain overlay.
+**Drivechain: `--drivechain=track|enforce` works here.** The enforcer runs
+this network with opcode `0xb4` (OP_NOP5 — the nodes are Bitcoin Core),
+activation at genesis and short windows (more than 5 ACKs within 10 blocks).
+Forseti's state was compared with the public enforcer
+(`enforcer.signet.drivechain.info`) at block 5,413: eight active sidechains
+(slots 2, 4, 9, 13, 24, 98, 99, 255), each with identical description, vote
+count, proposal/activation height and treasury outpoint, value and sequence
+number; no block rejected in enforce mode. The chain has no withdrawals yet
+(no M3/M4/M6), so that half is unit-tested only. Two `0xb7` outputs for slot 9
+exist on this chain (blocks 5,245 and 5,307): under this network's opcode they
+are ordinary outputs, not treasury deposits.
+
+```
+./forseti --network=ecash-signet --datadir=~/ecash-signet --drivechain=enforce
+curl --user __cookie__:$(cut -d: -f2 ~/ecash-signet/.cookie) \
+     -d '{"method":"listsidechains","params":[]}' http://127.0.0.1:38332/
+```
 
 ### Private networks
 
-- `--signetchallenge=<hex>` (with `signet`, `ecash-signet` or
-  `ecash-refsignet`) selects a custom signet; the magic is derived from the
-  challenge, there are no seeds (`--connect` the nodes to each other), and the
-  datadir records the challenge.
-- `--network=ecash-refsignet` is what the eCash reference client runs with
-  `-signet`: eCash mainnet's height-independent rules (replay locktime
-  499,999,998, OP_DRIVECHAIN `0xb7`, repurpose set) on a signet, with an
-  `"ecash"`-tagged magic and ports 38533 / 38532. No public network uses it.
+- `--signetchallenge=<hex>` (with `signet` or `ecash-signet`) selects a custom
+  signet; the magic is derived from the challenge, there are no seeds
+  (`--connect` the nodes to each other), and the datadir records the
+  challenge.
 - With the challenge `51` (OP_TRUE) no block signature is needed, and the
   `generatetoaddress` / `generatetodescriptor` / `generateblock` RPCs work, so
-  two commands give a private network of the mainnet rules:
+  two commands give a private network:
 
   ```
-  ./forseti --network=ecash-refsignet --signetchallenge=51 --datadir=a
-  ./forseti --network=ecash-refsignet --signetchallenge=51 --datadir=b --rpcport=38542 --connect=127.0.0.1:38533
+  ./forseti --network=signet --signetchallenge=51 --datadir=a
+  ./forseti --network=signet --signetchallenge=51 --datadir=b --rpcport=38342 --port=38343 --connect=127.0.0.1:38333
   ```
-
-  Verified this way: a mined block containing a transaction with the replay
-  locktime and a spend of a 4-byte OP_DRIVECHAIN output was accepted by both
-  nodes — the first run of those rules through real block validation.
 
 ## Verification
 

@@ -92,8 +92,8 @@ Filter_Index_Flag :: distinct bool
 // --flag=value). Field order is the --help order; the usage tags ARE the
 // help text, so parse behavior and documentation cannot drift apart.
 CLI_Config :: struct {
-	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, ecash (the ECX fork of Bitcoin; use a separate datadir), ecash-signet (the public eCash Signet: a custom Bitcoin signet, pair with --drivechain), or ecash-refsignet (private nets of eCash mainnet rules) (default: regtest)."`,
-	signet_challenge: string `args:"name=signetchallenge" usage:"Signet challenge script (hex) for a custom signet; for --network=signet, ecash-signet or ecash-refsignet. Custom signets have no seeds: use --connect."`,
+	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, ecash (the ECX fork of Bitcoin; use a separate datadir), or ecash-signet (the public eCash Signet: a custom Bitcoin signet, pair with --drivechain) (default: regtest)."`,
+	signet_challenge: string `args:"name=signetchallenge" usage:"Signet challenge script (hex) for a custom signet; for --network=signet or ecash-signet. Custom signets have no seeds: use --connect."`,
 	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data)."`,
 
 	// RPC
@@ -152,7 +152,7 @@ CLI_Config :: struct {
 	zmq_sequence:  string `args:"name=zmqpubsequence" usage:"ZMQ publish sequence events (tcp://ip:port)."`,
 
 	// Drivechain (BIP 300/301)
-	drivechain: string `args:"name=drivechain" usage:"BIP 300/301: off (default), track, or enforce.\ntrack: parse M1-M6/BMM messages and maintain the sidechain + withdrawal\ndatabases without rejecting anything (zero risk).\nenforce: additionally reject blocks violating BIP300/301 rules.\nWARNING: enforce is a CUSF-style voluntary soft fork — while the rest of\nthe network does not enforce these rules, a violating block would be\nrejected by this node but accepted by everyone else, forking this node\noff the network."`,
+	drivechain: string `args:"name=drivechain" usage:"BIP 300/301 as the CUSF enforcer defines it: off (default), track, or enforce.\ntrack: follow sidechains, withdrawal bundles and treasuries without\nrejecting anything (zero risk).\nenforce: additionally reject blocks violating BIP300/301 rules.\nActive on eCash mainnet from block 973728 and on test networks (incl.\necash-signet) from genesis; never on Bitcoin mainnet.\nWARNING: enforce is a CUSF-style voluntary soft fork — where miners do\nnot follow these rules, a violating block would be rejected by this node\nbut accepted by everyone else, forking this node off the network."`,
 
 	// Maintenance / UI
 	wizard:      bool `args:"name=wizard" usage:"Interactive first-run setup: write a forseti.conf, then exit."`,
@@ -686,9 +686,6 @@ _select_params :: proc(network: string) -> (params: ^consensus.Chain_Params, rpc
 	case "ecash-signet":
 		params^ = consensus.ecash_signet_params()
 		return params, 38332, true
-	case "ecash-refsignet":
-		params^ = consensus.ecash_ref_signet_params()
-		return params, 38532, true
 	case "regtest":
 		params^ = consensus.REGTEST_PARAMS
 		return params, 18443, true
@@ -1115,7 +1112,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	switch cfg.drivechain {
 	case "track":
 		dc_mode = .Track
-		log.info("Drivechain (BIP300/301): TRACK mode — maintaining sidechain/withdrawal databases, rejecting nothing")
+		log.info("Drivechain (BIP300/301): TRACK mode — following sidechain/withdrawal state, rejecting nothing")
 	case "enforce":
 		dc_mode = .Enforce
 		log.warn("Drivechain (BIP300/301): ENFORCE mode — blocks violating BIP300/301 will be REJECTED.")

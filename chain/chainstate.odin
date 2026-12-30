@@ -74,6 +74,7 @@ Chain_State :: struct {
 	recovery_failed: bool, // crash recovery could not reconcile — refuse to run
 	// BIP300/301 drivechain (off = zero-cost, no state touched)
 	dc_mode:  drivechain.Mode,
+	dc_params: drivechain.Params,
 	dc_state: drivechain.State,
 }
 
@@ -131,6 +132,7 @@ chain_state_init :: proc(cs: ^Chain_State, data_dir: string, params: ^consensus.
 	cs.params = params
 	cs.prune_target = prune_target
 	cs.dc_mode = dc_mode
+	cs.dc_params = dc_params_for(params)
 
 	// Ensure data_dir exists
 	os.make_directory(data_dir)

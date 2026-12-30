@@ -1,72 +1,56 @@
-// BIP300 M5/M6 (deposit/withdrawal) and BIP301 BMM transaction handling.
-//
-// Track mode is DESCRIPTIVE: the chain is authoritative, so CTIPs follow
-// whatever the connected block did and nothing is ever rejected. Enforce
-// mode is PRESCRIPTIVE: rule violations make the block invalid. Where the
-// BIP text and the CUSF enforcer (the living implementation the BIP defers
-// to) disagree, we follow the enforcer; where a rule is ambiguous we lean
-// lenient — wrongly rejecting a block forks us off even from other
-// enforcers, wrongly accepting one merely under-enforces.
+// BIP300 M5 (deposit) / M6 (withdrawal) and BIP301 M8 (BMM request)
+// transaction handling, and whole-block connection. A port of the CUSF
+// enforcer's `fill_ctips`, `handle_m5_m6`, `handle_m6`, `handle_m8` and
+// `partial_connect_block` / `finalize_connect_block`
+// (`lib/validator/task/mod.rs`) and `compute_m6id` (`lib/messages.rs`).
 package drivechain
 
 import "../wire"
 
-// OP_DRIVECHAIN escrow script: OP_NOP5 <push1 n> OP_TRUE, exactly 4 bytes.
-// Anything else using 0xb4 stays a NOP per BIP300.
-parse_op_drivechain :: proc(spk: []byte) -> (sidechain: u8, ok: bool) {
-	if len(spk) != 4 || spk[0] != 0xb4 || spk[1] != 0x01 || spk[3] != 0x51 {
-		return 0, false
-	}
-	return spk[2], true
+// A treasury output: an OP_DRIVECHAIN output for an active sidechain.
+Ctip :: struct {
+	sidechain: u8,
+	txid:      [32]byte,
+	vout:      u32,
+	value:     i64,
 }
 
-// BIP301 BMM request (in regular txs): 3-byte header, unlike the coinbase
-// messages' 4-byte headers.
-TAG_BMM_REQUEST :: [3]byte{0x00, 0xbf, 0x00}
+MAX_MONEY :: i64(21_000_000 * 100_000_000)
 
-BMM_Request :: struct {
-	sidechain:       u8,
-	h_star:          [32]byte,
-	prev_main_block: [32]byte,
-}
-
-parse_bmm_request :: proc(payload: []byte) -> (m: BMM_Request, ok: bool) {
-	if len(payload) != 3 + 1 + 32 + 32 ||
-	   payload[0] != TAG_BMM_REQUEST[0] || payload[1] != TAG_BMM_REQUEST[1] ||
-	   payload[2] != TAG_BMM_REQUEST[2] {
-		return {}, false
-	}
-	m.sidechain = payload[3]
-	copy(m.h_star[:], payload[4:36])
-	copy(m.prev_main_block[:], payload[36:])
-	return m, true
-}
-
-// Blinded withdrawal-bundle hash (m6id), per the CUSF enforcer: the M6 tx
-// with (a) all inputs removed and (b) output 0 — the new CTIP — replaced by
-// a zero-value OP_RETURN carrying the 8-byte BIG-endian L1 fee, where
-// fee = old_treasury − new_treasury − sum(payout outputs). The txid of that
-// modified tx is what M3 committed to (the bundle cannot know the CTIP
-// outpoint or treasury total in advance — deposits change both).
-compute_m6id :: proc(tx: ^wire.Tx, old_treasury: i64) -> (m6id: [32]byte, fee: i64, ok: bool) {
+// Blinded withdrawal-bundle id (m6id): the M6 transaction with every input
+// removed and output 0 — the new treasury output — replaced by a zero-value
+// `OP_RETURN <8-byte big-endian fee>`, where
+// fee = old treasury − new treasury − sum of the payout outputs.
+// The txid of that transaction is what an M3 proposed: a bundle cannot know
+// the treasury outpoint or total in advance, since deposits change both.
+compute_m6id :: proc(opcode: u8, tx: ^wire.Tx, old_treasury: i64) -> (m6id: [32]byte, sidechain: u8, why: string) {
 	if len(tx.outputs) == 0 {
-		return {}, 0, false
+		return {}, 0, "M6 has no treasury output"
+	}
+	n, is_treasury := parse_op_drivechain(opcode, tx.outputs[0].script_pubkey)
+	if !is_treasury {
+		return {}, 0, "M6 output 0 is not a treasury output"
+	}
+	if len(tx.inputs) == 0 {
+		return {}, 0, "M6 has no treasury inputs"
 	}
 	t_new := tx.outputs[0].value
 	p_total: i64 = 0
 	for out in tx.outputs[1:] {
+		if out.value < 0 || out.value > MAX_MONEY || p_total + out.value > MAX_MONEY {
+			return {}, 0, "M6 payout amount overflow"
+		}
 		p_total += out.value
 	}
-	fee = old_treasury - t_new - p_total
-	if fee < 0 {
-		return {}, 0, false
+	if t_new < 0 || t_new > MAX_MONEY || old_treasury < t_new + p_total {
+		return {}, 0, "M6 spends more than the treasury holds"
 	}
+	fee := u64(old_treasury - t_new - p_total)
 	fee_script: [10]byte
 	fee_script[0] = 0x6a // OP_RETURN
 	fee_script[1] = 0x08 // push 8
-	f := u64(fee)
 	for i in 0 ..< 8 {
-		fee_script[2 + i] = byte(f >> uint((7 - i) * 8))
+		fee_script[2 + i] = byte(fee >> uint((7 - i) * 8))
 	}
 	outputs := make([]wire.Tx_Out, len(tx.outputs), context.temp_allocator)
 	copy(outputs, tx.outputs)
@@ -76,198 +60,243 @@ compute_m6id :: proc(tx: ^wire.Tx, old_treasury: i64) -> (m6id: [32]byte, fee: i
 		outputs  = outputs,
 		locktime = tx.locktime,
 	}
-	return wire.tx_id(&blinded), fee, true
+	return wire.tx_id(&blinded), n, ""
 }
 
-_has_ctip :: proc(s: ^Sidechain) -> bool {
-	return s.ctip_txid != {}
+// `OP_RETURN <push>` and nothing else: the deposit-address output.
+_is_deposit_address :: proc(spk: []byte) -> bool {
+	_, ok := op_return_single_push(spk)
+	return ok
 }
 
-// Process one non-coinbase tx against D1/D2. Mutates state (CTIP moves,
-// approved bundle consumed). Returns a violation description in enforce
-// mode, or "" if the tx is fine / not drivechain-related. Track mode
-// always returns "".
-process_tx :: proc(st: ^State, tx: ^wire.Tx, txid: [32]byte, enforce: bool) -> string {
-	// Which active sidechain's CTIP does this tx spend?
-	spent_slot := -1
-	for in_idx in 0 ..< len(tx.inputs) {
-		prev := tx.inputs[in_idx].previous_output
-		for &s, n in st.slots {
-			if !s.active || !_has_ctip(&s) { continue }
-			if prev.hash == s.ctip_txid && prev.index == u32(s.ctip_vout) {
-				if spent_slot >= 0 && spent_slot != n {
-					if enforce { return "tx spends CTIPs of two sidechains" }
-					return "" // track: can't model, leave both CTIPs (block says otherwise, but this is malformed traffic)
+_Tx_Ctips :: struct {
+	sidechain:    u8,
+	output:       Ctip,
+	has_treasury: bool, // spends the sidechain's treasury UTXO
+	treasury:     Ctip,
+	n_uncons:     int,  // unconsolidated deposits of this sidechain it spends
+	uncons_value: i64,
+}
+
+// Connect one non-coinbase transaction. `unconsolidated` carries deposits
+// made earlier in the same block that did not spend the treasury; they must
+// all be folded back into it before the block ends.
+// `require_payable` is false only for mempool-style checks.
+process_tx :: proc(
+	st: ^State, params: ^Params, tx: ^wire.Tx, txid: [32]byte,
+	unconsolidated: ^[dynamic]Ctip, require_payable := true,
+) -> string {
+	op := params.op_drivechain
+
+	// Treasury outputs this tx creates, one per ACTIVE sidechain. For an
+	// inactive slot the script is an ordinary anyone-can-spend output.
+	infos := make([dynamic]_Tx_Ctips, 0, 2, context.temp_allocator)
+	for out, vout in tx.outputs {
+		n, ok := parse_op_drivechain(op, out.script_pubkey)
+		if !ok || !st.slots[n].active { continue }
+		for info in infos {
+			if info.sidechain == n {
+				return "more than one treasury output for the same sidechain"
+			}
+		}
+		append(&infos, _Tx_Ctips {
+			sidechain = n,
+			output    = Ctip{sidechain = n, txid = txid, vout = u32(vout), value = out.value},
+		})
+	}
+
+	// Treasury value this tx spends. Spending a sidechain's treasury (or an
+	// unconsolidated deposit to it) without creating a new treasury output
+	// for that sidechain would drain the slot: the script is anyone-can-spend
+	// on the base chain.
+	if len(st.active) > 0 || len(unconsolidated) > 0 {
+		for input in tx.inputs {
+			prev := input.previous_output
+			matched := false
+			for n in st.active {
+				s := &st.slots[n]
+				if !s.has_ctip || prev.index != s.ctip_vout || prev.hash != s.ctip_txid { continue }
+				info := _find_info(&infos, n)
+				if info == nil {
+					return "treasury UTXO spent without creating a new treasury output"
 				}
-				spent_slot = n
+				info.has_treasury = true
+				info.treasury = Ctip{sidechain = n, txid = s.ctip_txid, vout = s.ctip_vout, value = s.ctip_amount}
+				matched = true
+				break
+			}
+			if matched { continue }
+			for u in unconsolidated {
+				if prev.index != u.vout || prev.hash != u.txid { continue }
+				info := _find_info(&infos, u.sidechain)
+				if info == nil {
+					return "unconsolidated deposit spent without creating a new treasury output"
+				}
+				info.n_uncons += 1
+				info.uncons_value += u.value
+				break
 			}
 		}
 	}
 
-	// OP_DRIVECHAIN outputs for ACTIVE sidechains.
-	dc_out_count := 0
-	dc_vout := -1
-	dc_slot := -1
-	for out_idx in 0 ..< len(tx.outputs) {
-		n, ok := parse_op_drivechain(tx.outputs[out_idx].script_pubkey)
-		if !ok || !st.slots[n].active { continue } // inactive slot = plain NOP script
-		dc_out_count += 1
-		if dc_out_count == 1 {
-			dc_vout = out_idx
-			dc_slot = int(n)
-		}
-	}
-
-	if spent_slot < 0 {
-		if dc_out_count == 0 {
-			return "" // not drivechain-related
-		}
-		// Escrow output created without spending a CTIP: only valid as the
-		// FIRST deposit to a sidechain that has no escrow yet.
-		slot := &st.slots[dc_slot]
-		if _has_ctip(slot) {
-			if enforce { return "escrow output created without spending the sidechain's CTIP" }
-			return "" // track: ignore the stray output; the real CTIP is still the tracked one
-		}
-		if dc_out_count > 1 {
-			if enforce { return "deposit has more than one OP_DRIVECHAIN output" }
-			// track: describe — first one becomes the CTIP
-		}
-		slot.ctip_txid = txid
-		slot.ctip_vout = i32(dc_vout)
-		slot.ctip_amount = tx.outputs[dc_vout].value
-		return ""
-	}
-
-	// Tx spends the CTIP of spent_slot: must be M5 (deposit) or M6 (withdrawal).
-	slot := &st.slots[spent_slot]
-	t_old := slot.ctip_amount
-
-	if dc_out_count == 0 {
-		if enforce { return "CTIP spent without a replacement OP_DRIVECHAIN output" }
-		// track: escrow destroyed on-chain; reflect it
-		slot.ctip_txid = {}
-		slot.ctip_vout = 0
-		slot.ctip_amount = 0
-		return ""
-	}
-	if dc_slot != spent_slot {
-		if enforce { return "replacement escrow output is for a different sidechain" }
-	}
-	if dc_out_count > 1 {
-		if enforce { return "more than one OP_DRIVECHAIN output in escrow spend" }
-	}
-
-	t_new := tx.outputs[dc_vout].value
-	switch {
-	case t_new > t_old:
-		// M5 deposit. The enforcer additionally requires an OP_RETURN
-		// deposit-address output immediately after the treasury output.
-		if enforce {
-			addr_ok := dc_vout + 1 < len(tx.outputs) &&
-				len(tx.outputs[dc_vout + 1].script_pubkey) >= 1 &&
-				tx.outputs[dc_vout + 1].script_pubkey[0] == 0x6a
-			if !addr_ok { return "deposit missing OP_RETURN address output after the treasury output" }
-		}
-	case t_new < t_old:
-		// M6 withdrawal.
-		if enforce {
-			if len(tx.inputs) != 1 { return "withdrawal must have exactly one input (the CTIP)" }
-			if dc_vout != 0 { return "withdrawal's new CTIP must be output 0" }
-		}
-		m6id, _, m6_ok := compute_m6id(tx, t_old)
-		bundle_idx := -1
-		if m6_ok {
-			for b, i in st.bundles {
-				if int(b.sidechain) == spent_slot && b.approved && b.hash == m6id {
-					bundle_idx = i
-					break
-				}
+	if len(infos) > 0 {
+		// Ascending slot order (the reference iterates a hash map; every
+		// outcome below is order-independent).
+		for i in 1 ..< len(infos) {
+			for j := i; j > 0 && infos[j].sidechain < infos[j - 1].sidechain; j -= 1 {
+				infos[j], infos[j - 1] = infos[j - 1], infos[j]
 			}
 		}
-		if bundle_idx >= 0 {
-			ordered_remove(&st.bundles, bundle_idx)
-		} else if enforce {
-			return "withdrawal does not match an approved bundle hash"
-		}
-	case:
-		if enforce { return "escrow spend does not change the treasury amount" }
-	}
+		saw_m5, saw_m6: bool
+		for &info in infos {
+			s := &st.slots[info.sidechain]
+			had_treasury := s.has_ctip
+			value_in := info.uncons_value
+			if info.has_treasury { value_in += info.treasury.value }
 
-	slot.ctip_txid = txid
-	slot.ctip_vout = i32(dc_vout)
-	slot.ctip_amount = t_new
+			switch {
+			case info.output.value == value_in && info.n_uncons == 0:
+				// Same value is only meaningful as a consolidation of deposits.
+				return "treasury output does not change the treasury value"
+
+			case info.output.value < value_in:
+				// M6: pays out a withdrawal bundle.
+				if !info.has_treasury {
+					return "M6 does not spend the sidechain's treasury UTXO"
+				}
+				// Every input must be treasury value of this sidechain.
+				for input in tx.inputs {
+					prev := input.previous_output
+					ok := prev.index == info.treasury.vout && prev.hash == info.treasury.txid
+					if !ok {
+						for u in unconsolidated {
+							if u.sidechain == info.sidechain && prev.index == u.vout && prev.hash == u.txid { ok = true; break }
+						}
+					}
+					if !ok { return "M6 has an input that is not treasury value" }
+				}
+				if info.output.vout != 0 {
+					return "M6 treasury output is not output 0"
+				}
+				m6id, n, why := compute_m6id(op, tx, value_in)
+				if why != "" { return why }
+				assert(n == info.sidechain)
+				idx := _find_bundle(st, info.sidechain, m6id)
+				if idx < 0 {
+					return "M6 does not match a pending withdrawal bundle"
+				}
+				if require_payable && st.bundles[idx].vote_count <= params.bundle_threshold {
+					return "M6 pays out a bundle without enough ACKs"
+				}
+				if saw_m5 { return "transaction is both a deposit and a withdrawal" }
+				if saw_m6 { return "M6 has more than one treasury output" }
+				saw_m6 = true
+				ordered_remove(&st.bundles, idx)
+				_set_treasury(s, info.output)
+
+			case:
+				// M5: a deposit, or (same value) a consolidation of deposits.
+				if info.output.value > value_in {
+					// The deposit address follows the treasury output.
+					next := int(info.output.vout) + 1
+					if next >= len(tx.outputs) || !_is_deposit_address(tx.outputs[next].script_pubkey) {
+						return "deposit has no address output after the treasury output"
+					}
+				}
+				if saw_m6 { return "transaction is both a deposit and a withdrawal" }
+				saw_m5 = true
+				if info.has_treasury || !had_treasury {
+					_set_treasury(s, info.output)
+				}
+			}
+
+			// The deposits this tx folded in are consolidated…
+			if info.n_uncons > 0 {
+				for i := len(unconsolidated) - 1; i >= 0; i -= 1 {
+					u := unconsolidated[i]
+					if u.sidechain != info.sidechain { continue }
+					for input in tx.inputs {
+						if input.previous_output.index == u.vout && input.previous_output.hash == u.txid {
+							ordered_remove(unconsolidated, i)
+							break
+						}
+					}
+				}
+			}
+			// …and a treasury output that did not spend the existing treasury
+			// is a deposit still to be consolidated.
+			if !info.has_treasury && had_treasury {
+				append(unconsolidated, info.output)
+			}
+		}
+	}
 	return ""
 }
 
-// Collect OP_RETURN payloads from a coinbase tx (candidates for M1-M4 /
-// BMM Accept parsing).
-collect_coinbase_payloads :: proc(coinbase: ^wire.Tx, allocator := context.temp_allocator) -> [][]byte {
-	out := make([dynamic][]byte, 0, 4, allocator)
-	for o in coinbase.outputs {
-		if p := op_return_payload(o.script_pubkey); p != nil {
-			append(&out, p)
-		}
+_find_info :: proc(infos: ^[dynamic]_Tx_Ctips, sidechain: u8) -> ^_Tx_Ctips {
+	for &info in infos {
+		if info.sidechain == sidechain { return &info }
 	}
-	return out[:]
+	return nil
 }
 
-// BIP301 block rules (enforce mode): every BMM request must match a
-// coinbase BMM accept for the same sidechain and h*, at most one request
-// per sidechain per block, and prevMainBlock must be the actual previous
-// block hash. Returns a violation description or "".
-check_bmm :: proc(coinbase_payloads: [][]byte, txs: []wire.Tx, prev_hash: [32]byte) -> string {
-	accepts := make(map[u8][32]byte, 4, context.temp_allocator)
-	for p in coinbase_payloads {
-		if a, ok := parse_bmm_accept(p); ok {
-			accepts[a.sidechain] = a.h_star
-		}
-	}
-	seen := make(map[u8]bool, 4, context.temp_allocator)
-	for tx_idx in 1 ..< len(txs) {
-		for o in txs[tx_idx].outputs {
-			p := op_return_payload(o.script_pubkey)
-			if p == nil { continue }
-			req, ok := parse_bmm_request(p)
-			if !ok { continue }
-			if req.prev_main_block != prev_hash {
-				return "BMM request prevMainBlock does not match the previous block hash"
-			}
-			if seen[req.sidechain] {
-				return "more than one BMM request for the same sidechain"
-			}
-			seen[req.sidechain] = true
-			h, has := accepts[req.sidechain]
-			if !has || h != req.h_star {
-				return "BMM request without matching coinbase BMM accept"
-			}
-		}
-	}
-	return ""
+_set_treasury :: proc(s: ^Sidechain, c: Ctip) {
+	s.has_ctip = true
+	s.ctip_txid = c.txid
+	s.ctip_vout = c.vout
+	s.ctip_amount = c.value
+	s.treasury_count += 1
 }
 
-// Apply one full connected block: coinbase messages (M1-M4), BIP301 BMM
-// rules, then M5/M6 escrow txs in block order. Mutates state as it goes —
-// on a non-"" return (enforce mode only) the caller must restore the
-// pre-block snapshot it took for the undo record.
-apply_full_block :: proc(st: ^State, txs: []wire.Tx, txids: [][32]byte, prev_hash: [32]byte, height: int, enforce: bool) -> string {
+// Connect one full block: coinbase messages, then every other transaction's
+// M5/M6 and M8 in block order, then the end-of-block checks. Returns "" or
+// the reason the enforcer rejects the block. The state is modified as it
+// goes — on a violation the caller must restore its pre-block snapshot.
+apply_full_block :: proc(st: ^State, params: ^Params, txs: []wire.Tx, txids: [][32]byte, prev_hash: [32]byte, height: int) -> string {
+	// Everything below the activation height is plain history.
+	if height < params.activation_height {
+		return ""
+	}
 	if len(txs) == 0 {
-		return ""
-	}
-	payloads := collect_coinbase_payloads(&txs[0])
-
-	if enforce {
-		if v := check_bmm(payloads, txs, prev_hash); v != "" {
-			return v
-		}
+		return "block has no coinbase"
 	}
 
-	apply_block(st, payloads, height)
+	scripts := make([][]byte, len(txs[0].outputs), context.temp_allocator)
+	for out, i in txs[0].outputs {
+		scripts[i] = out.script_pubkey
+	}
+	accepts := new(Bmm_Accepts, context.temp_allocator)
+	if v := apply_coinbase(st, params, scripts, height, accepts); v != "" {
+		return v
+	}
 
+	unconsolidated := make([dynamic]Ctip, 0, 4, context.temp_allocator)
+	bmm_slots: [256]bool
 	for tx_idx in 1 ..< len(txs) {
-		if v := process_tx(st, &txs[tx_idx], txids[tx_idx], enforce); v != "" {
+		tx := &txs[tx_idx]
+		if v := process_tx(st, params, tx, txids[tx_idx], &unconsolidated); v != "" {
 			return v
 		}
+		// BIP301 M8: the request must be for a commitment this block's
+		// coinbase accepted, must name this block's parent, and there may be
+		// only one per sidechain per block.
+		if len(tx.outputs) == 0 { continue }
+		req, is_m8 := parse_m8_script(tx.outputs[0].script_pubkey)
+		if !is_m8 { continue }
+		if !accepts.has[req.sidechain] || accepts.h_star[req.sidechain] != req.h_star {
+			return "BMM request without a matching coinbase BMM accept"
+		}
+		if req.prev_main_block != prev_hash {
+			return "BMM request does not name the previous block"
+		}
+		if bmm_slots[req.sidechain] {
+			return "more than one BMM request for the same sidechain"
+		}
+		bmm_slots[req.sidechain] = true
+	}
+
+	if len(unconsolidated) > 0 {
+		return "block leaves a deposit unconsolidated into its sidechain's treasury"
 	}
 	return ""
 }

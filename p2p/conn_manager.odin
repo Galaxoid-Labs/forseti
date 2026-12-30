@@ -201,7 +201,7 @@ conn_manager_init :: proc(cm: ^Conn_Manager, cs: ^chain.Chain_State, params: ^co
 		cm.default_port = DEFAULT_PORT_MAINNET
 		// Signets other than Bitcoin's default one have a derived magic.
 		if params.signet_challenge_len > 0 {
-			cm.default_port = params.ecash_rules ? DEFAULT_PORT_ECASH_SIGNET : DEFAULT_PORT_SIGNET
+			cm.default_port = DEFAULT_PORT_SIGNET
 		}
 	}
 

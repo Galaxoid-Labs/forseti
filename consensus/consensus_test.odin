@@ -1005,23 +1005,21 @@ test_ecash_tx_rules :: proc(t: ^testing.T) {
 	testing.expect(t, !is_ecash_repurpose_tx(&ECASH_PARAMS, other), "unlisted txid")
 }
 
-// Signet magic derivation: reproduces Bitcoin signet's well-known magic, and
-// the eCash-tagged value for the same challenge (computed independently:
-// sha256d("\x05ecash" || compactsize || challenge)[:4] = b3 9e 00 26).
+// Signet magic derivation (BIP325): reproduces Bitcoin signet's well-known
+// magic and the public eCash Signet's published one.
 @(test)
 test_ecash_signet_identity :: proc(t: ^testing.T) {
 	btc := &SIGNET_PARAMS
 	ch := btc.signet_challenge[:btc.signet_challenge_len]
-	testing.expect_value(t, signet_magic(ch, false), u32(0x40CF030A))
-	testing.expect_value(t, signet_magic(ch, false), btc.network_magic)
-	testing.expect_value(t, signet_magic(ch, true), u32(0x26009EB3))
+	testing.expect_value(t, signet_magic(ch), u32(0x40CF030A))
+	testing.expect_value(t, signet_magic(ch), btc.network_magic)
 
 	// The public eCash Signet: published magic 85 56 20 c3 from the published
 	// challenge, by the plain BIP325 derivation; Bitcoin rules, no eCash flag.
 	live := ecash_signet_params()
 	live_ch := ECASH_SIGNET_CHALLENGE
 	testing.expect_value(t, live.network_magic, ECASH_SIGNET_MAGIC)
-	testing.expect_value(t, signet_magic(live_ch[:], false), ECASH_SIGNET_MAGIC)
+	testing.expect_value(t, signet_magic(live_ch[:]), ECASH_SIGNET_MAGIC)
 	testing.expect_value(t, live.signet_challenge_len, 22)
 	testing.expect(t, live.genesis_hash == btc.genesis_hash, "signet genesis")
 	testing.expect(t, !live.ecash_rules, "no eCash mainnet rules on the public signet")
@@ -1032,25 +1030,14 @@ test_ecash_signet_identity :: proc(t: ^testing.T) {
 	main_net := &ECASH_PARAMS
 	testing.expect(t, is_tx_final(&replay, 990_000, 1_800_000_000, main_net.ecash_rules), "but it is on eCash mainnet")
 
-	p := ecash_ref_signet_params()
-	testing.expect_value(t, p.network_magic, u32(0x26009EB3))
-	testing.expect(t, p.genesis_hash == btc.genesis_hash, "same genesis as Bitcoin signet")
-	testing.expect(t, p.ecash_rules, "height-independent eCash rules apply")
-	testing.expect(t, p.ecash_height == 0 && p.ecash_asert_height == 0 && p.ecash_maturity_height == 0, "no mainnet fork heights")
-	testing.expect_value(t, p.assumevalid_height, 0)
-	testing.expect_value(t, coinbase_maturity(&p, 5_000_000), 100)
-	testing.expect_value(t, retarget_interval_at(&p, 5_000_000), 2016)
-	testing.expect(t, .Ecash in get_script_flags(1, &p), "eCash script flag")
-
-	// Custom challenge (OP_TRUE): new magic on both flavours, assumevalid cleared.
+	// Custom challenge (OP_TRUE): a new magic, assumevalid cleared.
 	custom := []byte{0x51}
+	p := SIGNET_PARAMS
 	testing.expect(t, set_signet_challenge(&p, custom), "custom challenge accepted")
 	testing.expect_value(t, p.signet_challenge_len, 1)
-	testing.expect_value(t, p.network_magic, signet_magic(custom, true))
-	q := SIGNET_PARAMS
-	testing.expect(t, set_signet_challenge(&q, custom), "custom Bitcoin signet")
-	testing.expect(t, q.network_magic != p.network_magic && q.network_magic != SIGNET_PARAMS.network_magic, "three distinct networks")
-	testing.expect_value(t, q.assumevalid_height, 0)
+	testing.expect_value(t, p.network_magic, signet_magic(custom))
+	testing.expect(t, p.network_magic != SIGNET_PARAMS.network_magic && p.network_magic != ECASH_SIGNET_MAGIC, "its own network")
+	testing.expect_value(t, p.assumevalid_height, 0)
 	// Not a signet → refused; oversized → refused.
 	m := MAINNET_PARAMS
 	testing.expect(t, !set_signet_challenge(&m, custom), "mainnet has no challenge")
@@ -1123,13 +1110,13 @@ test_signet_block_without_solution :: proc(t: ^testing.T) {
 	}
 	block := wire.Block{header = {version = 0x20000000, timestamp = 1_700_000_000}, txs = []wire.Tx{cb}}
 
-	trivial := ecash_ref_signet_params()
+	trivial := SIGNET_PARAMS
 	testing.expect(t, set_signet_challenge(&trivial, []byte{0x51}), "OP_TRUE challenge")
 	testing.expect(t, signet_is_trivial(&trivial), "trivial")
 	testing.expect_value(t, check_signet_block(&block, &trivial), Consensus_Error.None)
 
 	// The default challenge (a 1-of-2 multisig) is not satisfied by nothing.
-	signed := ecash_ref_signet_params()
+	signed := SIGNET_PARAMS
 	testing.expect(t, !signet_is_trivial(&signed), "default challenge needs signatures")
 	testing.expect_value(t, check_signet_block(&block, &signed), Consensus_Error.Bad_Signet_Signature)
 

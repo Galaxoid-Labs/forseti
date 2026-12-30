@@ -152,7 +152,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir), `ecash-signet` (the public eCash Signet — a custom Bitcoin signet, P2P 38333, RPC 38332) or `ecash-refsignet` (private networks of eCash mainnet rules) — see `docs/plans/ecash-network.md` | `regtest` |
+| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir), or `ecash-signet` (the public eCash Signet — a custom Bitcoin signet, P2P 38333, RPC 38332; pair with `--drivechain`) — see `docs/plans/ecash-network.md` | `regtest` |
 | `--signetchallenge=<hex>` | Custom signet challenge script for the signet networks. No seeds: `--connect` the nodes. `51` (OP_TRUE) needs no block signatures and enables the `generate*` RPCs | network default |
 | `--wizard` | Interactive first-run setup: write a `forseti.conf`, then exit (see above) | — |
 | `--daemon` | Run in the background: fork, detach from the terminal, log to `<datadir>/debug.log`. Prints the PID and exits. Mutually exclusive with `--gui`/`--tui` | foreground |
@@ -184,7 +184,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 | `--peerbloomfilters=<0\|1>` | Enable BIP 37 bloom filters + BIP 35 mempool message | `0` |
 | `--zmqpub<topic>=<tcp://ip:port>` | ZMQ notifications: `hashblock`, `hashtx`, `rawblock`, `rawtx`, `sequence` | off |
 | `--repairutxo` | Maintenance: sweep stale UTXO entries from local block data, report, exit | — |
-| `--drivechain=<mode>` | BIP 300/301: `off`, `track` (maintain sidechain/withdrawal DBs, reject nothing), or `enforce` (reject violating blocks — see warning in [bips.md](bips.md)) | `off` |
+| `--drivechain=<mode>` | BIP 300/301 as the CUSF enforcer defines it: `off`, `track` (follow sidechains, withdrawal bundles and treasuries; reject nothing), or `enforce` (reject violating blocks — see warning in [bips.md](bips.md)). Active on eCash mainnet from block 973,728 and on every test network from genesis; never on Bitcoin mainnet. Can be turned on for an existing unpruned datadir (state is rebuilt from the block files) | `off` |
 | `--debug` | Enable debug logging | `false` |
 
 **Mempool (matching Bitcoin Core):**

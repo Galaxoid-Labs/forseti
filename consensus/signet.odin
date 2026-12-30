@@ -267,25 +267,14 @@ check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consens
 // --- Signet network identity ---
 
 // A signet's message-start bytes: the first four bytes of
-// sha256d(serialized challenge script) (BIP325). eCash tags the hash with the
-// string "ecash" first, so an eCash signet can never share a peer network with
-// the Bitcoin signet that uses the same challenge
-// (ecash-com/bitcoin kernel/chainparams.cpp SigNetParams).
-signet_magic :: proc(challenge: []byte, ecash: bool) -> u32 {
-	buf := make([dynamic]byte, 0, len(challenge) + 16, context.temp_allocator)
-	put_compact :: proc(buf: ^[dynamic]byte, n: int) {
-		if n < 0xfd {
-			append(buf, byte(n))
-		} else {
-			append(buf, 0xfd, byte(n), byte(n >> 8))
-		}
+// sha256d(serialized challenge script) (BIP325).
+signet_magic :: proc(challenge: []byte) -> u32 {
+	buf := make([dynamic]byte, 0, len(challenge) + 4, context.temp_allocator)
+	if len(challenge) < 0xfd {
+		append(&buf, byte(len(challenge)))
+	} else {
+		append(&buf, 0xfd, byte(len(challenge)), byte(len(challenge) >> 8))
 	}
-	if ecash {
-		tag := "ecash"
-		put_compact(&buf, len(tag))
-		append(&buf, tag)
-	}
-	put_compact(&buf, len(challenge))
 	append(&buf, ..challenge)
 	h := crypto.sha256d(buf[:])
 	return u32(h[0]) | u32(h[1]) << 8 | u32(h[2]) << 16 | u32(h[3]) << 24
@@ -314,25 +303,6 @@ ecash_signet_params :: proc() -> Chain_Params {
 	return p
 }
 
-// What the eCash reference client (ecash-com/bitcoin master) runs with
-// -signet: Bitcoin signet's genesis and default challenge, eCash mainnet's
-// height-independent rules (replay-protection locktime 499,999,998,
-// OP_DRIVECHAIN 0xb7, repurpose set), an "ecash"-tagged magic and port 38533.
-// No public network uses this; it exists for private test networks of the
-// mainnet rules (combine with --signetchallenge). None of mainnet's
-// height-based fork rules apply (EcashHeight is 0 off mainnet).
-ecash_ref_signet_params :: proc() -> Chain_Params {
-	p := SIGNET_PARAMS
-	p.name = "ecash-refsignet"
-	p.ecash_rules = true
-	p.assumevalid_height = 0
-	p.assumed_chain_tx = 0
-	p.assumed_chain_tx_time = 0
-	p.assumed_tx_rate = 0
-	p.network_magic = signet_magic(p.signet_challenge[:p.signet_challenge_len], true)
-	return p
-}
-
 // A signet whose challenge is the single opcode OP_TRUE needs no block
 // signature: anyone may mine it. Used for private test networks.
 signet_is_trivial :: proc(p: ^Chain_Params) -> bool {
@@ -349,7 +319,7 @@ set_signet_challenge :: proc(p: ^Chain_Params, challenge: []byte) -> bool {
 	p.signet_challenge = {}
 	copy(p.signet_challenge[:], challenge)
 	p.signet_challenge_len = len(challenge)
-	p.network_magic = signet_magic(challenge, p.ecash_rules)
+	p.network_magic = signet_magic(challenge)
 	p.assumevalid_height = 0
 	p.assumed_chain_tx = 0
 	p.assumed_chain_tx_time = 0

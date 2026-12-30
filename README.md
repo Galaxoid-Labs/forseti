@@ -36,8 +36,10 @@ testnet3. 378 tests across 13 packages.
 - **Pruning** (`--prune`), background UTXO flushes, sync ETA
 - **Tor-ready** — `--proxy` routes all outbound P2P through SOCKS5 with
   proxy-side name resolution (no DNS leaks); `.onion` peers via `--connect`
-- **Drivechain (BIP300/301)** — opt-in `--drivechain=track|enforce`: sidechain
-  proposal/withdrawal tracking, escrow (CTIP) validation, blind merged mining.
+- **Drivechain (BIP300/301)** — opt-in `--drivechain=track|enforce`, a port of
+  the CUSF enforcer's rules: sidechain proposals, withdrawal bundles, treasury
+  (CTIP) validation, blind merged mining. Matches the public enforcer on the
+  eCash Signet.
 - **eCash (ECX)** — `--network=ecash` follows the eCash hard fork of Bitcoin
   (its own peer network, fork difficulty reset, ASERT, and the rest of that
   chain's rules). Header chain verified live; full block validation past the

@@ -1,178 +1,218 @@
-// BIP300/301 message codecs. All five coinbase messages are OP_RETURN
-// outputs whose payload begins with a fixed 4-byte tag; the BMM request
-// (BIP301 M8) rides in regular transactions.
+// BIP300/301 message codecs — a port of the CUSF enforcer's `lib/messages.rs`
+// (LayerTwo-Labs/bip300301_enforcer, commit b743632aed, 2026-12-22), which is
+// the living definition of these formats: the networks that run drivechains
+// are enforced by it, so where it and the BIP text differ, it wins.
 //
-// M1 spec looseness: title/description are raw undelimited bytes. The head
-// (nSidechain + nVersion) and tail (hashID1 + hashID2) are fixed-size, so we
-// parse from both ends and split the middle text blob at the first NUL
-// (title\0description); no NUL = all title.
+// Coinbase messages (M1-M4, M7) are outputs whose script is EXACTLY
+// `OP_RETURN <one push>`; the push starts with a 4-byte tag. Anything that
+// does not parse is an ordinary script, never an error.
 package drivechain
 
 import btccrypto "../crypto"
 
-TAG_M1_PROPOSE   :: [4]byte{0xd5, 0xe0, 0xc4, 0xaf}
-TAG_M2_ACK       :: [4]byte{0xd6, 0xe1, 0xc5, 0xbf}
-TAG_M3_BUNDLE    :: [4]byte{0xd4, 0x5a, 0xa9, 0x43}
-TAG_M4_ACK_VOTES :: [4]byte{0xd7, 0x7d, 0x17, 0x76}
-TAG_BMM_ACCEPT   :: [4]byte{0xd1, 0x61, 0x73, 0x68} // BIP301 h* commitment
+TAG_M1_PROPOSE_SIDECHAIN :: [4]byte{0xd5, 0xe0, 0xc4, 0xaf}
+TAG_M2_ACK_SIDECHAIN     :: [4]byte{0xd6, 0xe1, 0xc5, 0xdf}
+TAG_M3_PROPOSE_BUNDLE    :: [4]byte{0xd4, 0x5a, 0xa9, 0x43}
+TAG_M4_ACK_BUNDLES       :: [4]byte{0xd7, 0x7d, 0x17, 0x76}
+TAG_M7_BMM_ACCEPT        :: [4]byte{0xd1, 0x61, 0x73, 0x68}
+TAG_M8_BMM_REQUEST       :: [3]byte{0x00, 0xbf, 0x00}
 
-M4_VOTE_ABSTAIN :: 0xff
-M4_VOTE_ALARM   :: 0xfe
+// M4 encodings (the byte after the tag).
+M4_REPEAT_PREVIOUS :: 0x00
+M4_ONE_BYTE        :: 0x01
+M4_TWO_BYTES       :: 0x02
+M4_LEADING_BY_50   :: 0x03
 
-M1_Propose :: struct {
+// Votes are carried as u16 whatever the encoding; the one-byte sentinels
+// 0xFF / 0xFE are widened to these.
+M4_ABSTAIN :: u16(0xffff)
+M4_ALARM   :: u16(0xfffe)
+
+// TwoBytes is only allowed when some element does not fit OneByte.
+M4_MAX_ONE_BYTE_VALUE :: u16(253)
+
+Coinbase_Msg_Kind :: enum u8 {
+	M1_Propose_Sidechain,
+	M2_Ack_Sidechain,
+	M3_Propose_Bundle,
+	M4_Ack_Bundles,
+	M7_Bmm_Accept,
+}
+
+Coinbase_Msg :: struct {
+	kind:        Coinbase_Msg_Kind,
 	sidechain:   u8,
-	version:     i32,
-	title:       string, // views into the parsed payload
-	description: string,
-	hash_id_1:   [32]byte,
-	hash_id_2:   [20]byte,
-	raw:         []byte, // full payload after the tag (for the M2 commitment hash)
+	description: []byte,   // M1: everything after the slot byte (a view into the script)
+	hash:        [32]byte, // M2: sha256d(description) · M3: m6id · M7: sidechain block hash
+	m4_encoding: u8,
+	m4_votes:    []u16,    // M4 OneByte/TwoBytes, one per active sidechain
 }
 
-M2_Ack :: struct {
-	proposal_hash: [32]byte, // sha256d of the M1 serialization
-}
-
-M3_Bundle :: struct {
-	bundle_hash: [32]byte,
-	sidechain:   u8,
-}
-
-M4_Votes :: struct {
-	version: u8,
-	votes:   []u16, // one per active sidechain; ABSTAIN/ALARM appear as 0xff/0xfe (widened)
-}
-
-BMM_Accept :: struct {
-	sidechain: u8,
-	h_star:    [32]byte,
-}
-
-// Extract the OP_RETURN payload: 0x6a followed by pushdata opcodes.
-// Returns nil if the script is not a parseable OP_RETURN data script.
-op_return_payload :: proc(spk: []byte) -> []byte {
+// The data of a script that is exactly `OP_RETURN <push>`: one push opcode
+// (OP_0, a direct push, or OP_PUSHDATA1/2/4 — minimal encoding not required),
+// its data, and nothing after it.
+op_return_single_push :: proc(spk: []byte) -> (data: []byte, ok: bool) {
 	if len(spk) < 2 || spk[0] != 0x6a {
-		return nil
+		return nil, false
 	}
-	i := 1
-	op := spk[i]
+	op := spk[1]
+	pos := 2
+	n := 0
 	switch {
-	case op <= 75:
-		i += 1
-	case op == 0x4c: // OP_PUSHDATA1
-		if len(spk) < 3 { return nil }
-		i += 2
-	case op == 0x4d: // OP_PUSHDATA2
-		if len(spk) < 4 { return nil }
-		i += 3
+	case op <= 0x4b:
+		n = int(op)
+	case op == 0x4c:
+		if len(spk) - pos < 1 { return nil, false }
+		n = int(spk[pos])
+		pos += 1
+	case op == 0x4d:
+		if len(spk) - pos < 2 { return nil, false }
+		n = int(spk[pos]) | int(spk[pos + 1]) << 8
+		pos += 2
+	case op == 0x4e:
+		if len(spk) - pos < 4 { return nil, false }
+		n = int(spk[pos]) | int(spk[pos + 1]) << 8 | int(spk[pos + 2]) << 16 | int(spk[pos + 3]) << 24
+		pos += 4
 	case:
-		return nil
+		return nil, false // not a push
 	}
-	return spk[i:]
+	if n != len(spk) - pos {
+		return nil, false // truncated push, or instructions after it
+	}
+	return spk[pos:], true
 }
 
-_has_tag :: proc(payload: []byte, tag: [4]byte) -> bool {
-	return len(payload) >= 4 &&
-		payload[0] == tag[0] && payload[1] == tag[1] &&
-		payload[2] == tag[2] && payload[3] == tag[3]
+_has_tag :: proc(data: []byte, tag: [4]byte) -> bool {
+	return len(data) >= 4 &&
+		data[0] == tag[0] && data[1] == tag[1] &&
+		data[2] == tag[2] && data[3] == tag[3]
 }
 
-parse_m1 :: proc(payload: []byte) -> (m: M1_Propose, ok: bool) {
-	if !_has_tag(payload, TAG_M1_PROPOSE) {
+// Parse one coinbase output script. ok=false means "not a BIP300/301
+// message" — including a tagged script of the wrong shape, which the spec
+// says MUST be treated as an ordinary script.
+parse_coinbase_msg :: proc(spk: []byte, allocator := context.temp_allocator) -> (msg: Coinbase_Msg, ok: bool) {
+	data := op_return_single_push(spk) or_return
+	if len(data) < 4 {
 		return {}, false
 	}
-	body := payload[4:]
-	// fixed head 1+4, fixed tail 32+20
-	if len(body) < 5 + 52 {
-		return {}, false
-	}
-	m.raw = body
-	m.sidechain = body[0]
-	m.version = i32(body[1]) | i32(body[2]) << 8 | i32(body[3]) << 16 | i32(body[4]) << 24
-	tail := body[len(body) - 52:]
-	copy(m.hash_id_1[:], tail[:32])
-	copy(m.hash_id_2[:], tail[32:])
-	text := body[5:len(body) - 52]
-	split := -1
-	for b, i in text {
-		if b == 0 {
-			split = i
-			break
-		}
-	}
-	if split >= 0 {
-		m.title = string(text[:split])
-		m.description = string(text[split + 1:])
-	} else {
-		m.title = string(text)
-	}
-	return m, true
-}
-
-// The hash M2 commits to: sha256d over the M1 body (everything after the tag).
-m1_commitment_hash :: proc(m: ^M1_Propose) -> [32]byte {
-	return btccrypto.sha256d(m.raw)
-}
-
-parse_m2 :: proc(payload: []byte) -> (m: M2_Ack, ok: bool) {
-	if !_has_tag(payload, TAG_M2_ACK) || len(payload) != 4 + 32 {
-		return {}, false
-	}
-	copy(m.proposal_hash[:], payload[4:])
-	return m, true
-}
-
-parse_m3 :: proc(payload: []byte) -> (m: M3_Bundle, ok: bool) {
-	if !_has_tag(payload, TAG_M3_BUNDLE) || len(payload) != 4 + 33 {
-		return {}, false
-	}
-	copy(m.bundle_hash[:], payload[4:36])
-	m.sidechain = payload[36]
-	return m, true
-}
-
-// n_sidechains = number of ACTIVE sidechain slots (determines vector width).
-parse_m4 :: proc(payload: []byte, n_sidechains: int, allocator := context.temp_allocator) -> (m: M4_Votes, ok: bool) {
-	if !_has_tag(payload, TAG_M4_ACK_VOTES) || len(payload) < 5 {
-		return {}, false
-	}
-	m.version = payload[4]
-	vec := payload[5:]
-	switch m.version {
-	case 0x00, 0x03:
-		// 0x00 repeats the previous block's M4; 0x03 upvotes leaders-by-50.
-		// Both carry no vector; semantic handling is the state machine's job.
-		if len(vec) != 0 {
+	body := data[4:]
+	switch {
+	case _has_tag(data, TAG_M1_PROPOSE_SIDECHAIN):
+		// <slot> <description…>; the description may be empty.
+		if len(body) < 1 { return {}, false }
+		msg.kind = .M1_Propose_Sidechain
+		msg.sidechain = body[0]
+		msg.description = body[1:]
+		return msg, true
+	case _has_tag(data, TAG_M2_ACK_SIDECHAIN):
+		if len(body) != 33 { return {}, false }
+		msg.kind = .M2_Ack_Sidechain
+		msg.sidechain = body[0]
+		copy(msg.hash[:], body[1:])
+		return msg, true
+	case _has_tag(data, TAG_M3_PROPOSE_BUNDLE):
+		if len(body) != 33 { return {}, false }
+		msg.kind = .M3_Propose_Bundle
+		msg.sidechain = body[0]
+		copy(msg.hash[:], body[1:])
+		return msg, true
+	case _has_tag(data, TAG_M4_ACK_BUNDLES):
+		if len(body) < 1 { return {}, false }
+		msg.kind = .M4_Ack_Bundles
+		msg.m4_encoding = body[0]
+		vec := body[1:]
+		switch msg.m4_encoding {
+		case M4_REPEAT_PREVIOUS, M4_LEADING_BY_50:
+			if len(vec) != 0 { return {}, false }
+		case M4_ONE_BYTE:
+			msg.m4_votes = make([]u16, len(vec), allocator)
+			for b, i in vec {
+				switch b {
+				case 0xff: msg.m4_votes[i] = M4_ABSTAIN
+				case 0xfe: msg.m4_votes[i] = M4_ALARM
+				case:      msg.m4_votes[i] = u16(b)
+				}
+			}
+		case M4_TWO_BYTES:
+			if len(vec) % 2 != 0 { return {}, false }
+			msg.m4_votes = make([]u16, len(vec) / 2, allocator)
+			for i in 0 ..< len(vec) / 2 {
+				msg.m4_votes[i] = u16(vec[2 * i]) | u16(vec[2 * i + 1]) << 8
+			}
+		case:
 			return {}, false
 		}
-		return m, true
-	case 0x01:
-		if len(vec) != n_sidechains {
-			return {}, false
-		}
-		m.votes = make([]u16, n_sidechains, allocator)
-		for b, i in vec {
-			m.votes[i] = b == 0xff ? 0xff : b == 0xfe ? 0xfe : u16(b)
-		}
-		return m, true
-	case 0x02:
-		if len(vec) != n_sidechains * 2 {
-			return {}, false
-		}
-		m.votes = make([]u16, n_sidechains, allocator)
-		for i in 0 ..< n_sidechains {
-			m.votes[i] = u16(vec[i * 2]) | u16(vec[i * 2 + 1]) << 8
-		}
-		return m, true
+		return msg, true
+	case _has_tag(data, TAG_M7_BMM_ACCEPT):
+		if len(body) != 33 { return {}, false }
+		msg.kind = .M7_Bmm_Accept
+		msg.sidechain = body[0]
+		copy(msg.hash[:], body[1:])
+		return msg, true
 	}
 	return {}, false
 }
 
-parse_bmm_accept :: proc(payload: []byte) -> (m: BMM_Accept, ok: bool) {
-	if !_has_tag(payload, TAG_BMM_ACCEPT) || len(payload) != 4 + 33 {
+// What an M2 acks: sha256d of the M1 description (the bytes after the slot).
+description_hash :: proc(description: []byte) -> [32]byte {
+	return btccrypto.sha256d(description)
+}
+
+// BIP301 M8 (BMM request): a transaction whose FIRST output's script is
+// exactly `OP_RETURN PUSH68 00bf00 <slot> <sidechain block hash> <prev
+// mainchain block hash>`.
+M8_Bmm_Request :: struct {
+	sidechain:       u8,
+	h_star:          [32]byte,
+	prev_main_block: [32]byte,
+}
+
+parse_m8_script :: proc(spk: []byte) -> (m: M8_Bmm_Request, ok: bool) {
+	if len(spk) != 2 + 68 || spk[0] != 0x6a || spk[1] != 68 ||
+	   spk[2] != TAG_M8_BMM_REQUEST[0] || spk[3] != TAG_M8_BMM_REQUEST[1] || spk[4] != TAG_M8_BMM_REQUEST[2] {
 		return {}, false
 	}
-	m.sidechain = payload[4]
-	copy(m.h_star[:], payload[5:])
+	m.sidechain = spk[5]
+	copy(m.h_star[:], spk[6:38])
+	copy(m.prev_main_block[:], spk[38:70])
 	return m, true
+}
+
+// A treasury (escrow) output: exactly `OP_DRIVECHAIN PUSH1 <slot> OP_TRUE`
+// under the network's opcode (0xb4 = OP_NOP5 per BIP300, 0xb7 = OP_NOP8 on
+// eCash). The other opcode's script is NOT a treasury output.
+parse_op_drivechain :: proc(opcode: u8, spk: []byte) -> (sidechain: u8, ok: bool) {
+	if len(spk) != 4 || spk[0] != opcode || spk[1] != 0x01 || spk[3] != 0x51 {
+		return 0, false
+	}
+	return spk[2], true
+}
+
+// The human-readable fields inside an M1 description, version 0:
+// `00 <title length> <title> <description> <hashID1: 32> <hashID2: 20>`.
+// Consensus never looks inside the description — this is for display only.
+Declaration :: struct {
+	title:       string, // views into the description bytes
+	description: string,
+	hash_id_1:   [32]byte,
+	hash_id_2:   [20]byte,
+}
+
+parse_declaration :: proc(description: []byte) -> (d: Declaration, ok: bool) {
+	if len(description) < 2 || description[0] != 0 {
+		return {}, false
+	}
+	title_len := int(description[1])
+	rest := description[2:]
+	if len(rest) < title_len + 52 {
+		return {}, false
+	}
+	d.title = string(rest[:title_len])
+	rest = rest[title_len:]
+	d.description = string(rest[:len(rest) - 52])
+	tail := rest[len(rest) - 52:]
+	copy(d.hash_id_1[:], tail[:32])
+	copy(d.hash_id_2[:], tail[32:])
+	return d, true
 }

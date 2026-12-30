@@ -37,8 +37,8 @@
 | 158 | Compact Block Filters (Basic) | GCS construction, serialized filters + filter hashes + headers (official test vectors pass), filter DB with startup catch-up so the index can be enabled on an existing datadir |
 | 173 | Bech32 Addresses (v0) | Address encoding/decoding (P2WPKH, P2WSH) |
 | 174 | Partially Signed Bitcoin Transactions | `psbt/` + RPC: decodepsbt/createpsbt/converttopsbt/combinepsbt/joinpsbts/finalizepsbt/analyzepsbt/utxoupdatepsbt (non-wallet subset — no signing/funding) |
-| 300 | Hashrate Escrows (Drivechain) | `drivechain/` package: M1-M6 message codecs, D1/D2 databases, CTIP tracking, OP_DRIVECHAIN — opt-in via `--drivechain` |
-| 301 | Blind Merged Mining | `drivechain/` package: BMM accept/request parsing and matching — opt-in via `--drivechain` |
+| 300 | Hashrate Escrows (Drivechain) | `drivechain/` package: a port of the CUSF enforcer — M1-M6 messages, sidechain and bundle state, treasury (CTIP) tracking — opt-in via `--drivechain` |
+| 301 | Blind Merged Mining | `drivechain/` package: BMM accept (M7) / request (M8) matching — opt-in via `--drivechain` |
 | 324 | Version 2 P2P Encrypted Transport | P2P (ElligatorSwift ECDH, FSChaCha20Poly1305, v1 fallback) |
 | 325 | Signet | Chain params, signet challenge validation |
 | 339 | wtxid-based Transaction Relay | P2P (wtxid inv, wtxid→txid index, relay) |
@@ -77,36 +77,70 @@ BIPs that are merged and in use on the network but **not** (fully) supported her
 
 ## BIP300/301 (Drivechain) notes
 
-Neither BIP is activated on any public Bitcoin network, so support is strictly
-opt-in via `--drivechain=off|track|enforce` (default `off` — byte-for-byte the
-non-drivechain behavior):
+Support is opt-in via `--drivechain=off|track|enforce` (default `off` —
+byte-for-byte the non-drivechain behavior). The implementation is a port of
+the [CUSF enforcer](https://github.com/LayerTwo-Labs/bip300301_enforcer/)
+(commit `b743632aed`, 2026-12-22) — the software that actually defines these
+rules on the networks that run drivechains; where it and the BIP text differ,
+it wins.
 
-- **`track`** parses the six BIP300 messages (M1 sidechain proposal, M2 ack,
-  M3 withdrawal-bundle proposal, M4 ack votes, M5 deposit, M6 withdrawal) and
-  BIP301 BMM accepts/requests from connected blocks and maintains the
-  sidechain database (D1, 256 slots) and withdrawal database (D2) — without
-  rejecting anything. Zero-risk observation mode.
-- **`enforce`** additionally applies the consensus rules: OP_DRIVECHAIN escrow
-  (CTIP) tracking, M5/M6 validity (deposit must increase the treasury; a
-  withdrawal must match an approved bundle by its blinded hash), and BIP301
-  BMM request/accept matching. Violating blocks are rejected. **Warning:**
-  this is CUSF-style voluntary enforcement — while the rest of the network
-  does not enforce these rules, a violating block forks this node off.
+- **`track`** follows the chain's drivechain state — sidechain proposals and
+  activations (M1/M2), withdrawal bundles and their ACK counts (M3/M4),
+  treasury UTXOs through deposits and withdrawals (M5/M6) — and rejects
+  nothing. A block that breaks a rule is logged and its drivechain messages
+  are ignored.
+- **`enforce`** rejects every block the enforcer would reject: more than one
+  M1/M3/M4 (or two M2/M7 for one slot) in a coinbase, an M3 for an inactive
+  slot or an already-pending bundle, an M4 that does not carry one vote per
+  active sidechain or names a bundle that does not exist, a treasury spent
+  without a new treasury output, a withdrawal that is not a pending bundle
+  with enough ACKs, a deposit without its address output or left
+  unconsolidated at the end of the block, and a BMM request (M8) without a
+  matching coinbase accept (M7) for this block's parent. **Warning:** this is
+  CUSF-style voluntary enforcement — on a network whose miners do not follow
+  these rules, a violating block forks this node off.
 
-Where the BIP text is ambiguous, the implementation follows the
-[CUSF enforcer](https://github.com/LayerTwo-Labs/bip300301_enforcer/) (the
-living reference the BIP defers to) — notably the blinded M6 hash: the
-withdrawal tx with inputs cleared and output 0 replaced by a zero-value
-`OP_RETURN <8-byte big-endian fee>`.
+Per network, as the enforcer resolves them:
 
-D1/D2 persist in the chainstate LevelDB atomically with the UTXO flush tip;
-per-block undo snapshots (written only when a block changes the state) make
-reorgs exact. Read the state via the `listsidechains`, `getsidechaininfo`,
-and `listwithdrawalstatus` RPCs. State is tracked from the height the flag is
-first enabled; resync with the flag on for full-history tracking.
+| Network | Active from | Treasury opcode | Sidechain activation | Withdrawal bundle |
+|---|---|---|---|---|
+| Bitcoin mainnet | never (the flag has no effect) | — | — | — |
+| eCash mainnet (`--network=ecash`) | block 973,728 | `0xb7` (OP_NOP8) | more than 1,815 ACKs within 2,016 blocks | more than 6,048 ACKs within 12,096 blocks |
+| everything else, incl. `ecash-signet` | genesis | `0xb4` (OP_NOP5) | more than 5 ACKs within 10 blocks | more than 5 ACKs within 10 blocks |
 
-**eCash (ECX):** the eCash hard fork of Bitcoin is a separate network with its
-own consensus rules, supported with `--network=ecash` (not with
-`--drivechain`). Its `OP_DRIVECHAIN` is opcode `0xb7` with different semantics
-from the BIP300 escrow output this section describes, and its reference client
-has no M1–M6 rules. See `docs/plans/ecash-network.md`.
+Message formats (coinbase messages are outputs that are exactly
+`OP_RETURN <one push>`; a tagged script of the wrong shape is an ordinary
+script):
+
+| Message | Push data |
+|---|---|
+| M1 propose sidechain | `d5e0c4af` slot(1) description(rest) — proposal id = (slot, sha256d(description)) |
+| M2 ack sidechain | `d6e1c5df` slot(1) sha256d(description)(32) |
+| M3 propose bundle | `d45aa943` slot(1) m6id(32) |
+| M4 ack bundles | `d77d1776` encoding(1) … — `00` repeat previous, `01` one byte per active sidechain (`ff` abstain, `fe` alarm), `02` two bytes LE each (`ffff`/`fffe`), `03` leading by 50 |
+| M7 BMM accept | `d1617368` slot(1) sidechain block hash(32) |
+| M8 BMM request | output 0 of a transaction: `OP_RETURN PUSH68 00bf00` slot(1) hash(32) previous mainchain block(32) |
+| Treasury output | script exactly `<opcode> 01 <slot> 51`, for an active slot |
+
+The blinded withdrawal id (m6id) is the txid of the M6 with its inputs removed
+and output 0 replaced by a zero-value `OP_RETURN <8-byte big-endian fee>`.
+
+Verified on the public eCash Signet (5,413 blocks; 8 sidechain proposals, 48
+acks, 151 treasury outputs, ~31,000 BMM pairs): no block rejected in enforce
+mode, and every sidechain's description, vote count, proposal and activation
+height, treasury outpoint, value and sequence number equal the public
+enforcer's answers. That chain has no withdrawals yet, so M3/M4/M6 handling
+is covered by unit tests only.
+
+The state persists in the chainstate LevelDB atomically with the UTXO flush
+tip; per-block undo snapshots (written only when a block changes the state)
+make reorgs exact. When the flag is turned on for an existing datadir — or the
+stored state is from an older format — the state is rebuilt at startup by
+replaying the blocks on disk from the activation height (a pruned node cannot
+do that and starts empty, with an error in the log). Read the state via the
+`listsidechains`, `getsidechaininfo` and `listwithdrawalstatus` RPCs.
+
+**eCash (ECX):** on eCash mainnet the base chain itself makes a 4-byte script
+starting with `0xb7` anyone-can-spend (`--network=ecash` implements that);
+the rules that make such an output a sidechain treasury are this overlay.
+See `docs/plans/ecash-network.md`.

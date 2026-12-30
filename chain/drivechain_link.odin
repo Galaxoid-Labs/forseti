@@ -17,6 +17,7 @@ package chain
 // Mode Off short-circuits every hook — byte-for-byte today's behavior.
 
 import "core:log"
+import "../consensus"
 import "../drivechain"
 import "../storage"
 import "../wire"
@@ -47,25 +48,50 @@ dc_flush_blob :: proc(cs: ^Chain_State, allocator := context.allocator) -> []byt
 	return blob
 }
 
-// connect_block hook. Validates (enforce) and applies the block to D1/D2,
-// writing the pre-block snapshot as an undo record when the state changes.
-// Returns false only in enforce mode on a rule violation — the caller rolls
-// back the block's UTXO changes; DC state is already restored here.
+// The drivechain parameters of a network, as the CUSF enforcer resolves them
+// (NetworkParams::new): Bitcoin mainnet never activates; eCash mainnet
+// activates at its fork block with OP_NOP8 and its own withdrawal window;
+// every other network — including the public eCash Signet, whose nodes are
+// Bitcoin Core — is active from genesis with OP_NOP5 and short windows.
+dc_params_for :: proc(params: ^consensus.Chain_Params) -> drivechain.Params {
+	switch params.name {
+	case "mainnet":
+		return drivechain.PARAMS_BITCOIN_MAINNET
+	case "ecash":
+		p := drivechain.PARAMS_ECASH_MAINNET
+		p.activation_height = params.ecash_height
+		return p
+	}
+	return drivechain.PARAMS_SHORT
+}
+
+// connect_block hook. Applies the block to the drivechain state, writing the
+// pre-block snapshot as an undo record when the state changes.
+// A block the enforcer would reject: in enforce mode returns false (the
+// caller rolls back the block's UTXO changes); in track mode the block is
+// part of the chain regardless, so its drivechain effects are discarded and
+// the state stays at the pre-block snapshot. Either way the state is restored
+// here.
 _dc_connect :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_Entry, txids: []Hash256) -> bool {
+	if entry.height < cs.dc_params.activation_height {
+		return true
+	}
 	pre := drivechain.serialize_state(&cs.dc_state, context.temp_allocator)
 
-	violation := drivechain.apply_full_block(
-		&cs.dc_state, block.txs, txids, entry.prev_hash, entry.height,
-		cs.dc_mode == .Enforce)
+	violation := drivechain.apply_full_block(&cs.dc_state, &cs.dc_params, block.txs, txids, entry.prev_hash, entry.height)
 	if violation != "" {
-		log.errorf("Drivechain violation at height %d: %s", entry.height, violation)
 		_dc_restore_snapshot(cs, pre)
-		return false
+		if cs.dc_mode == .Enforce {
+			log.errorf("Drivechain violation at height %d: %s", entry.height, violation)
+			return false
+		}
+		log.warnf("Drivechain: block %d breaks a BIP300/301 rule (%s) — its drivechain messages are ignored (track mode)", entry.height, violation)
+		return true
 	}
 
 	post := drivechain.serialize_state(&cs.dc_state, context.temp_allocator)
 	if string(post) == string(pre) {
-		return true // block did not touch D1/D2 — no undo record needed
+		return true // block did not touch the state — no undo record needed
 	}
 
 	key := _dc_undo_key(entry.height)
@@ -113,61 +139,73 @@ _dc_restore_snapshot :: proc(cs: ^Chain_State, snap: []byte) {
 // Startup load. Called after crash recovery + active-chain rebuild, BEFORE
 // connect_pending_blocks (which re-applies blocks above the flush point
 // through the normal connect path).
+//
+// The state must describe the whole chain from the activation height, so
+// whenever the persisted snapshot is missing, unreadable (an older format) or
+// off the active chain, it is rebuilt by replaying blocks from disk. That is
+// also what makes it possible to turn the flag on for an existing datadir.
 _dc_load :: proc(cs: ^Chain_State) {
 	drivechain.state_init(&cs.dc_state)
 	if cs.dc_mode == .Off {
+		return
+	}
+	if cs.dc_params.activation_height == drivechain.NEVER_ACTIVATES {
+		log.warnf("Drivechain: BIP300/301 is not active on %s — --drivechain has no effect on this network", cs.params.name)
 		return
 	}
 
 	tip_hash, tip_height := chain_tip(cs)
 	key := transmute([]byte)string(DC_STATE_KEY)
 	blob, found := storage.ldb_get(cs.store.chainstate_db, cs.store.read_opts, key, context.temp_allocator)
-	if !found {
-		if tip_height < 0 {
-			log.info("Drivechain: tracking from genesis")
+
+	from_height := -1 // the height the loaded state corresponds to; -1 = empty
+	if found && len(blob) >= 36 {
+		blob_height := int(u32(blob[32]) | u32(blob[33]) << 8 | u32(blob[34]) << 16 | u32(blob[35]) << 24)
+		on_chain := blob_height >= 0 && blob_height <= tip_height && blob_height < len(cs.active_chain) &&
+			string(blob[:32]) == string(cs.active_chain[blob_height][:])
+		if !on_chain {
+			log.warnf("Drivechain: persisted state (height %d) is not on the active chain — rebuilding", blob_height)
+		} else if !drivechain.deserialize_state(blob[36:], &cs.dc_state) {
+			log.warn("Drivechain: persisted state is in an older format — rebuilding")
+			_dc_reset(cs)
 		} else {
-			log.infof("Drivechain: no persisted state — tracking from height %d onward (resync with --drivechain enabled for full history)", tip_height)
+			from_height = blob_height
 		}
-		return
 	}
-	if len(blob) < 36 {
-		log.warnf("Drivechain: corrupt persisted state — resetting; tracking from height %d", tip_height)
-		return
-	}
-	blob_height := int(u32(blob[32]) | u32(blob[33]) << 8 | u32(blob[34]) << 16 | u32(blob[35]) << 24)
+	_ = tip_hash
 
-	if !drivechain.deserialize_state(blob[36:], &cs.dc_state) {
-		log.warnf("Drivechain: persisted state failed to parse — resetting; tracking from height %d", tip_height)
-		_dc_reset(cs)
-		return
-	}
-
-	if blob_height == tip_height && string(blob[:32]) == string(tip_hash[:]) {
+	if from_height == tip_height {
 		log.infof("Drivechain: state loaded at height %d (%d active sidechains, %d pending bundles)",
 			tip_height, drivechain.active_count(&cs.dc_state), len(cs.dc_state.bundles))
 		return
 	}
-
-	// Snapshot is behind the tip (mode was off for a while, or the snapshot
-	// block is on the active chain below us) — replay coinbase/tx data
-	// through the gap when the blocks are still on disk.
-	if blob_height >= 0 && blob_height < tip_height &&
-	   blob_height < len(cs.active_chain) && string(blob[:32]) == string(cs.active_chain[blob_height][:]) {
-		if _dc_catchup(cs, blob_height, tip_height) {
-			return
-		}
+	if tip_height < 0 {
+		log.info("Drivechain: tracking from genesis")
+		return
 	}
-
-	log.warnf("Drivechain: persisted state (height %d) does not match the active chain — resetting; tracking from height %d onward",
-		blob_height, tip_height)
-	_dc_reset(cs)
+	if from_height < 0 {
+		// Nothing below the activation height can matter; the genesis block
+		// is not in the block files and carries no messages.
+		from_height = max(cs.dc_params.activation_height - 1, 0)
+	}
+	if from_height >= tip_height {
+		return
+	}
+	if !_dc_catchup(cs, from_height, tip_height) {
+		// Blocks are gone (pruned): the true state cannot be known. Carry on
+		// from an empty state rather than refuse to start — but say so.
+		log.errorf("Drivechain: cannot rebuild state (block data missing). Sidechains and treasuries created before height %d are UNKNOWN to this node; resync with --drivechain enabled for a correct state", tip_height)
+		_dc_reset(cs)
+	}
 }
 
 // Replay blocks (from_height, to_height] into the loaded state from flat
 // files. Returns false if any block's data is unavailable (pruned).
 _dc_catchup :: proc(cs: ^Chain_State, from_height: int, to_height: int) -> bool {
-	log.infof("Drivechain: replaying %d block(s) to catch state up from height %d to %d",
+	log.infof("Drivechain: replaying %d block(s) to bring the state from height %d to %d",
 		to_height - from_height, from_height, to_height)
+	Boot_Stage = "Rebuilding drivechain state"
+	Boot_Target = to_height
 	for h in from_height + 1 ..= to_height {
 		entry, found := cs.block_index.entries[cs.active_chain[h]]
 		if !found || .Has_Data not_in entry.status {
@@ -183,12 +221,18 @@ _dc_catchup :: proc(cs: ^Chain_State, from_height: int, to_height: int) -> bool 
 		for i in 0 ..< len(block.txs) {
 			txids[i] = wire.tx_id(&block.txs[i])
 		}
-		// Historical blocks are the chain — never enforce during catch-up.
-		drivechain.apply_full_block(&cs.dc_state, block.txs, txids, entry.prev_hash, h, false)
-		if h % 5000 == 0 {
-			log.infof("Drivechain catch-up: %d / %d", h - from_height, to_height - from_height)
-			free_all(context.temp_allocator)
+		// These blocks are already the chain: a rule-breaking one is skipped
+		// (as in track mode), never rejected.
+		pre := drivechain.serialize_state(&cs.dc_state, context.temp_allocator)
+		if v := drivechain.apply_full_block(&cs.dc_state, &cs.dc_params, block.txs, txids, entry.prev_hash, h); v != "" {
+			log.warnf("Drivechain: block %d breaks a BIP300/301 rule (%s) — its drivechain messages are ignored", h, v)
+			_dc_restore_snapshot(cs, pre)
 		}
+		Boot_Height = h
+		if h % 2000 == 0 {
+			log.infof("Drivechain catch-up: %d / %d", h - from_height, to_height - from_height)
+		}
+		free_all(context.temp_allocator)
 	}
 	log.infof("Drivechain: caught up to height %d (%d active sidechains, %d pending bundles)",
 		to_height, drivechain.active_count(&cs.dc_state), len(cs.dc_state.bundles))

@@ -1426,8 +1426,9 @@ _dc_m1_payload :: proc(sidechain: u8, allocator := context.temp_allocator) -> []
 	p := make([dynamic]byte, 0, 80, allocator)
 	append(&p, 0xd5, 0xe0, 0xc4, 0xaf) // M1 tag
 	append(&p, sidechain)
-	append(&p, 1, 0, 0, 0) // version
-	append(&p, 'T', 0, 'd') // title \0 description
+	append(&p, 0)      // declaration version
+	append(&p, 1, 'T') // title length, title
+	append(&p, 'd')    // description
 	for _ in 0 ..< 32 { append(&p, 0xaa) } // hashID1
 	for _ in 0 ..< 20 { append(&p, 0xbb) } // hashID2
 	return p[:]
@@ -1492,7 +1493,11 @@ test_drivechain_track_and_disconnect :: proc(t: ^testing.T) {
 	testing.expect_value(t, accept_block(&cs, &m1_block), Chain_Error.None)
 	testing.expect_value(t, len(cs.dc_state.proposals), 1)
 	testing.expect_value(t, cs.dc_state.proposals[0].sidechain, u8(3))
-	testing.expect_value(t, cs.dc_state.proposals[0].title, "T")
+	decl, decl_ok := drivechain.parse_declaration(cs.dc_state.proposals[0].description)
+	testing.expect(t, decl_ok, "declaration parses")
+	testing.expect_value(t, decl.title, "T")
+	testing.expect_value(t, decl.description, "d")
+	testing.expect_value(t, cs.dc_state.proposals[0].proposal_height, u32(2))
 
 	// Disconnect restores the pre-block state byte-identically.
 	m1_hash := wire.block_header_hash(&m1_block.header)
@@ -1546,8 +1551,59 @@ test_drivechain_state_survives_restart :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(cs.dc_state.proposals), 1)
 		if len(cs.dc_state.proposals) == 1 {
 			testing.expect_value(t, cs.dc_state.proposals[0].sidechain, u8(9))
-			testing.expect_value(t, cs.dc_state.proposals[0].age, 1)
+			testing.expect_value(t, cs.dc_state.proposals[0].proposal_height, u32(2))
 		}
+	}
+}
+
+// Turning the flag on for a datadir that was synced without it: the state is
+// rebuilt by replaying the blocks on disk, not started empty at the tip.
+@(test)
+test_drivechain_state_rebuilt_from_disk :: proc(t: ^testing.T) {
+	dir := make_test_dir("dc_rebuild")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	prev_hash := HASH_ZERO
+	{
+		cs: Chain_State
+		err := chain_state_init(&cs, dir, &params) // drivechain off
+		testing.expect_value(t, err, Chain_Error.None)
+		for i in 0 ..< 2 {
+			block := make_chain_block(i, prev_hash, &params)
+			testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+			prev_hash = wire.block_header_hash(&block.header)
+		}
+		// Proposal for slot 7 at height 2, then six acks: it activates at height 8.
+		m1 := _dc_m1_payload(7)
+		m1_block := make_dc_block(2, prev_hash, &params, [][]byte{m1})
+		testing.expect_value(t, accept_block(&cs, &m1_block), Chain_Error.None)
+		prev_hash = wire.block_header_hash(&m1_block.header)
+		ack := make([]byte, 37, context.temp_allocator)
+		copy(ack, []byte{0xd6, 0xe1, 0xc5, 0xdf, 7})
+		desc_hash := drivechain.description_hash(m1[5:])
+		copy(ack[5:], desc_hash[:])
+		for h in 3 ..= 8 {
+			b := make_dc_block(h, prev_hash, &params, [][]byte{ack})
+			testing.expect_value(t, accept_block(&cs, &b), Chain_Error.None)
+			prev_hash = wire.block_header_hash(&b.header)
+		}
+		testing.expect_value(t, drivechain.active_count(&cs.dc_state), 0) // off: nothing tracked
+		chain_state_destroy(&cs)
+	}
+	{
+		cs: Chain_State
+		err := chain_state_init(&cs, dir, &params, dc_mode = .Track)
+		testing.expect_value(t, err, Chain_Error.None)
+		defer chain_state_destroy(&cs)
+
+		testing.expect_value(t, drivechain.active_count(&cs.dc_state), 1)
+		s := cs.dc_state.slots[7]
+		testing.expect(t, s.active, "slot 7 active after the rebuild")
+		testing.expect_value(t, s.vote_count, u16(6))
+		testing.expect_value(t, s.proposal_height, u32(2))
+		testing.expect_value(t, s.activation_height, u32(8))
+		testing.expect_value(t, len(cs.dc_state.proposals), 0)
 	}
 }
 
@@ -1591,7 +1647,12 @@ test_drivechain_enforce_rejects_bad_bmm :: proc(t: ^testing.T) {
 	ins[0] = wire.Tx_In{previous_output = {hash = {0 = 0xee}, index = 0}, sequence = 0xffffffff}
 	txs[1] = wire.Tx{version = 2, inputs = ins, outputs = outs}
 
-	violation := drivechain.check_bmm(drivechain.collect_coinbase_payloads(&txs[0]), txs, prev_hash)
+	txids := []Hash256{wire.tx_id(&txs[0]), wire.tx_id(&txs[1])}
+	st: drivechain.State
+	drivechain.state_init(&st)
+	defer drivechain.state_destroy(&st)
+	dcp := drivechain.PARAMS_SHORT
+	violation := drivechain.apply_full_block(&st, &dcp, txs, txids, prev_hash, 1)
 	testing.expect(t, violation != "", "unmatched BMM request is a violation")
 }
 
