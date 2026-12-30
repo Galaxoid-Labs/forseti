@@ -50,9 +50,8 @@ SCREEN :: struct {} // opaque
 
 @(default_calling_convention = "c")
 foreign pdcurses {
-	stdscr: ^WINDOW
-
-	initscr :: proc() -> ^WINDOW ---
+	@(link_name = "initscr")
+	_initscr :: proc() -> ^WINDOW ---
 	newterm :: proc(type: cstring, outfd: ^FILE, infd: ^FILE) -> ^SCREEN ---
 	endwin :: proc() -> c.int ---
 	cbreak :: proc() -> c.int ---
@@ -86,6 +85,16 @@ foreign pdcurses {
 	wattroff :: proc(win: ^WINDOW, attrs: c.int) -> c.int ---
 	wnoutrefresh :: proc(win: ^WINDOW) -> c.int ---
 	doupdate :: proc() -> c.int ---
+}
+
+// stdscr is a DATA symbol in the library; a foreign variable is a DLL import on
+// Windows and does not resolve against a static library. initscr returns the
+// same pointer, so it is kept here.
+stdscr: ^WINDOW
+
+initscr :: proc "c" () -> ^WINDOW {
+	stdscr = _initscr()
+	return stdscr
 }
 
 // getch is a macro in PDCurses. After a resize PDCurses keeps its old screen

@@ -206,19 +206,51 @@ if ((Test-Path (Join-Path $Lib 'rocksdb.lib')) -and (Test-Path (Join-Path $Lib '
     Copy-BuiltLibrary $dir @('rocksdb.lib') 'rocksdb.lib'
 }
 
-# Every library must ask for the static C runtime (LIBCMT), the one Odin links.
-# Print what each one asks for, including Odin's own raylib/raygui.
-Write-Host '=== C runtime requested by each library ==='
+# --- raylib (the --gui dashboard) -------------------------------------------
+# Odin's vendor raylib.lib is built against the DLL C runtime (MSVCRT); linked
+# with everything else here (static runtime) the CRT is defined twice. Build
+# the same raylib version with /MT and put it where the binding looks for it
+# (vendor\raylib\windows\raylib.lib; the original is kept as raylib.lib.orig).
+function Get-DefaultLibs {
+    param([string]$Path)
+    & dumpbin /nologo /directives $Path |
+        Select-String -Pattern '/DEFAULTLIB:"?([A-Za-z0-9_]+)' -AllMatches |
+        ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value.ToUpper() } |
+        Sort-Object -Unique
+}
+
+$RaylibTag = '6.2'   # vendor/raylib/raylib.odin VERSION
 $vendorRay = Join-Path (& odin root) 'vendor\raylib\windows'
+$vendorLib = Join-Path $vendorRay 'raylib.lib'
+if ((Test-Path $vendorLib) -and ((Get-DefaultLibs $vendorLib) -contains 'MSVCRT')) {
+    Write-Host "=== Building raylib $RaylibTag (static C runtime) ==="
+    $raySrc = Join-Path $Deps 'raylib'
+    if (-not (Test-Path $raySrc)) {
+        Invoke-Native git @('clone', '--depth', '1', '--branch', $RaylibTag, 'https://github.com/raysan5/raylib.git', $raySrc)
+    }
+    $dir = Join-Path $Build 'raylib'
+    Invoke-Native cmake ($CMakeCommon + @(
+        '-S', $raySrc, '-B', $dir,
+        '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
+        '-DBUILD_EXAMPLES=OFF', '-DBUILD_GAMES=OFF'
+    ))
+    Invoke-Native cmake @('--build', $dir, '--target', 'raylib')
+    if (-not (Test-Path "$vendorLib.orig")) { Copy-Item $vendorLib "$vendorLib.orig" }
+    $built = Get-ChildItem $dir -Recurse -Filter raylib.lib | Select-Object -First 1
+    if (-not $built) { throw 'raylib.lib was not produced' }
+    Copy-Item $built.FullName $vendorLib -Force
+    Write-Host "Installed static-runtime raylib.lib into $vendorRay"
+}
+
+# Every library must ask for the static C runtime (LIBCMT), the one Odin links.
+Write-Host '=== C runtime requested by each library ==='
 $crtLibs = @(Get-ChildItem $Lib -Filter *.lib) +
            @(Get-ChildItem $vendorRay -Filter *.lib -ErrorAction SilentlyContinue |
              Where-Object { $_.Name -notlike '*dll.lib' })
 foreach ($l in $crtLibs) {
-    $dirs = & dumpbin /nologo /directives $l.FullName |
-        Select-String -Pattern '/DEFAULTLIB:"?([A-Za-z0-9_.]+)"?' -AllMatches |
-        ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value.ToUpper() } |
-        Sort-Object -Unique
+    $dirs = Get-DefaultLibs $l.FullName
     Write-Host ("{0,-16} {1}" -f $l.Name, ($dirs -join ' '))
+    if ($dirs -contains 'MSVCRT') { throw "$($l.Name) is built against the DLL C runtime" }
 }
 
 Write-Host '=== All dependencies built ==='

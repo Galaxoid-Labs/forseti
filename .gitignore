@@ -27,3 +27,4 @@ deps/rocksdb/
 deps/build-windows/
 deps/zstd/
 deps/pdcurses/
+deps/raylib/

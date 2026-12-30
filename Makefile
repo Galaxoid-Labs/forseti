@@ -34,18 +34,18 @@ gui: deps
 
 test: deps
 	odin test crypto -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
-	odin test wire -extra-linker-flags:"$(CXX_LINK)"
+	odin test wire -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
 	odin test script -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
-	odin test consensus -extra-linker-flags:"$(CXX_LINK)"
-	odin test storage -extra-linker-flags:"$(CXX_LINK)"
-	odin test chain -extra-linker-flags:"$(CXX_LINK)"
+	odin test consensus -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
+	odin test storage -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
+	odin test chain -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
 	odin test p2p -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
-	odin test mempool -extra-linker-flags:"$(CXX_LINK)"
+	odin test mempool -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
 	odin test rpc -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
-	odin test zmq -extra-linker-flags:"$(CXX_LINK)"
-	odin test drivechain -extra-linker-flags:"$(CXX_LINK)"
+	odin test zmq -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
+	odin test drivechain -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
 	odin test descriptor -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
-	odin test psbt -extra-linker-flags:"$(CXX_LINK)"
+	odin test psbt -extra-linker-flags:"$(CXX_LINK)" -define:ODIN_TEST_THREADS=1
 
 debug: deps
 	odin build . -out:forseti -debug -extra-linker-flags:"$(CXX_LINK)"
