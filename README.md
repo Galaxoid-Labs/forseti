@@ -2,55 +2,83 @@
   <img src="assets/forseti_icon.png" width="128" alt="forseti">
 </p>
 
-# forseti
+# Forseti
 
-A Bitcoin full node written from scratch in [Odin](https://odin-lang.org/) —
-consensus validation, P2P networking, mempool, storage, RPC, and dashboards,
-with only C dependencies Bitcoin Core itself uses (libsecp256k1, LevelDB),
-plus RocksDB for the optional in-node address index.
+A Bitcoin full node written from scratch in [Odin](https://odin-lang.org/):
+consensus validation, P2P networking, mempool, storage, RPC and dashboards.
+Its only dependencies are C/C++ libraries Bitcoin Core itself uses
+(libsecp256k1, LevelDB, Core's SHA-256), plus RocksDB for the optional
+address index.
 
-**Fully synced and verified on mainnet** — tip hash and UTXO totals
-cross-checked against the public network — plus signet, testnet4, and
-testnet3. 378 tests across 13 packages.
+It has synced Bitcoin mainnet from genesis with the tip hash and UTXO totals
+cross-checked against the public network, and syncs signet, testnet4 and
+testnet3. RPC output and the UTXO set are checked by diffing against a real
+Bitcoin Core node ([how](docs/integrations.md#checking-forseti-against-bitcoin-core)).
+485 tests across 13 packages.
+
+What is unfinished or unverified is listed in [docs/todo.md](docs/todo.md).
 
 ## Highlights
 
-- **Full consensus validation** — script interpreter (P2PKH through Taproot),
-  all deployed soft forks, parallel script verification, parallel prevout
-  prefetch (warms the UTXO cache from LevelDB across worker threads for faster
-  cold-cache IBD), assumevalid
-- **Headers-first IBD** with multi-peer download, compact blocks (BIP152),
-  and encrypted v2 transport (BIP324) with automatic v1 fallback both ways
-- **Bitcoin Core-compatible surface** — 91 of Core v30's 95 non-wallet RPCs
-  (incl. the BIP174 PSBT family), cookie auth, `bitcoin.conf`-style config,
-  Core CLI flag names, [electrs](https://github.com/romanz/electrs) runs against it unmodified
-- **Built-in wallet backend** — an [Esplora-compatible REST API](docs/integrations.md#built-in-esplora-rest-api-recommended-no-sidecar)
-  (`--esplora`) served by the node itself, backed by a scripthash address index
-  built *during* sync (`--index-addresses`) — no electrs/Esplora sidecar, no
-  second copy of the chain. Point [BDK](https://docs.rs/bdk_esplora)/`esplora-client`
-  wallets straight at it; response JSON is verified byte-identical to Blockstream's Esplora
-- **ZMQ notifications** — Core's `zmqpub*` interface via a native ZMTP 3.0
-  implementation (no libzmq), LND-ready
-- **Crash-safe by construction** — chunked atomic flushes, undo-based
-  recovery with live progress, bounded rollback depth, single-instance lock
+**Node**
+
+- **Full consensus validation** — script interpreter from P2PKH through
+  Taproot, all deployed soft forks, parallel script verification, parallel
+  prevout prefetch, assumevalid. Passes Bitcoin Core's script and
+  transaction test vectors
+- **Headers-first sync** with multi-peer block download, compact blocks
+  (BIP152), and encrypted v2 transport (BIP324) with automatic v1 fallback
+- **Mempool** with Core's standardness rules, full RBF (BIP125),
+  ancestor/descendant limits, fee estimation, and Core's `mempool.dat`
+  format (files move between the two nodes)
+- **Crash-safe** — block files are synced before the chainstate, flushes are
+  chunked with the tip marker last, and recovery rolls back from undo data
+  and replays, including after a crash mid-reorg. A second instance on the
+  same data directory is refused
 - **Pruning** (`--prune`), background UTXO flushes, sync ETA
 - **Tor-ready** — `--proxy` routes all outbound P2P through SOCKS5 with
-  proxy-side name resolution (no DNS leaks); `.onion` peers via `--connect`
-- **Drivechain (BIP300/301)** — opt-in `--drivechain=track|enforce`, a port of
-  the CUSF enforcer's rules: sidechain proposals, withdrawal bundles, treasury
-  (CTIP) validation, blind merged mining. Matches the public enforcer on the
-  eCash Signet.
-- **eCash (ECX)** — `--network=ecash` follows the eCash hard fork of Bitcoin
-  (its own peer network, fork difficulty reset, ASERT, and the rest of that
-  chain's rules). Header chain verified live; full block validation past the
-  fork is not yet verified. `--network=ecash-signet` follows the public eCash
-  Signet (fully validated). See `docs/plans/ecash-network.md`
-- **Dashboards** — instant-start GUI window (raylib), SSH-friendly TUI
+  proxy-side name resolution; `.onion` peers via `--connect`
+
+**Interfaces**
+
+- **Bitcoin Core-compatible RPC** — 91 of Core v30's 95 non-wallet methods
+  (including the BIP174 PSBT family and `dumptxoutset`, whose snapshot file
+  is byte-identical to Core's), named parameters, cookie auth,
+  `bitcoin.conf`-style config and Core's flag names. Optional REST
+  (`--rest`). There is no wallet
+- **Built-in wallet backend** — an [Esplora-compatible REST API](docs/integrations.md#built-in-esplora-rest-api-recommended-no-sidecar)
+  (`--esplora`) served by the node, backed by an address index built during
+  sync (`--index-addresses`). Point [BDK](https://docs.rs/bdk_esplora) or any
+  `esplora-client` wallet straight at it; no electrs or Esplora sidecar
+- **[electrs](https://github.com/romanz/electrs)** runs against it unmodified
+- **ZMQ notifications** — Core's `zmqpub*` interface over a native ZMTP 3.0
+  implementation (no libzmq)
+- **Compact block filters** (BIP157/158, `--blockfilterindex`) for
+  privacy-preserving light clients
+- **Optional indexes** — `--txindex`, `--coinstatsindex` (`gettxoutsetinfo`
+  for any height, including MuHash)
+
+**Other networks**
+
+- **eCash (ECX)** — `--network=ecash` follows the eCash hard fork of Bitcoin:
+  its own peer network, the fork difficulty reset, ASERT, and the rest of
+  that chain's rules. The header chain is verified live to the tip; block
+  validation past the fork has **not** yet been run against the real chain.
+  `--network=ecash-signet` follows the public eCash Signet and is fully
+  validated. See [docs/plans/ecash-network.md](docs/plans/ecash-network.md)
+- **Drivechain (BIP300/301)** — opt-in `--drivechain=track|enforce`, a port
+  of the CUSF enforcer's rules (sidechain proposals, withdrawal bundles,
+  treasury validation, blind merged mining). Its state matches the public
+  enforcer on the eCash Signet, and the enforcer itself runs against Forseti
+  as its Bitcoin node
+
+**Running it**
+
+- **Dashboards** — a GUI window (raylib), an SSH-friendly terminal UI
   (ncurses), and a standalone remote client (`forseti-gui`)
-- **First-run setup wizard** (`--wizard`) — a `menuconfig`-style ncurses flow
-  that writes your `forseti.conf` and prints the exact command to start
-- **Runs headless or as a daemon** (`--daemon`) — forks, detaches, and logs to
-  `<datadir>/debug.log`, like `bitcoind -daemon`
+- **Setup wizard** (`--wizard`) that writes a `forseti.conf`
+- **Headless or as a daemon** (`--daemon`), logging to `<datadir>/debug.log`
+  like `bitcoind -daemon`
 
 ## Quick Start
 
@@ -65,24 +93,31 @@ cd forseti && make
 ./forseti --network=mainnet --datadir=~/forseti --dbcache=4096 --prune=2000 --gui
 ```
 
+`--gui` opens the dashboard window; use `--tui` for the terminal one, or
+neither to log to the console. Give each network its own `--datadir` — the
+default, `/tmp/forseti-data`, does not survive a reboot. Stop the node with
+Ctrl-C or the `stop` RPC and let it finish flushing:
+
+```bash
+bitcoin-cli -rpcport=38332 -rpccookiefile=$HOME/forseti-signet/.cookie stop
+```
+
 Requires the Odin compiler, LLVM 15+, `make`, plus `cmake` and zstd
 (`libzstd-dev` / `brew install zstd`) for the address-index engine — full
 details in [docs/build.md](docs/build.md).
 
-### First-run setup wizard
+### Setup wizard
 
-Not sure what to configure? Run the wizard — a `menuconfig`-style ncurses flow
-that asks the handful of decisions that actually vary per user (network, data
-directory, full vs pruned, cache size, RPC auth, dashboard, plus an Advanced
-toggles screen), then creates the data directory, writes a `forseti.conf`, and
-prints the exact command to start:
+Not sure what to configure? The wizard is a `menuconfig`-style terminal flow
+that asks the few decisions that vary per user (network, data directory, full
+or pruned, cache size, RPC auth, and a screen of optional indexes and
+services). It creates the data directory, writes a `forseti.conf`, prints the
+commands to start the node in each mode, and exits without touching the
+network.
 
 ```bash
 ./forseti --wizard
 ```
-
-It writes the config and exits without touching the network — everything it
-doesn't ask keeps its default and can be edited in the conf afterward.
 
 ### Configuration file
 
@@ -126,7 +161,7 @@ On a fast CPU with hardware SHA-256, IBD is **I/O-bound** — UTXO reads dominat
 > [!IMPORTANT]
 > **Two limits to set before a large sync — especially with `--index-addresses`:**
 > - **Open files** — the address index is thousands of RocksDB files and exhausts the default `ulimit -n` of 1024 (*"Too many open files"*). Raise it to `1048576`: `/etc/security/limits.conf` (shell, then re-login) or `LimitNOFILE=1048576` (systemd). forseti raises the soft limit to the hard limit at startup, but the **hard** limit must allow it.
-> - **`--dbcache` vs RAM** — dbcache is not a hard ceiling; the coins cache peaks at ~1.5× it during flushes, so keep dbcache **≲ RAM/4** (e.g. `8000` on 32 GB) or the node can be OOM-killed. The `--wizard` and startup logs warn if it's set too high.
+> - **`--dbcache` vs RAM** — dbcache is not a hard ceiling: the coins cache peaks at ~1.5× it during flushes, so keep dbcache **≲ RAM/4** (e.g. `8000` on 32 GB) or the node can be OOM-killed. The `--wizard` and startup logs warn if it's set too high.
 >
 > See [docs/deployment.md](docs/deployment.md) for a ready-to-use systemd unit with both set.
 
@@ -141,10 +176,12 @@ On a fast CPU with hardware SHA-256, IBD is **I/O-bound** — UTXO reads dominat
 | [docs/deployment.md](docs/deployment.md) | Running a mainnet server with a **public** Esplora endpoint — conf, systemd, firewall, reverse proxy |
 | [docs/dashboards.md](docs/dashboards.md) | GUI window, terminal TUI, remote client |
 | [docs/architecture.md](docs/architecture.md) | Project layout, storage design, threading, sync internals |
-| [docs/bips.md](docs/bips.md) | All 50 implemented BIPs |
+| [docs/bips.md](docs/bips.md) | The 50 implemented BIPs, and the ones that are not |
 | [docs/hardware.md](docs/hardware.md) | What to run it on (SHA-256 backends, IBD times) |
 | [docs/full-validation-test.md](docs/full-validation-test.md) | Full-consensus sync from genesis (`--assumevalid=0`) — the strongest correctness test |
-| [docs/history.md](docs/history.md) | The 50 build phases and what's left |
+| [docs/plans/ecash-network.md](docs/plans/ecash-network.md) | The eCash network: its rules, what is verified, how to keep up with the reference node |
+| [docs/todo.md](docs/todo.md) | **What's left** — unverified, not built, and deliberate differences from Bitcoin Core |
+| [docs/history.md](docs/history.md) | The build phases, in order |
 
 ## License
 

@@ -825,6 +825,10 @@ main :: proc() {
 	}
 
 
+	// `--datadir=~/x`: no shell expands a tilde after `=`, and taken literally
+	// it creates a directory named "~" in the working directory.
+	cfg.data_dir = _expand_home(cfg.data_dir)
+
 	// Load config file (CLI flags take precedence).
 	_load_config_file(fmt.tprintf("%s/forseti.conf", cfg.data_dir), &cfg, cli_seen)
 	_resolve_relay_defaults(&cfg)
@@ -1810,3 +1814,15 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	log.info("Shutting down...")
 }
 
+
+// A leading "~" or "~/" becomes $HOME (bitcoind does the same for -datadir).
+_expand_home :: proc(path: string) -> string {
+	if path != "~" && !strings.has_prefix(path, "~/") {
+		return path
+	}
+	home := os.get_env("HOME", context.temp_allocator)
+	if home == "" {
+		return path
+	}
+	return strings.concatenate({home, path[1:]})
+}

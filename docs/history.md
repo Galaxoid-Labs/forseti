@@ -74,26 +74,10 @@ Every build phase in order. See the [README](../README.md) for the current summa
 | 65 | PSBT (BIP174) — codec + 8 non-wallet RPCs (decode/create/convert/combine/join/finalize/analyze/utxoupdate) | Complete |
 | 66 | Core v30 RPC parity — getprioritisedtransactions, getaddrmaninfo, gettxspendingprevout, getdeploymentinfo, getdescriptoractivity, getblockfrompeer, scanblocks, waitfor{block,blockheight,newblock} | Complete |
 
-**RPC coverage: 87/94 Core v30 non-wallet RPCs** (91 methods total). The 7 not
-covered: the assumeutxo quartet (`dumptxoutset`/`loadtxoutset`/`getchainstates`/
-`importmempool`), `submitpackage` (package relay), `descriptorprocesspsbt`
-(needs a signing/private-key descriptor engine; ours is watch-only), and
-`fundrawtransaction` (wallet).
+Work after phase 66 (the December 2026 audit, eCash, compact block filters,
+the CUSF enforcer port, Core output parity, coinstatsindex, `dumptxoutset`)
+is described in the commit history and the other docs rather than as phases.
 
-## What's Left to Build
+## What's left
 
-### Correctness
-
-- **Crash consistency on fresh DB** — If node is killed before first UTXO flush, recovery fails due to absent meta tip
-
-### Performance
-
-- **Snappy compression for LevelDB** — Would reduce disk usage for mainnet
-
-### Features
-
-- **Package relay / TRUC (v3)** — `submitpackage`, 1-parent-1-child acceptance
-- **assumeutxo** — `dumptxoutset`/`loadtxoutset`/`getchainstates`/`importmempool` fast bootstrap
-- **Signing descriptor engine** — private-key descriptors would unlock `descriptorprocesspsbt` (PSBT signing); `fundrawtransaction` needs a wallet
-- **REST interface** (`-rest`), `-reindex`
-- **Docker deployment** — multi-stage slim image (headless, no raylib/X11) + a `docker-compose.yml` bundling the node with the address index + Esplora API and Caddy for auto-TLS on `:3000`; multi-arch (amd64/arm64) published to GHCR from release CI. Open calls: default to signet (fast) vs mainnet; CLI-flags/mounted-conf vs full `FORSETI_*` env-var config. The ~1 TB data must be a host bind mount; RPC 8332 never published. Pairs with [deployment.md](deployment.md).
+See [todo.md](todo.md).

@@ -71,9 +71,10 @@ BIPs that are merged and in use on the network but **not** (fully) supported her
   node's UTXO set; non-witness inputs need the full prev tx (txindex).
 - **BIP370 (PSBTv2)** — not implemented; the codec is PSBT v0 only.
 - **BIP384 (`combo()` descriptor)** — explicitly unsupported by the descriptor parser.
-- **BIP9 (versionbits)** — Forseti uses hardcoded per-network activation heights
-  (see `consensus/params.odin`) instead of versionbits deployment tracking. Equivalent
-  on the settled honest chain; deployment status is not surfaced dynamically.
+- **BIP9 (versionbits)** — the state machine is implemented for reporting
+  (`getdeploymentinfo`, `getblocktemplate` rules/version, regtest block versions).
+  Consensus itself activates soft forks at hardcoded per-network heights (see
+  `consensus/params.odin`), which is equivalent on the settled chain.
 
 ## BIP300/301 (Drivechain) notes
 
