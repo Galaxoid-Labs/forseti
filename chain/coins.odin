@@ -55,6 +55,7 @@ Coins_Cache :: struct {
 	flush_written:    int,
 	flush_deleted:    int,
 	flush_failed:     bool,
+	sync_files:    [2]^storage.Flat_File_Manager, // blk + rev: fsynced before any tip marker is written
 	flush_give_up:    bool, // set by flush_join after repeated failures: stop respawning the worker
 	// Live flush state for the GUI (written by the flushing thread, read
 	// cross-thread by the status snapshot — plain ints, torn reads harmless).
@@ -436,6 +437,9 @@ coins_cache_flush :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height: int, 
 	// writing a NEWER tip marker over it would declare those coins flushed.
 	if !coins_cache_flush_join(cc) {
 		log.errorf("UTXO flush: a previous background flush could not be completed — not writing a new tip")
+		return .Storage_Error
+	}
+	if !_pre_flush_sync(cc) {
 		return .Storage_Error
 	}
 	cache_size := len(cc.cache)

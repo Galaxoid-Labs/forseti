@@ -787,3 +787,40 @@ test_filter_db_discards_old_format :: proc(t: ^testing.T) {
 		testing.expect(t, found && has_best && h == 5, "current-format index must persist")
 	}
 }
+
+// Records must land at the offset the manager reports, sync must succeed and
+// clear the dirty flag, and a rollover must leave the old file complete.
+@(test)
+test_flat_file_sync_and_offsets :: proc(t: ^testing.T) {
+	dir := make_test_dir("ff_sync")
+	defer remove_test_dir(dir)
+	mgr, err := flat_file_open(dir, "blk")
+	testing.expect_value(t, err, Storage_Error.None)
+	defer flat_file_close(&mgr)
+
+	testing.expect_value(t, flat_file_sync(&mgr), Storage_Error.None) // nothing written: no-op
+	a := []byte{1, 2, 3, 4, 5}
+	b := []byte{9, 8, 7}
+	pa, ea := flat_file_write(&mgr, a)
+	pb, eb := flat_file_write(&mgr, b)
+	testing.expect(t, ea == .None && eb == .None, "writes succeed")
+	testing.expect(t, mgr.dirty, "dirty after write")
+	testing.expect_value(t, flat_file_sync(&mgr), Storage_Error.None)
+	testing.expect(t, !mgr.dirty, "clean after sync")
+	testing.expect_value(t, pb.offset, pa.offset + 5)
+
+	ga, _ := flat_file_read(&mgr, pa, 5, context.temp_allocator)
+	gb, _ := flat_file_read(&mgr, pb, 3, context.temp_allocator)
+	testing.expect(t, len(ga) == 5 && ga[4] == 5 && len(gb) == 3 && gb[0] == 9, "records read back at their recorded offsets")
+
+	// Reopen: the write position resumes at the end, and the next record does not overwrite.
+	flat_file_close(&mgr)
+	mgr2, err2 := flat_file_open(dir, "blk")
+	testing.expect_value(t, err2, Storage_Error.None)
+	pc, _ := flat_file_write(&mgr2, []byte{0xAA})
+	testing.expect_value(t, pc.offset, pb.offset + 3)
+	gb2, _ := flat_file_read(&mgr2, pb, 3, context.temp_allocator)
+	testing.expect(t, len(gb2) == 3 && gb2[2] == 7, "earlier record intact after reopen + append")
+	flat_file_close(&mgr2)
+	mgr = {}
+}

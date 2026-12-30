@@ -37,6 +37,11 @@ coins_cache_flush_begin :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height:
 	if cc.flush_thread != nil || cc.frozen != nil || len(cc.cache) == 0 {
 		return false
 	}
+	// The tip this flush will commit is fixed now, so the block/undo data it
+	// refers to is made durable now (the worker thread never touches the files).
+	if !_pre_flush_sync(cc) {
+		return false
+	}
 
 	log.infof("UTXO flush (background) at height %d: %d entries (%d MB live, %d MB effective / budget %d MB)",
 		tip_height, len(cc.cache),
@@ -250,4 +255,17 @@ _flush_worker :: proc(data: rawptr) {
 	}
 	cc.flush_progress = processed
 	cc.flush_done = true
+}
+
+// Make the block and undo files durable before a flush commits a tip that
+// refers to them (see storage.flat_file_sync). Set up by chain_state_init;
+// a bare Coins_Cache (unit tests) has no files and nothing to sync.
+_pre_flush_sync :: proc(cc: ^Coins_Cache) -> bool {
+	for mgr in cc.sync_files {
+		if mgr != nil && storage.flat_file_sync(mgr) != .None {
+			log.errorf("UTXO flush: could not sync block/undo files to disk — not writing a new tip")
+			return false
+		}
+	}
+	return true
 }

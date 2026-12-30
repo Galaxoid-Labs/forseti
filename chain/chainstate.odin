@@ -175,6 +175,8 @@ chain_state_init :: proc(cs: ^Chain_State, data_dir: string, params: ^consensus.
 		return .Storage_Error
 	}
 	cs.undo_files = undo_files
+	// Every UTXO flush fsyncs these before it writes a tip marker.
+	cs.coins.sync_files = {&cs.block_db.files, &cs.undo_files}
 
 	// Staging buffer for downloaded-but-not-yet-connected blocks (see field docs).
 	cs.block_buffer = make(map[Hash256][]byte)

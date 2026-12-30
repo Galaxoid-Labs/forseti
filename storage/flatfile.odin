@@ -20,6 +20,24 @@ Flat_File_Manager :: struct {
 	current_file: u32,
 	current_pos:  u32,
 	fd:           ^os.File,
+	dirty:        bool, // written since the last flat_file_sync
+}
+
+// Commit everything written to the current file to stable storage.
+// Must happen before anything that REFERS to that data is made durable (the
+// chainstate tip marker): after a power cut, a tip that says "blocks up to H
+// are applied" with H's block or undo record still in the page cache leaves a
+// node that cannot reorg, serve, or re-verify those blocks. Core does the same
+// (FlushBlockFile before the chainstate write in FlushStateToDisk).
+flat_file_sync :: proc(mgr: ^Flat_File_Manager) -> Storage_Error {
+	if mgr.fd == nil || !mgr.dirty {
+		return .None
+	}
+	if _fsync_durable(mgr.fd) != nil {
+		return .IO_Error
+	}
+	mgr.dirty = false
+	return .None
 }
 
 // Build path like "data_dir/blk00042.dat" into caller-provided buffer.
@@ -107,6 +125,11 @@ flat_file_write :: proc(mgr: ^Flat_File_Manager, data: []byte) -> (pos: File_Pos
 
 	// Roll over if this write would exceed max file size
 	if u64(mgr.current_pos) + u64(len(data)) > u64(MAX_FILE_SIZE) {
+		// The file being left is never written again — make it durable now,
+		// since later syncs only cover the current file.
+		if flat_file_sync(mgr) != .None {
+			return FILE_POS_NULL, .IO_Error
+		}
 		flat_file_close(mgr)
 		mgr.current_file += 1
 		mgr.current_pos = 0
@@ -118,15 +141,19 @@ flat_file_write :: proc(mgr: ^Flat_File_Manager, data: []byte) -> (pos: File_Pos
 
 	pos = File_Pos{file_num = mgr.current_file, offset = mgr.current_pos}
 
-	// Write all data
+	// Write all data at an explicit offset. With the fd's implicit position,
+	// a write that failed partway (disk full) left the position past
+	// current_pos, so EVERY later record was stored at a different offset
+	// from the one recorded in the index.
 	written := 0
 	for written < len(data) {
-		n, werr := os.write(mgr.fd, data[written:])
-		if werr != nil {
+		n, werr := os.write_at(mgr.fd, data[written:], i64(mgr.current_pos) + i64(written))
+		if werr != nil || n <= 0 {
 			return FILE_POS_NULL, .IO_Error
 		}
 		written += n
 	}
+	mgr.dirty = true
 
 	mgr.current_pos += u32(len(data))
 	return pos, .None
