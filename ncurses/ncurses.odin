@@ -1,3 +1,4 @@
+#+build !windows
 // Minimal ncurses bindings — curated for the forseti TUI dashboard and the
 // future setup wizard. libncurses ships with macOS and every Linux distro;
 // binding style follows crypto/secp256k1.odin. Binds stdscr plus per-panel

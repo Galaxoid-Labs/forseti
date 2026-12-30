@@ -1,6 +1,9 @@
-# Release: build forseti + forseti-gui (-o:speed via the Makefile) for
-# macOS arm64 and Linux x64/arm64, run the full test suite, and attach the
-# tarballs + SHA256SUMS to a GitHub Release.
+# Release: build forseti + forseti-gui (-o:speed) for macOS arm64, Linux
+# x64/arm64 and Windows x64, run the full test suite and an end-to-end smoke
+# test, and attach the archives + SHA256SUMS to a GitHub Release.
+#
+# macOS and Linux build through the Makefile, Windows through build.ps1.
+# There is no macOS x64 build: Odin publishes no prebuilt toolchain for it.
 #
 # Triggers on version tags (v*). workflow_dispatch runs the same builds and
 # uploads workflow artifacts without publishing a release (dry run).
@@ -15,8 +18,10 @@ permissions:
   contents: write
 
 env:
-  # Pinned Odin toolchain (prebuilt release binaries exist for all three targets).
-  ODIN_RELEASE: dev-2026-06
+  # Pinned Odin toolchain (prebuilt release binaries exist for all four targets).
+  ODIN_RELEASE: dev-2026-11
+  # Bump to rebuild the cached RocksDB/Zstd libraries (deps/build.sh, deps/build.ps1).
+  ROCKSDB_CACHE: rocksdb-v9.9.3-1
 
 jobs:
   build:
@@ -34,6 +39,9 @@ jobs:
           - os: ubuntu-24.04-arm
             target: linux-arm64
             odin_asset: linux-arm64
+          - os: windows-2025
+            target: windows-x64
+            odin_asset: windows-amd64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out (with submodules)
@@ -61,7 +69,18 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install autoconf automake libtool zstd # zstd: RocksDB addrindex compression (cmake preinstalled on the runner image)
 
+      # RocksDB takes most of the build time and only changes with its tag.
+      - name: Cache RocksDB
+        uses: actions/cache@v6
+        with:
+          path: |
+            deps/lib/librocksdb.a
+            deps/lib/rocksdb.lib
+            deps/lib/zstd.lib
+          key: ${{ env.ROCKSDB_CACHE }}-${{ matrix.target }}
+
       - name: Install Odin (prebuilt ${{ env.ODIN_RELEASE }})
+        if: runner.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -73,6 +92,19 @@ jobs:
           ODIN_BIN="$(find "$HOME/odin" -maxdepth 3 -name odin -type f | head -1)"
           chmod +x "$ODIN_BIN"
           dirname "$ODIN_BIN" >> "$GITHUB_PATH"
+
+      - name: Install Odin (prebuilt ${{ env.ODIN_RELEASE }}, Windows)
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:ODIN_RELEASE --repo odin-lang/Odin `
+            --pattern "odin-${{ matrix.odin_asset }}-*" --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "could not download Odin" }
+          $zip = Get-ChildItem "$env:RUNNER_TEMP\odin-${{ matrix.odin_asset }}-*.zip" | Select-Object -First 1
+          Expand-Archive $zip.FullName "$env:RUNNER_TEMP\odin"
+          $odin = Get-ChildItem "$env:RUNNER_TEMP\odin" -Recurse -Filter odin.exe | Select-Object -First 1
+          $odin.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify toolchain
         run: odin version
@@ -94,6 +126,7 @@ jobs:
           ar rcs "$VENDOR/libraygui.a" "$RUNNER_TEMP/raygui.o"
 
       - name: Build (deps + node + dashboard client)
+        if: runner.os != 'Windows'
         env:
           MACOS_MIN: "13.0" # portable minos for release binaries
         run: |
@@ -101,16 +134,27 @@ jobs:
           make build
           make gui
 
+      - name: Build (deps + node + dashboard client, Windows)
+        if: runner.os == 'Windows'
+        run: .\build.ps1 all
+
       - name: Run test suite
+        if: runner.os != 'Windows'
         run: make test
 
+      - name: Run test suite (Windows)
+        if: runner.os == 'Windows'
+        run: .\build.ps1 test
+
+      # Starts the node on regtest, mines over RPC, restarts, stops cleanly.
       - name: Smoke test binaries
+        shell: bash
         run: |
-          ./forseti --help > /dev/null
           ./forseti-gui --help > /dev/null
-          echo "smoke OK"
+          contrib/smoke-test.sh ./forseti "$RUNNER_TEMP/smoke"
 
       - name: Package
+        shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
@@ -118,16 +162,25 @@ jobs:
           fi
           NAME="forseti-${VERSION}-${{ matrix.target }}"
           mkdir "$NAME"
-          cp forseti forseti-gui README.md LICENSE "$NAME/"
+          cp README.md LICENSE "$NAME/"
           cp -R docs "$NAME/docs"
-          tar -czf "$NAME.tar.gz" "$NAME"
-          ls -la "$NAME.tar.gz"
+          cp contrib/forseti.conf.sample "$NAME/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp forseti.exe forseti-gui.exe "$NAME/"
+            7z a -bso0 "$NAME.zip" "$NAME"
+          else
+            cp forseti forseti-gui "$NAME/"
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          ls -la "$NAME".*
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: forseti-${{ matrix.target }}
-          path: forseti-*.tar.gz
+          path: |
+            forseti-*.tar.gz
+            forseti-*.zip
           if-no-files-found: error
 
   release:
@@ -145,14 +198,14 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum forseti-*.tar.gz > SHA256SUMS
+          sha256sum forseti-*.tar.gz forseti-*.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/forseti-*.tar.gz dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/forseti-*.tar.gz dist/forseti-*.zip dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "forseti $GITHUB_REF_NAME" \
             --generate-notes

@@ -1,3 +1,4 @@
+#+build !windows
 package ncurses
 
 import "core:testing"

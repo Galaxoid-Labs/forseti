@@ -18,3 +18,11 @@ deps/ripemd160/*.o
 
 # RocksDB source (cloned + built by deps/build.sh into deps/lib/librocksdb.a)
 deps/rocksdb/
+
+# Windows build outputs (build.ps1, deps/build.ps1)
+*.exe
+*.pdb
+*.obj
+*.lib
+deps/build-windows/
+deps/zstd/

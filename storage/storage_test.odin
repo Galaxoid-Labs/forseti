@@ -12,7 +12,7 @@ import "core:testing"
 
 make_test_dir :: proc(name: string) -> string {
 	rng := rand.uint64()
-	path := fmt.tprintf("/tmp/forseti_test_%s_%x", name, rng)
+	path := fmt.tprintf("%s/forseti_test_%s_%x", _tmp_dir(), name, rng)
 	os.make_directory(path)
 	return path
 }
@@ -1037,4 +1037,14 @@ test_snapshot_encodings :: proc(t: ^testing.T) {
 	other := []byte{0x51}
 	c5 := script(other)
 	testing.expect(t, len(c5) == 2 && c5[0] == 7 && c5[1] == 0x51)
+}
+
+// Where tests put their scratch directories.
+_tmp_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		dir, _ := os.temp_directory(context.temp_allocator)
+		return dir
+	} else {
+		return "/tmp"
+	}
 }

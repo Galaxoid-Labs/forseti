@@ -1125,7 +1125,7 @@ test_parse_proxy_endpoint :: proc(t: ^testing.T) {
 
 @(test)
 test_anchors_roundtrip :: proc(t: ^testing.T) {
-	dir := fmt.tprintf("/tmp/forseti_anchors_%d", 42)
+	dir := fmt.tprintf("%s/forseti_anchors_%d", _tmp_dir(), 42)
 	os.make_directory(dir)
 	defer os.remove(fmt.tprintf("%s/anchors.dat", dir))
 	defer os.remove(dir)
@@ -1771,4 +1771,14 @@ test_addr_rate_limit_and_dial_diversity :: proc(t: ^testing.T) {
 	both := [2]u32{addr_group_of_string("5.5.0.0"), addr_group_of_string("9.9.0.0")}
 	_, _, none := addr_manager_get_connectable(&am, both[:])
 	testing.expect(t, !none)
+}
+
+// Where tests put their scratch directories.
+_tmp_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		dir, _ := os.temp_directory(context.temp_allocator)
+		return dir
+	} else {
+		return "/tmp"
+	}
 }

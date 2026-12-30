@@ -14,7 +14,6 @@ package mempool
 import "core:fmt"
 import "core:log"
 import "core:os"
-import "core:sys/posix"
 
 FEE_ESTIMATES_VERSION :: u64(1)
 
@@ -47,9 +46,7 @@ estimator_save :: proc(est: ^Fee_Estimator, data_dir: string) -> bool {
 		}
 	}
 
-	tmp_cstr := fmt.ctprintf("%s", tmp_path)
-	final_cstr := fmt.ctprintf("%s", final_path)
-	if posix.rename(tmp_cstr, final_cstr) != 0 {
+	if os.rename(tmp_path, final_path) != nil {
 		log.warnf("Failed to rename fee_estimates.dat.tmp")
 		return false
 	}

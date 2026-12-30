@@ -2,7 +2,11 @@ package storage
 
 import "core:c"
 
-foreign import leveldb_lib "../deps/lib/libleveldb.a"
+when ODIN_OS == .Windows {
+	foreign import leveldb_lib "../deps/lib/leveldb.lib"
+} else {
+	foreign import leveldb_lib "../deps/lib/libleveldb.a"
+}
 
 // Opaque handle types
 LDB              :: distinct rawptr // leveldb_t*

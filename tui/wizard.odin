@@ -1,3 +1,4 @@
+#+build !windows
 // First-run setup wizard (`forseti --wizard`): a small ncurses flow that
 // asks the handful of decisions that genuinely vary per user, writes a
 // forseti.conf into the chosen data directory, creates that directory, and

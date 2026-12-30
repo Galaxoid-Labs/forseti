@@ -2,8 +2,11 @@ package btccrypto
 
 import "core:c"
 
-foreign import secp256k1_lib "../deps/lib/libsecp256k1.a"
-foreign import _system_lib "system:System.framework"
+when ODIN_OS == .Windows {
+	foreign import secp256k1_lib "../deps/lib/secp256k1.lib"
+} else {
+	foreign import secp256k1_lib "../deps/lib/libsecp256k1.a"
+}
 
 // Opaque context type
 Secp256k1_Context :: distinct rawptr
@@ -203,18 +206,6 @@ foreign secp256k1_lib {
 		input64: [^]u8,
 		recid: c.int,
 	) -> c.int ---
-}
-
-// System random bytes (macOS arc4random_buf).
-@(default_calling_convention = "c")
-foreign _system_lib {
-	arc4random_buf :: proc(buf: rawptr, nbytes: c.size_t) ---
-}
-
-_rand_bytes :: proc(buf: []u8) {
-	if len(buf) > 0 {
-		arc4random_buf(raw_data(buf), c.size_t(len(buf)))
-	}
 }
 
 // Global secp256k1 context — created once at startup.
