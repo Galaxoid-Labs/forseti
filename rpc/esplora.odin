@@ -37,6 +37,8 @@ import "../wire"
 // Esplora returns confirmed history 25 txs per page (mempool.space / electrs parity).
 ESPLORA_PAGE :: 25
 MAX_ESPLORA_CONNECTIONS :: 32
+ESPLORA_MAX_BODY_BYTES  :: 1024 * 1024 // POST /tx: hex of a max-weight tx is 800 kB
+ESPLORA_IDLE_TIMEOUT_MS :: 120_000     // unauthenticated server: idle keep-alive connections are reaped
 
 Esplora_Server :: struct {
 	listener:   tcp.TCP_Socket,
@@ -168,9 +170,10 @@ _esplora_serve_connection :: proc(data: rawptr) {
 		tcp.close(client)
 	}
 
+	served_one := false
 	for shared.running {
 		free_all(context.temp_allocator)
-		method, path, body, want_close, ok := _read_http_rest(client)
+		method, path, body, want_close, ok := _read_http_rest(client, served_one ? ESPLORA_IDLE_TIMEOUT_MS : HTTP_REQUEST_TIMEOUT_MS)
 		if !ok { return }
 		if !shared.running { return } // stopped while blocked in the read
 		// Node lock for the whole route: handlers read the coins cache,
@@ -181,43 +184,20 @@ _esplora_serve_connection :: proc(data: rawptr) {
 		chain.node_unlock()
 		if !_esplora_send(client, status, ctype, resp, want_close) { return }
 		if want_close { return }
+		served_one = true
 	}
 }
 
 // Read one HTTP request: method, path (query stripped), body. Reuses the
 // JSON-RPC server's lenient header parsing (CRLF or bare-LF).
-_read_http_rest :: proc(socket: tcp.TCP_Socket) -> (method: string, path: string, body: []byte, want_close: bool, ok: bool) {
-	buf := make([dynamic]byte, 0, 4096, context.temp_allocator)
-	recv_buf: [4096]byte
-
-	header_end := -1
-	term_len := 0
-	for {
-		n, err := tcp.recv_tcp(socket, recv_buf[:])
-		if err != nil || n == 0 {
-			return "", "", nil, want_close, false
-		}
-		append(&buf, ..recv_buf[:n])
-		for i in 0 ..< len(buf) - 1 {
-			if buf[i] == '\n' && buf[i + 1] == '\n' {
-				header_end = i; term_len = 2; break
-			}
-			if i + 3 < len(buf) && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-				header_end = i; term_len = 4; break
-			}
-		}
-		if header_end >= 0 { break }
-	}
-
-	header_str := string(buf[:header_end])
+_read_http_rest :: proc(socket: tcp.TCP_Socket, idle_ms: int) -> (method: string, path: string, body: []byte, want_close: bool, ok: bool) {
+	head := _http_read_head(socket, idle_ms) or_return
+	header_str := head.headers
 	want_close = _parse_connection_close(header_str)
-	content_length := _parse_content_length(header_str)
-	if content_length < 0 { content_length = 0 } // GETs carry no Content-Length
 
 	// Request line: "METHOD /path?query HTTP/1.1"
 	nl := strings.index_byte(header_str, '\n')
-	if nl < 0 { return "", "", nil, want_close, false }
-	req_line := strings.trim_space(header_str[:nl])
+	req_line := strings.trim_space(nl < 0 ? header_str : header_str[:nl])
 	parts := strings.split(req_line, " ", context.temp_allocator)
 	if len(parts) < 2 { return "", "", nil, want_close, false }
 	method = parts[0]
@@ -227,17 +207,11 @@ _read_http_rest :: proc(socket: tcp.TCP_Socket) -> (method: string, path: string
 	}
 	path = raw_path
 
-	body_start := header_end + term_len
-	body_have := len(buf) - body_start
-	for body_have < content_length {
-		n, err := tcp.recv_tcp(socket, recv_buf[:])
-		if err != nil || n == 0 {
-			return "", "", nil, want_close, false
-		}
-		append(&buf, ..recv_buf[:n])
-		body_have = len(buf) - body_start
-	}
-	body = buf[body_start:body_start + content_length]
+	// GETs carry no Content-Length. The only POST is a raw transaction, so
+	// the body cap here is far below the JSON-RPC one (this server has no auth).
+	content_length := max(head.content_length, 0)
+	if content_length > ESPLORA_MAX_BODY_BYTES { return "", "", nil, want_close, false }
+	body = _http_read_body(socket, &head, content_length) or_return
 	return method, path, body, want_close, true
 }
 

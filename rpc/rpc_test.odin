@@ -2493,3 +2493,27 @@ test_descriptor_rpcs :: proc(t: ^testing.T) {
 	total, _ := res["total_amount"].(json.Float)
 	testing.expect_value(t, i64(f64(total) * 100_000_000 + 0.5), expected)
 }
+
+// The JSON parser recurses per nesting level; a deeply nested body must be
+// refused before it reaches the parser (it overflowed the connection thread's
+// stack). Brackets inside strings do not count.
+@(test)
+test_json_depth_limit :: proc(t: ^testing.T) {
+	testing.expect(t, _json_depth_ok(transmute([]byte)string(`{"method":"getblock","params":[["a",{"b":[1,2]}]]}`)), "ordinary request")
+	deep := make([]byte, 200_000, context.temp_allocator)
+	for i in 0 ..< len(deep) { deep[i] = '[' }
+	testing.expect(t, !_json_depth_ok(deep), "200k-deep array must be refused")
+	in_str := make([dynamic]byte, 0, 5000, context.temp_allocator)
+	append(&in_str, `{"params":["`)
+	for _ in 0 ..< 4000 { append(&in_str, '[') }
+	append(&in_str, `\"[["]}`)
+	testing.expect(t, _json_depth_ok(in_str[:]), "brackets inside a string are data")
+	edge := make([dynamic]byte, 0, 2048, context.temp_allocator)
+	for _ in 0 ..< MAX_JSON_DEPTH { append(&edge, '[') }
+	for _ in 0 ..< MAX_JSON_DEPTH { append(&edge, ']') }
+	testing.expect(t, _json_depth_ok(edge[:]), "exactly the limit is allowed")
+	// And the dispatcher answers a too-deep body with a parse error instead of crashing.
+	srv: RPC_Server
+	out := string(_handle_body(&srv, deep))
+	testing.expect(t, strings.contains(out, "-32700") || strings.contains(out, "arse"), "deep body → parse error")
+}

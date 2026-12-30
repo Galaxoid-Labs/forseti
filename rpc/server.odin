@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:log"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -326,14 +327,18 @@ _serve_connection :: proc(data: rawptr) {
 		tcp.close(client)
 	}
 
+	authenticated := false
 	for shared.running {
 		// Each connection thread has its own default temp allocator; requests
 		// (JSON parse + response build) live entirely in it.
 		free_all(context.temp_allocator)
 
-		body, auth_header, want_close, ok := _read_http_request(client)
+		// A connection that has not yet sent one authenticated request gets
+		// HTTP_REQUEST_TIMEOUT_MS to do so; after that it may idle (keep-alive
+		// clients such as electrs hold a connection open between calls).
+		head, ok := _http_read_head(client, authenticated ? -1 : HTTP_REQUEST_TIMEOUT_MS)
 		if !ok {
-			return // client closed (normal keep-alive end) or read error
+			return // client closed (normal keep-alive end), timeout, or oversized header
 		}
 		// The read can block for hours on an idle keep-alive connection; the
 		// server may have stopped meanwhile and teardown may be under way.
@@ -341,8 +346,16 @@ _serve_connection :: proc(data: rawptr) {
 		if !shared.running {
 			return
 		}
-		if len(shared.rpc_user) > 0 && !_check_auth(&local, auth_header) {
+		// Authenticate from the headers alone, BEFORE reading the body: an
+		// unauthenticated client must not be able to make us buffer 32 MiB.
+		if len(shared.rpc_user) > 0 && !_check_auth(&local, _parse_authorization(head.headers)) {
 			_send_http_401(client)
+			return
+		}
+		authenticated = true
+		want_close := _parse_connection_close(head.headers)
+		body, body_ok := _http_read_body(client, &head, head.content_length)
+		if !body_ok {
 			return
 		}
 		resp_bytes := _handle_body(&local, body)
@@ -368,7 +381,11 @@ _serve_connection :: proc(data: rawptr) {
 // batch (JSON array of requests → JSON array of responses, same order), as
 // sent by bitcoincore-rpc batch clients like electrs.
 _handle_body :: proc(srv: ^RPC_Server, body: []byte) -> []byte {
-	parsed, parse_err := json.parse(body, parse_integers = true, allocator = context.temp_allocator)
+	parsed: json.Value
+	parse_err: json.Error = .Illegal_Character
+	if _json_depth_ok(body) {
+		parsed, parse_err = json.parse(body, parse_integers = true, allocator = context.temp_allocator)
+	}
 	if parse_err != nil {
 		resp := _make_error(.Parse_Error, "Parse error", json.Value(nil))
 		return _format_response(resp, context.temp_allocator)
@@ -416,72 +433,130 @@ _dispatch_formatted :: proc(srv: ^RPC_Server, req: RPC_Request) -> []byte {
 	return _format_response(resp, context.temp_allocator)
 }
 
-// Read an HTTP POST request body. Parses Content-Length and Authorization header.
-_read_http_request :: proc(socket: tcp.TCP_Socket) -> (body: []byte, auth_header: string, want_close: bool, ok: bool) {
-	buf := make([dynamic]byte, 0, 4096, context.temp_allocator)
+// --- HTTP request limits (shared by the JSON-RPC and Esplora servers) ---
+//
+// Everything here runs BEFORE authentication, on one of a small fixed number
+// of connection threads, so each bound is a denial-of-service bound: without
+// them a single unauthenticated client could grow a header buffer without
+// limit, announce a multi-gigabyte body, or just open every connection slot
+// and say nothing, locking the operator out of their own node.
+MAX_HTTP_HEADER_BYTES    :: 8192              // Core: MAX_HEADERS_SIZE
+MAX_HTTP_BODY_BYTES      :: 32 * 1024 * 1024  // Core: MAX_SIZE (0x02000000)
+HTTP_REQUEST_TIMEOUT_MS  :: 30_000            // Core: -rpcservertimeout
+MAX_JSON_DEPTH           :: 512               // the parser recurses per nesting level
+
+_Http_Head :: struct {
+	buf:            [dynamic]byte, // everything received so far (temp allocator)
+	headers:        string,        // header block (without the terminator)
+	body_start:     int,
+	content_length: int,           // -1: none given
+}
+
+// recv with a deadline. wait_ms < 0: wait for as long as it takes (an idle
+// keep-alive connection that has already authenticated). Uses poll() rather
+// than SO_RCVTIMEO so the limit can differ per phase of the same socket.
+_recv_timed :: proc(socket: tcp.TCP_Socket, dst: []byte, wait_ms: int) -> (n: int, ok: bool) {
+	if wait_ms >= 0 {
+		pfd := posix.pollfd{fd = posix.FD(socket), events = {.IN}}
+		for {
+			r := posix.poll(&pfd, 1, i32(wait_ms))
+			if r > 0 { break }
+			if r == 0 { return 0, false } // timed out
+			if posix.errno() != .EINTR { return 0, false }
+		}
+	}
+	got, err := tcp.recv_tcp(socket, dst)
+	if err != nil || got == 0 {
+		return 0, false
+	}
+	return got, true
+}
+
+// Read one request's header block. `idle_ms` bounds the wait for the FIRST
+// byte (-1 = unbounded); once a request has started, the whole header must
+// arrive within HTTP_REQUEST_TIMEOUT_MS and within MAX_HTTP_HEADER_BYTES.
+// Accepts BOTH the CRLF terminator (\r\n\r\n) and a bare-LF one (\n\n):
+// Bitcoin Core's HTTP server is lenient, and clients like electrs send
+// LF-only requests — requiring CRLF hung them forever.
+_http_read_head :: proc(socket: tcp.TCP_Socket, idle_ms: int) -> (head: _Http_Head, ok: bool) {
+	head.buf = make([dynamic]byte, 0, 4096, context.temp_allocator)
 	recv_buf: [4096]byte
+	started: time.Tick
+	scanned := 0
 
-	// Read until we have the full header. Accept BOTH the CRLF terminator
-	// (\r\n\r\n) and a bare-LF one (\n\n): Bitcoin Core's HTTP server is lenient
-	// here, and JSON-RPC clients like Blockstream/electrs send LF-only requests
-	// ("POST / HTTP/1.1\nAuthorization: ...\n\n{body}"). Requiring CRLF made
-	// forseti hang forever waiting for a terminator that never arrived, which
-	// stalled those clients ("disconnected from daemon while receiving").
-	header_end := -1
-	term_len := 0
 	for {
-		n, err := tcp.recv_tcp(socket, recv_buf[:])
-		if err != nil || n == 0 {
-			return nil, "", want_close, false
+		wait := idle_ms
+		if len(head.buf) > 0 {
+			left := HTTP_REQUEST_TIMEOUT_MS - int(time.duration_milliseconds(time.tick_since(started)))
+			if left <= 0 { return head, false }
+			wait = left
 		}
-		append(&buf, ..recv_buf[:n])
+		n := _recv_timed(socket, recv_buf[:], wait) or_return
+		if len(head.buf) == 0 { started = time.tick_now() }
+		append(&head.buf, ..recv_buf[:n])
 
-		// Search for either header terminator.
-		for i in 0 ..< len(buf) - 1 {
+		// Resume the terminator search where the last one stopped (it used to
+		// rescan from byte 0 after every read).
+		buf := head.buf[:]
+		for i := max(scanned - 3, 0); i + 1 < len(buf); i += 1 {
+			term := 0
 			if buf[i] == '\n' && buf[i + 1] == '\n' {
-				header_end = i
-				term_len = 2
-				break
+				term = 2
+			} else if i + 3 < len(buf) && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+				term = 4
 			}
-			if i + 3 < len(buf) && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-				header_end = i
-				term_len = 4
-				break
+			if term > 0 {
+				if i > MAX_HTTP_HEADER_BYTES { return head, false }
+				head.headers = string(buf[:i])
+				head.body_start = i + term
+				head.content_length = _parse_content_length(head.headers)
+				return head, true
 			}
 		}
-		if header_end >= 0 {
-			break
+		scanned = len(buf)
+		if scanned > MAX_HTTP_HEADER_BYTES {
+			return head, false // no terminator within the header limit
 		}
 	}
+}
 
-	if header_end < 0 {
-		return nil, "", want_close, false
+// Read the request body announced by the header. Each read must make
+// progress within HTTP_REQUEST_TIMEOUT_MS.
+_http_read_body :: proc(socket: tcp.TCP_Socket, head: ^_Http_Head, content_length: int) -> (body: []byte, ok: bool) {
+	if content_length < 0 || content_length > MAX_HTTP_BODY_BYTES {
+		return nil, false
 	}
-
-	// Parse Content-Length and Authorization from headers
-	header_str := string(buf[:header_end])
-	content_length := _parse_content_length(header_str)
-	auth_header = _parse_authorization(header_str)
-	want_close = _parse_connection_close(header_str)
-	if content_length < 0 {
-		return nil, "", want_close, false
+	recv_buf: [16384]byte
+	reserve(&head.buf, head.body_start + content_length)
+	for len(head.buf) - head.body_start < content_length {
+		n := _recv_timed(socket, recv_buf[:], HTTP_REQUEST_TIMEOUT_MS) or_return
+		append(&head.buf, ..recv_buf[:n])
 	}
+	return head.buf[head.body_start:head.body_start + content_length], true
+}
 
-	// Body starts after the terminator.
-	body_start := header_end + term_len
-	body_have := len(buf) - body_start
-
-	// Read remaining body bytes if needed
-	for body_have < content_length {
-		n, err := tcp.recv_tcp(socket, recv_buf[:])
-		if err != nil || n == 0 {
-			return nil, "", want_close, false
+// Is the JSON nested no deeper than MAX_JSON_DEPTH? The parser recurses once
+// per level, so "[[[[…" a few hundred thousand deep overflows the connection
+// thread's stack and takes the whole node down.
+_json_depth_ok :: proc(body: []byte) -> bool {
+	depth := 0
+	in_string := false
+	for i := 0; i < len(body); i += 1 {
+		c := body[i]
+		if in_string {
+			if c == '\\' { i += 1 } else if c == '"' { in_string = false }
+			continue
 		}
-		append(&buf, ..recv_buf[:n])
-		body_have = len(buf) - body_start
+		switch c {
+		case '"': in_string = true
+		case '[', '{':
+			depth += 1
+			if depth > MAX_JSON_DEPTH { return false }
+		case ']', '}':
+			depth -= 1
+		}
 	}
-
-	return buf[body_start:body_start + content_length], auth_header, want_close, true
+	return true
 }
 
 // Did the client request Connection: close? (until-EOF readers and one-shot

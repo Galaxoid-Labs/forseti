@@ -3075,6 +3075,9 @@ _handle_verifymessage :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 // Dashboard status snapshot — everything the GUI renders, for remote
 // dashboards. Mirrors p2p.Node_Status plus the node's static config.
 _handle_getnodestatus :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	// NOTE: `st` is a stack snapshot and the response is serialized AFTER this
+	// handler returns — every string taken from it must be copied (they used
+	// to point into the dead stack frame).
 	// Warmup path: the node is still booting (crash recovery / connecting pending
 	// blocks / index catch-up) and the chainstate + connection manager are not
 	// safe to read. Report boot progress from the chain.Boot_* globals ONLY, so a
@@ -3112,7 +3115,7 @@ _handle_getnodestatus :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	// Validation-halt banner data — without these the remote dashboard
 	// (forseti-gui) can never show the red HALTED banner.
 	obj["halt_height"] = json.Value(json.Integer(i64(st.halt_height)))
-	obj["halt_reason"] = json.Value(json.String(string(st.halt_reason[:st.halt_reason_len])))
+	obj["halt_reason"] = json.Value(json.String(strings.clone(string(st.halt_reason[:st.halt_reason_len]), context.temp_allocator)))
 	obj["blocks_remaining"] = json.Value(json.Integer(i64(st.blocks_remaining)))
 	obj["blocks_in_flight"] = json.Value(json.Integer(i64(st.blocks_in_flight)))
 	obj["verification_pct"] = json.Value(json.Float(st.verification_pct))
@@ -3136,7 +3139,7 @@ _handle_getnodestatus :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 	obj["addr_index_height"] = json.Value(json.Integer(i64(st.addr_index_height)))
 	obj["addr_index_bytes"] = json.Value(json.Integer(st.addr_index_bytes))
 	obj["esplora_on"] = json.Value(json.Boolean(st.esplora_on))
-	obj["esplora_addr"] = json.Value(json.String(string(st.esplora_addr[:st.esplora_addr_len])))
+	obj["esplora_addr"] = json.Value(json.String(strings.clone(string(st.esplora_addr[:st.esplora_addr_len]), context.temp_allocator)))
 	obj["esplora_requests"] = json.Value(json.Integer(st.esplora_requests))
 	obj["uptime_secs"] = json.Value(json.Integer(st.uptime_secs))
 	obj["disk_usage"] = json.Value(json.Integer(st.disk_usage))
@@ -3152,8 +3155,8 @@ _handle_getnodestatus :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respo
 		ps := &st.peers[i]
 		po := make(json.Object, 12, context.temp_allocator)
 		po["id"] = json.Value(json.Integer(i64(ps.id)))
-		po["address"] = json.Value(json.String(string(ps.address[:ps.addr_len])))
-		po["agent"] = json.Value(json.String(string(ps.user_agent[:ps.agent_len])))
+		po["address"] = json.Value(json.String(strings.clone(string(ps.address[:ps.addr_len]), context.temp_allocator)))
+		po["agent"] = json.Value(json.String(strings.clone(string(ps.user_agent[:ps.agent_len]), context.temp_allocator)))
 		po["inbound"] = json.Value(json.Boolean(ps.inbound))
 		po["start_height"] = json.Value(json.Integer(i64(ps.start_height)))
 		po["bytes_sent"] = json.Value(json.Integer(ps.bytes_sent))
