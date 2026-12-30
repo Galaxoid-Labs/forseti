@@ -24,27 +24,19 @@ hash_to_hex :: proc(h: Hash256) -> string {
 
 // Build a minimal coinbase transaction.
 make_coinbase :: proc(height: int, allocator := context.temp_allocator, value: i64 = 50 * 100_000_000, extra_nonce: u32 = 0) -> wire.Tx {
-	// Coinbase script: push height as script number
-	height_bytes: [4]byte
-	height_bytes[0] = byte(height & 0xff)
-	height_bytes[1] = byte((height >> 8) & 0xff)
-	height_bytes[2] = byte((height >> 16) & 0xff)
-	height_bytes[3] = byte((height >> 24) & 0xff)
-
-	// Build script_sig: OP_PUSH3 <height_le_3bytes> (BIP34 style), plus an
-	// optional extra-nonce push so fork-test branches get distinct txids.
-	script_sig := make([]byte, extra_nonce == 0 ? 4 : 9, allocator)
-	script_sig[0] = 0x03 // push 3 bytes
-	script_sig[1] = height_bytes[0]
-	script_sig[2] = height_bytes[1]
-	script_sig[3] = height_bytes[2]
-	if extra_nonce != 0 {
-		script_sig[4] = 0x04 // push 4 bytes
-		script_sig[5] = byte(extra_nonce)
-		script_sig[6] = byte(extra_nonce >> 8)
-		script_sig[7] = byte(extra_nonce >> 16)
-		script_sig[8] = byte(extra_nonce >> 24)
-	}
+	// Coinbase scriptSig: the BIP34 height exactly as consensus requires it
+	// (CScript() << height), then a 4-byte extra-nonce push — always present so
+	// the script meets the 2-byte coinbase minimum at heights 0..16 (where the
+	// height is a single opcode) and fork-test branches get distinct txids.
+	hbuf: [9]byte
+	hn := bip34_height_script(height, &hbuf)
+	script_sig := make([]byte, hn + 5, allocator)
+	copy(script_sig, hbuf[:hn])
+	script_sig[hn] = 0x04 // push 4 bytes
+	script_sig[hn + 1] = byte(extra_nonce)
+	script_sig[hn + 2] = byte(extra_nonce >> 8)
+	script_sig[hn + 3] = byte(extra_nonce >> 16)
+	script_sig[hn + 4] = byte(extra_nonce >> 24)
 
 	inputs := make([]wire.Tx_In, 1, allocator)
 	inputs[0] = wire.Tx_In {
@@ -764,4 +756,128 @@ test_work_from_bits :: proc(t: ^testing.T) {
 	hard := work_from_bits(0x1b0404cb)
 	easy := work_from_bits(0x1d00ffff)
 	testing.expect(t, u256_compare(hard, easy) > 0, "harder target must carry more work")
+}
+
+// Regression (2026-12 audit): CVE-2012-2459. [a, b, c] and [a, b, c, c] have
+// the same Merkle root; the second must be flagged as mutated so a block with
+// a duplicated tail is discarded as "wrong bytes" rather than validated.
+@(test)
+test_merkle_mutation_detected :: proc(t: ^testing.T) {
+	a, b, c: crypto.Hash256
+	a[0] = 1
+	b[0] = 2
+	c[0] = 3
+	root3, mut3 := crypto.merkle_root_checked({a, b, c})
+	root4, mut4 := crypto.merkle_root_checked({a, b, c, c})
+	testing.expect(t, root3 == root4, "duplicated tail must reproduce the root (that is the attack)")
+	testing.expect(t, !mut3, "honest list is not mutated")
+	testing.expect(t, mut4, "duplicated tail must be flagged")
+	// Deeper level: [a,b,c,d,e,f] vs [a,b,c,d,e,f,e,f]
+	d, e, f: crypto.Hash256
+	d[0] = 4
+	e[0] = 5
+	f[0] = 6
+	root6, mut6 := crypto.merkle_root_checked({a, b, c, d, e, f})
+	root8, mut8 := crypto.merkle_root_checked({a, b, c, d, e, f, e, f})
+	testing.expect(t, root6 == root8 && !mut6 && mut8, "duplicated subtree at an inner level must be flagged")
+	testing.expect(t, crypto.merkle_root({a, b, c}) == root3, "plain merkle_root unchanged")
+}
+
+@(test)
+test_tx_sanity_audit_rules :: proc(t: ^testing.T) {
+	prev: crypto.Hash256
+	prev[0] = 0x11
+	mk :: proc(ins: []wire.Tx_In) -> wire.Tx {
+		outs := make([]wire.Tx_Out, 1, context.temp_allocator)
+		spk := make([]byte, 1, context.temp_allocator)
+		spk[0] = 0x51
+		outs[0] = wire.Tx_Out{value = 1, script_pubkey = spk}
+		return wire.Tx{version = 2, inputs = ins, outputs = outs}
+	}
+	// duplicate inputs (small and large paths)
+	dup := mk({{previous_output = {hash = prev, index = 0}}, {previous_output = {hash = prev, index = 0}}})
+	testing.expect_value(t, check_tx_sanity(&dup), Consensus_Error.Bad_Tx_Duplicate_Inputs)
+	many := make([]wire.Tx_In, 40, context.temp_allocator)
+	for i in 0 ..< 40 { many[i].previous_output = {hash = prev, index = u32(i)} }
+	ok_many := mk(many)
+	testing.expect_value(t, check_tx_sanity(&ok_many), Consensus_Error.None)
+	many[39].previous_output.index = 7
+	testing.expect_value(t, check_tx_sanity(&ok_many), Consensus_Error.Bad_Tx_Duplicate_Inputs)
+	// same txid, different index is fine
+	two_outs := mk({{previous_output = {hash = prev, index = 0}}, {previous_output = {hash = prev, index = 1}}})
+	testing.expect_value(t, check_tx_sanity(&two_outs), Consensus_Error.None)
+	// null prevout in a non-coinbase
+	null_in := mk({{previous_output = {hash = prev, index = 0}}, {previous_output = {index = 0xffffffff}}})
+	testing.expect_value(t, check_tx_sanity(&null_in), Consensus_Error.Bad_Tx_Prevout_Null)
+	// coinbase scriptSig length 2..100
+	cb_short := mk({{previous_output = {index = 0xffffffff}, script_sig = []byte{0x51}}})
+	testing.expect_value(t, check_tx_sanity(&cb_short), Consensus_Error.Bad_Coinbase_Length)
+	long_sig := make([]byte, 101, context.temp_allocator)
+	cb_long := mk({{previous_output = {index = 0xffffffff}, script_sig = long_sig}})
+	testing.expect_value(t, check_tx_sanity(&cb_long), Consensus_Error.Bad_Coinbase_Length)
+	cb_ok := mk({{previous_output = {index = 0xffffffff}, script_sig = long_sig[:100]}})
+	testing.expect_value(t, check_tx_sanity(&cb_ok), Consensus_Error.None)
+	// BIP34 height encoding matches Core's CScript() << height
+	buf: [9]byte
+	testing.expect(t, bip34_height_script(0, &buf) == 1 && buf[0] == 0x00, "height 0 -> OP_0")
+	testing.expect(t, bip34_height_script(16, &buf) == 1 && buf[0] == 0x60, "height 16 -> OP_16")
+	testing.expect(t, bip34_height_script(17, &buf) == 2 && buf[0] == 1 && buf[1] == 17, "height 17 -> push 1")
+	testing.expect(t, bip34_height_script(128, &buf) == 3 && buf[0] == 2 && buf[1] == 0x80 && buf[2] == 0, "height 128 needs a sign byte")
+	testing.expect(t, bip34_height_script(227_931, &buf) == 4 && buf[0] == 3 && buf[1] == 0x5b && buf[2] == 0x7a && buf[3] == 0x03, "mainnet BIP34 height")
+}
+
+// Audit regression: P2SH and witness sigops count toward the block limit.
+@(test)
+test_input_sigop_cost :: proc(t: ^testing.T) {
+	// 2-of-3 multisig script: OP_2 <33> <33> <33> OP_3 OP_CHECKMULTISIG
+	ms := make([dynamic]byte, 0, 110, context.temp_allocator)
+	append(&ms, 0x52)
+	for _ in 0 ..< 3 {
+		append(&ms, 33)
+		for _ in 0 ..< 33 { append(&ms, 0x02) }
+	}
+	append(&ms, 0x53, 0xae)
+	testing.expect_value(t, count_sigops_accurate(ms[:]), 3)
+	testing.expect_value(t, count_legacy_sigops(ms[:]), 20)
+	// CHECKMULTISIG without a preceding small int counts 20; truncated push stops the count.
+	testing.expect_value(t, count_sigops_accurate([]byte{0xae, 0xac}), 21)
+	testing.expect_value(t, count_sigops_accurate([]byte{0xac, 0x4c}), 1)
+
+	p2sh := []byte{0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0x87}
+	p2wpkh := []byte{0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+	p2wsh := make([]byte, 34, context.temp_allocator)
+	p2wsh[0] = 0x00
+	p2wsh[1] = 0x20
+	p2tr := make([]byte, 34, context.temp_allocator)
+	p2tr[0] = 0x51
+	p2tr[1] = 0x20
+
+	// scriptSig for P2SH multisig: OP_0 <sig> <sig> PUSHDATA1 <redeem>
+	sig_ms := make([dynamic]byte, 0, 200, context.temp_allocator)
+	append(&sig_ms, 0x00, 0x01, 0xAA, 0x01, 0xBB, 0x4c, u8(len(ms)))
+	append(&sig_ms, ..ms[:])
+	// scriptSig for P2SH-P2WPKH: a single push of the 22-byte witness program
+	sig_nested := make([dynamic]byte, 0, 24, context.temp_allocator)
+	append(&sig_nested, u8(len(p2wpkh)))
+	append(&sig_nested, ..p2wpkh)
+
+	one :: proc(script_sig, spk: []byte, wit: [][]byte, p2sh_flag, wit_flag: bool) -> int {
+		tx := wire.Tx {
+			version = 2,
+			inputs  = []wire.Tx_In{{script_sig = script_sig}},
+			witness = [][][]byte{wit},
+		}
+		spent := []wire.Tx_Out{{value = 1, script_pubkey = spk}}
+		return tx_input_sigop_cost(&tx, spent, p2sh_flag, wit_flag)
+	}
+
+	testing.expect_value(t, one(sig_ms[:], p2sh, nil, true, true), 12)       // 3 keys x4
+	testing.expect_value(t, one(sig_ms[:], p2sh, nil, false, true), 0)       // before BIP16
+	testing.expect_value(t, one(nil, p2wpkh, [][]byte{{1}, {2}}, true, true), 1)
+	testing.expect_value(t, one(nil, p2wpkh, [][]byte{{1}, {2}}, true, false), 0) // before segwit
+	testing.expect_value(t, one(nil, p2wsh, [][]byte{{}, {1}, ms[:]}, true, true), 3)
+	testing.expect_value(t, one(sig_nested[:], p2sh, [][]byte{{1}, {2}}, true, true), 1)
+	testing.expect_value(t, one(nil, p2tr, [][]byte{{1}}, true, true), 0)
+	// A scriptSig that is not push-only yields no P2SH redeem script.
+	testing.expect_value(t, one([]byte{0xac}, p2sh, nil, true, true), 0)
 }

@@ -28,6 +28,31 @@ Control_Action :: enum {
 	Submit_Block,  // submitblock: validate+connect on the P2P thread, then announce
 	Submit_Header, // submitheader: header-only acceptance into the block index
 	Get_Block_From_Peer, // getblockfrompeer: send a getdata(block) to one peer
+	Ping_All,            // ping RPC: queue a ping to every peer (sockets belong to the P2P thread)
+}
+
+// Completion record for a control request whose caller may give up waiting
+// (timeout). Heap-allocated and reference-counted — one reference for the
+// waiting RPC thread, one for the P2P drain — so whichever side finishes last
+// frees it. The previous scheme pointed the request at a semaphore and result
+// on the RPC handler's STACK: after a timeout the handler returned and the P2P
+// thread later wrote the result and posted the semaphore into a dead frame.
+Control_Wait :: struct {
+	done:   sync.Sema,
+	result: i64,
+	refs:   i32,
+}
+
+control_wait_new :: proc() -> ^Control_Wait {
+	w := new(Control_Wait)
+	w.refs = 2
+	return w
+}
+
+control_wait_release :: proc(w: ^Control_Wait) {
+	if w != nil && sync.atomic_sub(&w.refs, 1) == 1 {
+		free(w)
+	}
 }
 
 // Cross-thread node-control request (RPC thread → P2P event loop). Optional
@@ -41,8 +66,9 @@ Control_Request :: struct {
 	hash:    Hash256,
 	height:  int,
 	block:   ^wire.Block,        // Submit_Block/Submit_Header: caller-owned, valid until done posts
-	done:    ^sync.Sema, // optional: posted when the action completes
-	result:  ^i64,       // optional: action-specific result
+	done:    ^sync.Sema, // optional: posted when the action completes (caller MUST wait without timeout)
+	result:  ^i64,       // optional: action-specific result (same lifetime rule as done)
+	wait:    ^Control_Wait, // optional: refcounted completion for callers that can time out
 }
 
 // Submit_Block result codes (negative values are -Chain_Error ordinals).
@@ -93,6 +119,7 @@ Conn_Manager :: struct {
 	last_header_refresh: i64,
 	// Zombie peers: destroyed but not yet freed (deferred to avoid use-after-free in nbio callbacks).
 	zombie_peers:       [dynamic]^Peer,
+	zombie_peers_aged:  [dynamic]^Peer, // zombies that have survived one full tick; freed on the next
 	// Cross-thread tx relay queue (RPC thread pushes, P2P thread drains).
 	relay_mutex:        sync.Mutex,
 	relay_queue:        [dynamic]Relay_Item,
@@ -192,6 +219,10 @@ conn_manager_destroy :: proc(cm: ^Conn_Manager) {
 		_peer_free(peer)
 	}
 	delete(cm.zombie_peers)
+	for peer in cm.zombie_peers_aged {
+		_peer_free(peer)
+	}
+	delete(cm.zombie_peers_aged)
 
 	for addr in cm.useless_addrs {
 		delete(addr)
@@ -355,14 +386,28 @@ conn_manager_shutdown :: proc(cm: ^Conn_Manager) {
 
 // Periodic timer callback — handles ping, header refresh, stall checks.
 _on_periodic_timer :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
+	// Node lock: this callback mutates state RPC threads read (see chain/node_lock.odin).
+	chain.node_lock()
+	defer chain.node_unlock()
 	_drain_control_queue(cm)
 	if cm.shutdown {
 		return
 	}
 
-	// Free zombie peers from previous tick (safe now — nbio callbacks have fired).
-	for peer in cm.zombie_peers {
+	// Free zombie peers in two generations. A peer's recv buffer lives INSIDE
+	// the Peer struct and its send buffer is owned by it; on io_uring the
+	// cancellation of an in-flight recv/send is asynchronous, so the kernel can
+	// still write into / read from those buffers after peer_destroy returns.
+	// Freeing on the very next tick left a window of anywhere from 1 s down to
+	// microseconds (peer destroyed just before the tick) — a kernel write into
+	// freed heap. A zombie now survives at least one FULL tick interval (>= 1 s
+	// and many event-loop turns) before its memory is released.
+	for peer in cm.zombie_peers_aged {
 		_peer_free(peer)
+	}
+	clear(&cm.zombie_peers_aged)
+	for peer in cm.zombie_peers {
+		append(&cm.zombie_peers_aged, peer)
 	}
 	clear(&cm.zombie_peers)
 
@@ -446,6 +491,15 @@ _on_periodic_timer :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
 				append(&timeout_peers, id)
 			case peer.send_op != nil && now - peer.send_started_at > SEND_TIMEOUT_SECS:
 				// A send has been in-flight too long — peer isn't draining.
+				append(&timeout_peers, id)
+			case peer.send_overflow:
+				// Asked for more than it reads: send queue hit MAX_SEND_QUEUE_BYTES.
+				append(&timeout_peers, id)
+			case peer.connect_op == nil && peer.state != .Active && now - peer.connected_at > VERSION_HANDSHAKE_TIMEOUT_SECS:
+				// Connected but never completed version/verack. (last_recv stays 0
+				// until the first message, so the inactivity rule above never
+				// fired for a peer that accepts TCP and then says nothing — it
+				// held an outbound slot for as long as it liked.)
 				append(&timeout_peers, id)
 			}
 		}
@@ -554,6 +608,9 @@ _conn_manager_start_listener :: proc(cm: ^Conn_Manager) {
 
 // Callback when an inbound connection is accepted.
 _on_accept :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
+	// Node lock: this callback mutates state RPC threads read (see chain/node_lock.odin).
+	chain.node_lock()
+	defer chain.node_unlock()
 	if cm.shutdown {
 		return
 	}
@@ -646,6 +703,12 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 
 	log.infof("Starting connection manager (network: %s)", cm.params.name)
 
+	// Hold the node lock for setup and teardown (both touch the peer map and
+	// chain state); it is released only while the event loop runs, where each
+	// callback takes it for its own duration.
+	chain.node_lock()
+	defer chain.node_unlock()
+
 	// Acquire the event loop for this thread.
 	el_err := nbio.acquire_thread_event_loop()
 	if el_err != nil {
@@ -713,7 +776,9 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 	nbio.timeout_poly(1 * time.Second, cm, _on_periodic_timer)
 
 	// Run the event loop until shutdown.
+	chain.node_unlock()
 	nbio.run_until(&cm.shutdown)
+	chain.node_lock()
 
 	// Remember the block-relay peers for the next start.
 	anchors_save(cm)
@@ -724,18 +789,24 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 	for _, peer in cm.peers {
 		peer_destroy(peer)
 	}
-	// Also free zombies that were waiting for the next tick.
-	for peer in cm.zombie_peers {
-		_peer_free(peer)
-	}
-	clear(&cm.zombie_peers)
-
 	// Clear the loop pointer before releasing so cross-thread wake_up can
 	// never target a dead kqueue.
 	sync.mutex_lock(&cm.event_loop_mu)
 	cm.event_loop = nil
 	sync.mutex_unlock(&cm.event_loop_mu)
 	nbio.release_thread_event_loop()
+
+	// Free zombies only AFTER the event loop (the io_uring ring) is gone: no
+	// kernel operation can touch their buffers any more. The peers still in
+	// cm.peers are freed by conn_manager_destroy.
+	for peer in cm.zombie_peers {
+		_peer_free(peer)
+	}
+	clear(&cm.zombie_peers)
+	for peer in cm.zombie_peers_aged {
+		_peer_free(peer)
+	}
+	clear(&cm.zombie_peers_aged)
 	log.info("Connection manager shutting down.")
 }
 
@@ -877,6 +948,15 @@ _drain_control_queue :: proc(cm: ^Conn_Manager) {
 			if req.result != nil {
 				req.result^ = i64(cm.chain.last_flush_height)
 			}
+			if req.wait != nil {
+				req.wait.result = i64(cm.chain.last_flush_height)
+			}
+		case .Ping_All:
+			for _, peer in cm.peers {
+				if peer.state == .Active {
+					peer_send_ping(peer)
+				}
+			}
 		case .Submit_Block:
 			res := SUBMIT_OK
 			hash := wire.block_header_hash(&req.block.header)
@@ -920,6 +1000,10 @@ _drain_control_queue :: proc(cm: ^Conn_Manager) {
 		if req.done != nil {
 			sync.sema_post(req.done)
 		}
+		if req.wait != nil {
+			sync.sema_post(&req.wait.done)
+			control_wait_release(req.wait)
+		}
 	}
 	delete(pending)
 }
@@ -932,6 +1016,38 @@ _conn_manager_dispatch :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, cmd: string,
 		sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
 		conn_manager_remove_peer(cm, peer_id)
 		return
+	}
+
+	// Handshake gate (Bitcoin Core ProcessMessage). Nothing but `version` is
+	// processed before the peer's version, and nothing but the negotiation
+	// messages before the handshake completes. Without this, a peer that had
+	// sent NOTHING could drive headers/block/tx/getdata/addr/cmpctblock
+	// handlers — every remote parsing bug was reachable pre-handshake.
+	{
+		peer, found := cm.peers[peer_id]
+		if !found {
+			return
+		}
+		if cmd == wire.CMD_VERSION {
+			if peer.got_version {
+				log.debugf("Peer %d sent a duplicate version — disconnecting", peer_id)
+				sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
+				conn_manager_remove_peer(cm, peer_id)
+				return
+			}
+		} else if !peer.got_version {
+			log.debugf("Peer %d sent %q before version — disconnecting", peer_id, cmd)
+			sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
+			conn_manager_remove_peer(cm, peer_id)
+			return
+		} else if peer.state != .Active {
+			switch cmd {
+			case wire.CMD_VERACK, wire.CMD_WTXIDRELAY, wire.CMD_SENDADDRV2:
+			// negotiation — allowed between version and verack
+			case:
+				return // ignore everything else until the handshake completes
+			}
+		}
 	}
 
 	switch cmd {
@@ -1015,6 +1131,15 @@ _conn_manager_handle_version :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payloa
 		return
 	}
 
+	// Core: MAX_SUBVERSION_LENGTH = 256. Uncapped, each version message could
+	// pin a 32 MB user-agent clone.
+	if len(ver.user_agent) > MAX_USER_AGENT_LENGTH {
+		log.debugf("Peer %d: oversized user agent (%d bytes) — disconnecting", peer_id, len(ver.user_agent))
+		conn_manager_remove_peer(cm, peer_id)
+		return
+	}
+
+	peer.got_version = true
 	peer.version = ver.version
 	peer.services = ver.services
 	peer.user_agent = strings.clone(ver.user_agent)
@@ -1089,6 +1214,11 @@ _conn_manager_handle_verack :: proc(cm: ^Conn_Manager, peer_id: Peer_Id) {
 				peer_id, peer.start_height, our_height, peer.user_agent)
 			_mark_addr_useless(cm, peer.address)
 			sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
+			// Actually drop it. Without this the peer stayed in cm.peers in
+			// Handshake_Complete forever — counted as an outbound slot, never
+			// Active, never timed out while it kept pinging. Eight such peers
+			// left the node with zero usable outbound connections.
+			conn_manager_remove_peer(cm, peer_id)
 			return
 		}
 
@@ -1162,7 +1292,12 @@ _conn_manager_handle_block :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload:
 		return
 	}
 
-	sync_handle_block(&cm.sync_mgr, peer_id, &block, &cm.peers)
+	if !sync_handle_block(&cm.sync_mgr, peer_id, &block, &cm.peers) {
+		// The transactions do not belong to the header: mutated or stripped.
+		// Nothing was staged; the block is requeued for another peer.
+		sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
+		conn_manager_remove_peer(cm, peer_id)
+	}
 }
 
 _conn_manager_handle_inv :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
@@ -1294,6 +1429,44 @@ _conn_manager_handle_tx :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []
 }
 
 // Handle inbound getdata: serve txs from mempool.
+// Serve queued block requests for `peer` while its send queue is below the
+// soft limit. Called when a getdata arrives and again from the send-complete
+// callback, so a peer is fed blocks only as fast as it reads them.
+conn_manager_serve_getdata_blocks :: proc(cm: ^Conn_Manager, peer: ^Peer) {
+	for peer.getdata_head < len(peer.getdata_blocks) {
+		if peer.state == .Disconnected || peer.send_overflow {
+			return
+		}
+		if peer.send_queued_bytes >= SEND_QUEUE_SOFT_LIMIT {
+			return // resume from _on_send once the peer has read some
+		}
+		hash := peer.getdata_blocks[peer.getdata_head]
+		peer.getdata_head += 1
+
+		idx_entry, known := cm.chain.block_index.entries[hash]
+		if !known || .Has_Data not_in idx_entry.status {
+			continue
+		}
+		loc := storage.Block_Location{
+			file_num    = idx_entry.file_num,
+			data_offset = idx_entry.data_offset,
+			data_size   = idx_entry.data_size,
+		}
+		// Heap, freed right after queuing (peer_send_message copies into the
+		// framed message): this can run from the send callback, where nothing
+		// resets the temp allocator between calls.
+		raw, rerr := storage.block_db_read_raw(&cm.chain.block_db, loc, context.allocator)
+		if rerr != .None {
+			continue
+		}
+		peer_send_message(peer, wire.CMD_BLOCK, raw)
+		delete(raw)
+	}
+	// Fully served: reset so the array does not grow across requests.
+	clear(&peer.getdata_blocks)
+	peer.getdata_head = 0
+}
+
 _conn_manager_handle_getdata :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
 	r := wire.reader_init(payload)
 	gd_msg, err := wire.deserialize_getdata(&r, context.temp_allocator)
@@ -1345,18 +1518,17 @@ _conn_manager_handle_getdata :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payloa
 					continue
 				}
 			}
-			loc := storage.Block_Location{
-				file_num    = idx_entry.file_num,
-				data_offset = idx_entry.data_offset,
-				data_size   = idx_entry.data_size,
+			// Blocks are NOT read and queued here. Reading every requested
+			// block into memory inside this one handler let a single getdata
+			// (50,000 entries, same hash repeated) queue ~100 GB and block the
+			// P2P thread throughout. Queue the hashes; they are served a few at
+			// a time as the peer's send queue drains.
+			if len(peer.getdata_blocks) - peer.getdata_head < MAX_PENDING_GETDATA_BLOCKS {
+				append(&peer.getdata_blocks, iv.hash)
 			}
-			raw, rerr := storage.block_db_read_raw(&cm.chain.block_db, loc, context.temp_allocator)
-			if rerr != .None {
-				continue
-			}
-			peer_send_message(peer, wire.CMD_BLOCK, raw)
 		}
 	}
+	conn_manager_serve_getdata_blocks(cm, peer)
 }
 
 // Serve an inbound getheaders (Bitcoin Core semantics): find the fork point
@@ -1616,6 +1788,13 @@ _conn_manager_handle_getblocktxn :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, pa
 	if !known || .Has_Data not_in idx_entry.status {
 		return
 	}
+	// Core MAX_BLOCKTXN_DEPTH: only recent blocks. Without a depth limit a
+	// 34-byte request forced a full read + deserialize of ANY historical block
+	// on the P2P thread.
+	_, tip_height := chain.chain_tip(cm.chain)
+	if idx_entry.height < tip_height - MAX_BLOCKTXN_DEPTH {
+		return
+	}
 
 	// Read the full block from flat files.
 	loc := storage.Block_Location{
@@ -1631,10 +1810,13 @@ _conn_manager_handle_getblocktxn :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, pa
 	// Extract requested txs.
 	txs := make([]wire.Tx, len(msg.indices), context.temp_allocator)
 	for i in 0 ..< len(msg.indices) {
-		idx := int(msg.indices[i])
-		if idx >= len(block.txs) {
+		// Compare unsigned: int(u64) of a value >= 2^63 is negative, passes
+		// a signed `>= len` test, and then panics on the index. (The decoder
+		// now also caps indexes at 16 bits.)
+		if msg.indices[i] >= u64(len(block.txs)) {
 			return // Invalid index — abort.
 		}
+		idx := int(msg.indices[i])
 		txs[i] = block.txs[idx]
 	}
 

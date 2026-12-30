@@ -80,6 +80,12 @@ read_block_undo :: proc(undo_files: ^storage.Flat_File_Manager, entry: ^Block_In
 	if cs_err != nil {
 		return {}, .Undo_Data_Corrupt
 	}
+	// A coin record is at least 36 bytes (outpoint); a count the remaining
+	// bytes cannot hold means a corrupt rev file — report it instead of
+	// reaching make() with a garbage (possibly negative) length.
+	if wire.check_element_count(&r, coin_count_u64, 36) != nil {
+		return {}, .Undo_Data_Corrupt
+	}
 	coin_count := int(coin_count_u64)
 
 	spent_coins := make([]Undo_Coin, coin_count, allocator)

@@ -45,6 +45,7 @@ Esplora_Server :: struct {
 	params:     ^consensus.Chain_Params,
 	cm:         ^p2p.Conn_Manager,
 	running:    bool,
+	stopped:    bool, // first esplora_server_stop wins (atomic CAS)
 	port:       int,
 	bind_addr:  tcp.IP4_Address,
 	bind_set:   bool,
@@ -92,6 +93,11 @@ esplora_server_start :: proc(srv: ^Esplora_Server) -> bool {
 esplora_server_stop :: proc(srv: ^Esplora_Server) {
 	target := srv.shared != nil ? srv.shared : srv
 	target.running = false
+	// Idempotent — see rpc_server_stop: a repeated close(listener) lands on a
+	// reused fd number (LevelDB table file) and breaks the final flush.
+	if _, first := sync.atomic_compare_exchange_strong(&target.stopped, false, true); !first {
+		return
+	}
 	addr := target.bind_set && target.bind_addr != (tcp.IP4_Address{0, 0, 0, 0}) ? target.bind_addr : tcp.IP4_Loopback
 	if dummy, derr := tcp.dial_tcp(tcp.Endpoint{address = addr, port = target.port}); derr == nil {
 		tcp.close(dummy)
@@ -126,8 +132,10 @@ esplora_server_run :: proc(srv: ^Esplora_Server) {
 
 	// Drain: teardown follows, so a handler mid-LevelDB-read when the DB closes
 	// is a use-after-free (same rationale as rpc_server_run).
+	// shutdown(), not close() — see rpc_server_run (wakes blocked recv on Linux,
+	// and avoids double-closing an fd its connection thread also closes).
 	sync.mutex_lock(&srv.conn_mutex)
-	for s in srv.conns { tcp.close(s) }
+	for s in srv.conns { tcp.shutdown(s, .Both) }
 	sync.mutex_unlock(&srv.conn_mutex)
 	for _ in 0 ..< 500 {
 		sync.mutex_lock(&srv.conn_mutex)
@@ -164,7 +172,13 @@ _esplora_serve_connection :: proc(data: rawptr) {
 		free_all(context.temp_allocator)
 		method, path, body, want_close, ok := _read_http_rest(client)
 		if !ok { return }
+		if !shared.running { return } // stopped while blocked in the read
+		// Node lock for the whole route: handlers read the coins cache,
+		// mempool, block index and address index that the P2P thread mutates.
+		// Released before the response is written to the (possibly slow) client.
+		chain.node_lock()
 		status, ctype, resp := _esplora_route(&local, method, path, body)
+		chain.node_unlock()
 		if !_esplora_send(client, status, ctype, resp, want_close) { return }
 		if want_close { return }
 	}

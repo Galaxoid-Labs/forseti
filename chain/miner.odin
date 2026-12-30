@@ -44,18 +44,12 @@ mine_block :: proc(cs: ^Chain_State, selected: []Mine_Tx, total_fees: i64, coinb
 	// Coinbase: BIP34 height push + marker, single payout + witness commitment.
 	height_push := make([dynamic]byte, 0, 8, context.temp_allocator)
 	{
-		// Minimal CScriptNum push of the height.
-		h := height
-		num := make([dynamic]byte, 0, 5, context.temp_allocator)
-		for h > 0 {
-			append(&num, byte(h & 0xff))
-			h >>= 8
-		}
-		if len(num) > 0 && num[len(num) - 1] & 0x80 != 0 {
-			append(&num, 0)
-		}
-		append(&height_push, byte(len(num)))
-		append(&height_push, ..num[:])
+		// BIP34 height exactly as Core encodes it (CScript() << nHeight):
+		// OP_1..OP_16 for heights 1..16, else a minimal CScriptNum push. A
+		// plain push of 0x01 at height 1 is rejected by Core ("bad-cb-height").
+		hbuf: [9]byte
+		hn := consensus.bip34_height_script(height, &hbuf)
+		append(&height_push, ..hbuf[:hn])
 		append(&height_push, "/forseti/")
 	}
 

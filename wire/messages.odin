@@ -116,6 +116,7 @@ deserialize_inv :: proc(r: ^Wire_Reader, allocator := context.allocator) -> (msg
 	if count > MAX_INV_SIZE {
 		return {}, .Payload_Too_Large
 	}
+	check_element_count(r, count, 36) or_return // u32 type + 32-byte hash
 	msg.inventory = make([]Inv_Vector, int(count), allocator)
 	for i in 0 ..< int(count) {
 		msg.inventory[i] = deserialize_inv_vector(r) or_return

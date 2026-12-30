@@ -90,7 +90,7 @@ addr_manager_get_random :: proc(am: ^Addr_Manager, count: int, allocator := cont
 	sync.mutex_lock(&am.mutex)
 	defer sync.mutex_unlock(&am.mutex)
 	n := min(count, len(am.addresses))
-	if n == 0 {
+	if n <= 0 {
 		return nil
 	}
 

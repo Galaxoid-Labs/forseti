@@ -21,6 +21,7 @@ Peer :: struct {
 	version:        i32,
 	services:       u64,
 	user_agent:     string,
+	got_version:    bool, // peer's version message processed (handshake gate; a second one disconnects)
 	start_height:   i32,
 	send_headers:   bool,
 	last_ping:      i64, // unix timestamp
@@ -57,6 +58,11 @@ Peer :: struct {
 	send_op:        ^nbio.Operation, // pending send operation (for cancel on destroy)
 	send_started_at: i64,   // unix ts a send went in-flight; drives SEND_TIMEOUT_SECS in the tick
 	send_queue:     [dynamic][]byte, // queued outbound messages (owned bytes)
+	send_queue_head: int,            // index of the next message to send (consumed prefix is compacted lazily)
+	send_queued_bytes: int,          // bytes waiting in send_queue (not counting the in-flight message)
+	send_overflow:  bool,            // queue exceeded MAX_SEND_QUEUE_BYTES — the tick disconnects
+	getdata_blocks: [dynamic]Hash256, // block getdata items not yet served (served as the send queue drains)
+	getdata_head:   int,
 	sending:        bool,  // whether an async send is in-flight
 	sending_msg:    []byte, // the message currently being sent (for freeing in callback)
 	cm:             ^Conn_Manager, // back-reference for callbacks
@@ -123,6 +129,9 @@ peer_start_connect :: proc(cm: ^Conn_Manager, address: string, port: int, peer_i
 
 // Callback when async dial completes.
 _on_connect :: proc(op: ^nbio.Operation, peer: ^Peer) {
+	// Node lock: this callback mutates state RPC threads read (see chain/node_lock.odin).
+	chain.node_lock()
+	defer chain.node_unlock()
 	peer.connect_op = nil // this dial is completing; nothing to cancel anymore
 	if op.dial.err != nil {
 		log.debugf("Connection to %s failed: %v", peer.address, op.dial.err)
@@ -183,6 +192,9 @@ _peer_start_recv :: proc(peer: ^Peer) {
 
 // Callback when async recv completes.
 _on_recv :: proc(op: ^nbio.Operation, peer: ^Peer) {
+	// Node lock: this callback mutates state RPC threads read (see chain/node_lock.odin).
+	chain.node_lock()
+	defer chain.node_unlock()
 	peer.recv_op = nil // Operation is completing, no longer pending.
 	if peer.state == .Disconnected {
 		return
@@ -465,6 +477,7 @@ _peer_send_raw :: proc(peer: ^Peer, data: []byte) {
 	msg := make([]byte, len(data))
 	copy(msg, data)
 	append(&peer.send_queue, msg)
+	peer.send_queued_bytes += len(msg)
 	if !peer.sending {
 		_peer_flush_send_queue(peer)
 	}
@@ -494,8 +507,19 @@ peer_send_message :: proc(peer: ^Peer, command: string, payload: []byte) -> Net_
 	} else {
 		msg = wire.build_message(peer.network_magic, command, payload)
 	}
+	// Hard cap on what one peer can make us buffer. A peer that requests
+	// faster than it reads (or never reads) used to grow this queue without
+	// bound — one 1.8 MB getdata for 50,000 blocks queued ~100 GB. Past the cap
+	// we stop queueing and flag the peer; the 1 Hz tick disconnects it (not
+	// here: callers are mid-iteration over the peer map).
+	if peer.send_queued_bytes + len(msg) > MAX_SEND_QUEUE_BYTES {
+		delete(msg)
+		peer.send_overflow = true
+		return .Send_Failed
+	}
 	// msg is owned []byte — append to send queue.
 	append(&peer.send_queue, msg)
+	peer.send_queued_bytes += len(msg)
 
 	// If not currently sending, start flushing.
 	if !peer.sending {
@@ -506,14 +530,20 @@ peer_send_message :: proc(peer: ^Peer, command: string, payload: []byte) -> Net_
 
 // Start sending the next message in the queue.
 _peer_flush_send_queue :: proc(peer: ^Peer) {
-	if len(peer.send_queue) == 0 {
+	if peer.send_queue_head >= len(peer.send_queue) {
+		clear(&peer.send_queue)
+		peer.send_queue_head = 0
+		peer.send_queued_bytes = 0
 		peer.sending = false
 		return
 	}
 
-	// Pop front message.
-	msg := peer.send_queue[0]
-	ordered_remove(&peer.send_queue, 0)
+	// Pop front message. Head index instead of ordered_remove(0): that shifted
+	// the whole queue on every message (O(n^2) for a long queue).
+	msg := peer.send_queue[peer.send_queue_head]
+	peer.send_queue[peer.send_queue_head] = nil
+	peer.send_queue_head += 1
+	peer.send_queued_bytes -= len(msg)
 
 	peer.sending = true
 	peer.sending_msg = msg
@@ -534,6 +564,9 @@ _peer_flush_send_queue :: proc(peer: ^Peer) {
 
 // Callback when async send completes.
 _on_send :: proc(op: ^nbio.Operation, peer: ^Peer) {
+	// Node lock: this callback mutates state RPC threads read (see chain/node_lock.odin).
+	chain.node_lock()
+	defer chain.node_unlock()
 	peer.send_op = nil // this op is completing; nothing to cancel anymore
 	peer.send_started_at = 0 // clear the send deadline — nothing in-flight now
 	// If peer was destroyed, sending_msg was already freed — bail out.
@@ -558,6 +591,12 @@ _on_send :: proc(op: ^nbio.Operation, peer: ^Peer) {
 
 	// Send next queued message.
 	_peer_flush_send_queue(peer)
+
+	// The queue drained a little: serve more of this peer's pending block
+	// requests (they are fed in as the peer actually reads).
+	if peer.state != .Disconnected && peer.getdata_head < len(peer.getdata_blocks) {
+		conn_manager_serve_getdata_blocks(peer.cm, peer)
+	}
 }
 
 // Mark peer as disconnected and close socket. Frees send resources but does NOT
@@ -597,16 +636,20 @@ peer_destroy :: proc(peer: ^Peer) {
 
 	// Free any unsent messages in the queue.
 	for msg in peer.send_queue {
-		delete(msg)
+		delete(msg) // consumed slots are nil — delete(nil) is a no-op
 	}
 	delete(peer.send_queue)
+	peer.send_queue = nil
+	peer.send_queue_head = 0
+	peer.send_queued_bytes = 0
+	delete(peer.getdata_blocks)
+	peer.getdata_blocks = nil
+	peer.getdata_head = 0
 
-	// Free the in-flight send message. Safe to free here: we cancelled the send
-	// op above, so nbio will suppress _on_send (which would otherwise free it).
-	if peer.sending_msg != nil {
-		delete(peer.sending_msg)
-		peer.sending_msg = nil
-	}
+	// The in-flight send buffer is NOT freed here. Cancelling an io_uring op
+	// is asynchronous: until the cancellation lands the kernel may still be
+	// reading this buffer. It is released in _peer_free, which runs only after
+	// the peer has aged on the zombie list.
 
 	// Clean up v2 transport.
 	if peer.v2 != nil {
@@ -618,6 +661,10 @@ peer_destroy :: proc(peer: ^Peer) {
 
 // Free peer memory (without closing socket — used by both destroy and failed connect).
 _peer_free :: proc(peer: ^Peer) {
+	if peer.sending_msg != nil {
+		delete(peer.sending_msg)
+		peer.sending_msg = nil
+	}
 	delete(peer.recv_buf)
 	if peer.socks != nil {
 		free(peer.socks)

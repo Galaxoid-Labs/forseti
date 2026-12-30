@@ -5,6 +5,7 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -524,6 +525,12 @@ _handle_gettxout :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
 
 	include_mempool := _get_bool_param(params, 2, true)
 
+	// A negative vout passed `vout < len(outputs)` below and then indexed
+	// outputs[-1] (panic). Core: "vout cannot be negative".
+	if vout < 0 || vout > int(max(u32)) {
+		return _make_error(.Invalid_Params, "vout cannot be negative", srv._current_id)
+	}
+
 	outpoint := wire.Outpoint{hash = txid, index = u32(vout)}
 
 	// Check confirmed UTXOs
@@ -878,6 +885,9 @@ _handle_verifytxoutproof :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	num_hashes_val, nh_err := wire.read_compact_size(&reader)
 	if nh_err != nil {
 		return _make_error(.Invalid_Params, "Failed to read num_hashes", srv._current_id)
+	}
+	if wire.check_element_count(&reader, num_hashes_val, 32) != nil {
+		return _make_error(.Invalid_Params, "Failed to read hash", srv._current_id)
 	}
 	num_hashes := int(num_hashes_val)
 	proof_hashes := make([]Hash256, num_hashes, context.temp_allocator)
@@ -1440,10 +1450,11 @@ _handle_estimatesmartfee :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 // --- stop ---
 
 _handle_stop :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
-	rpc_server_stop(srv)
-	if srv.cm != nil {
-		p2p.conn_manager_shutdown(srv.cm)
-	}
+	// Only REQUEST the stop here; the connection loop performs it after the
+	// reply is on the wire. Stopping first shut down this very connection, so
+	// the client got an empty reply (bitcoin-cli reports that as an error and
+	// scripts could not tell a stop from a crash).
+	srv.stop_requested = true
 	return _make_result(json.Value(json.String("Bitcoin server stopping")), srv._current_id)
 }
 
@@ -2339,10 +2350,13 @@ _handle_savemempool :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respons
 // --- ping ---
 
 _handle_ping :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
+	// Route through the P2P control queue. Peer sockets and send queues belong
+	// to the P2P thread and its event loop; calling peer_send_ping from this RPC
+	// thread started an nbio send with no event loop on the calling thread (nil
+	// dereference — `bitcoin-cli ping` could crash the node) and raced the
+	// peer map and BIP324 cipher state.
 	if srv.cm != nil {
-		for _, peer in srv.cm.peers {
-			p2p.peer_send_ping(peer)
-		}
+		p2p.conn_manager_control(srv.cm, p2p.Control_Request{action = .Ping_All})
 	}
 	return _make_result(json.Value(json.Null(nil)), srv._current_id)
 }
@@ -3256,13 +3270,15 @@ _handle_pruneblockchain :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	if !has_cm {
 		return _make_error(.Internal_Error, "P2P disabled", srv._current_id)
 	}
-	done: sync.Sema
-	result: i64
-	p2p.conn_manager_control(cm, p2p.Control_Request{action = .Prune_Now, done = &done, result = &result})
-	if !sync.sema_wait_with_timeout(&done, 30 * time.Second) {
+	// Refcounted heap completion: if we time out and return, the P2P thread
+	// still completes into memory that outlives this stack frame.
+	w := p2p.control_wait_new()
+	defer p2p.control_wait_release(w)
+	p2p.conn_manager_control(cm, p2p.Control_Request{action = .Prune_Now, wait = w})
+	if !sync.sema_wait_with_timeout(&w.done, 30 * time.Second) {
 		return _make_error(.Internal_Error, "Prune timed out", srv._current_id)
 	}
-	return _make_result(json.Value(json.Integer(result)), srv._current_id)
+	return _make_result(json.Value(json.Integer(w.result)), srv._current_id)
 }
 
 _handle_preciousblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response {
@@ -3472,7 +3488,12 @@ _handle_getnodeaddresses :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Re
 	if c, c_ok := _get_int_param(params, 0); c_ok {
 		count = c
 	}
-	if count == 0 {
+	// Negative count reached make([]^Known_Address, -1) inside the address
+	// manager (panic, with the addr-manager mutex held).
+	if count < 0 {
+		return _make_error(.Invalid_Params, "Address count out of range", srv._current_id)
+	}
+	if count == 0 || count > 2500 {
 		count = 2500 // Core: 0 = all (capped)
 	}
 	kas := p2p.addr_manager_get_random(&cm.addr_mgr, count, context.temp_allocator)
@@ -3906,6 +3927,11 @@ _gbt_proposal :: proc(srv: ^RPC_Server, req: json.Object) -> RPC_Response {
 // thread is the only chain mutator).
 _submit_via_control :: proc(srv: ^RPC_Server, block: ^wire.Block, action: p2p.Control_Action) -> i64 {
 	if srv.cm == nil {
+		// No P2P thread: this RPC thread mutates the chain itself, so it must
+		// exclude every other RPC thread. (With P2P we must NOT hold the lock
+		// here — the P2P thread needs it to run the request we wait for.)
+		chain.node_lock()
+		defer chain.node_unlock()
 		#partial switch action {
 		case .Submit_Block:
 			hash := wire.block_header_hash(&block.header)
@@ -4119,52 +4145,69 @@ _handle_verifychain :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respons
 
 	ok_result := true
 	checked := 0
+	// Per-block scratch arena. This loop used to free_all(context.temp_allocator)
+	// after each block — but the request's temp allocator also holds the parsed
+	// JSON body, the request id, and (in a batch) the response builder and the
+	// batch array still being iterated, so the id came back as garbage and later
+	// batch elements were read from recycled memory. The scratch arena is swapped
+	// in ONLY inside the block scope below; the result is built on the request's
+	// own temp allocator after the loop.
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil {
+		return _make_error(.Internal_Error, "out of memory", srv._current_id)
+	}
+	defer virtual.arena_destroy(&scratch)
+	scratch_alloc := virtual.arena_allocator(&scratch)
+
 	for h := tip_height; h > tip_height - nblocks && h > 0; h -= 1 {
-		hash := srv.chain.active_chain[h]
-		entry, found := srv.chain.block_index.entries[hash]
-		if !found {
-			ok_result = false
-			break
-		}
-		if .Has_Data not_in entry.status {
-			// Pruned below this point — everything checkable was fine.
-			log.infof("verifychain: block data pruned below height %d, checked %d block(s)", h, checked)
-			break
-		}
-
-		loc := storage.Block_Location{
-			file_num    = entry.file_num,
-			data_offset = entry.data_offset,
-			data_size   = entry.data_size,
-		}
-		raw, rerr := storage.block_db_read_raw(&srv.chain.block_db, loc, context.temp_allocator)
-		if rerr != .None {
-			ok_result = false
-			break
-		}
-		r := wire.reader_init(raw)
-		block, derr := wire.deserialize_block(&r, context.temp_allocator)
-		if derr != nil {
-			ok_result = false
-			break
-		}
-
-		if checklevel >= 1 {
-			if cerr := consensus.check_block(&block, entry.height, srv.params, nil); cerr != .None {
-				log.warnf("verifychain: block %d fails check_block: %v", entry.height, cerr)
+		{
+			context.temp_allocator = scratch_alloc
+			hash := srv.chain.active_chain[h]
+			entry, found := srv.chain.block_index.entries[hash]
+			if !found {
 				ok_result = false
 				break
 			}
-		}
-		if checklevel >= 2 && .Has_Undo in entry.status {
-			if _, uerr := chain.read_block_undo(&srv.chain.undo_files, entry, context.temp_allocator); uerr != .None {
-				log.warnf("verifychain: block %d undo data unreadable: %v", entry.height, uerr)
+			if .Has_Data not_in entry.status {
+				// Pruned below this point — everything checkable was fine.
+				log.infof("verifychain: block data pruned below height %d, checked %d block(s)", h, checked)
+				break
+			}
+
+			loc := storage.Block_Location{
+				file_num    = entry.file_num,
+				data_offset = entry.data_offset,
+				data_size   = entry.data_size,
+			}
+			raw, rerr := storage.block_db_read_raw(&srv.chain.block_db, loc, context.temp_allocator)
+			if rerr != .None {
 				ok_result = false
 				break
 			}
-		}
-		checked += 1
-		free_all(context.temp_allocator)
+			r := wire.reader_init(raw)
+			block, derr := wire.deserialize_block(&r, context.temp_allocator)
+			if derr != nil {
+				ok_result = false
+				break
+			}
+
+			if checklevel >= 1 {
+				if cerr := consensus.check_block(&block, entry.height, srv.params, nil); cerr != .None {
+					log.warnf("verifychain: block %d fails check_block: %v", entry.height, cerr)
+					ok_result = false
+					break
+				}
+			}
+			if checklevel >= 2 && .Has_Undo in entry.status {
+				if _, uerr := chain.read_block_undo(&srv.chain.undo_files, entry, context.temp_allocator); uerr != .None {
+					log.warnf("verifychain: block %d undo data unreadable: %v", entry.height, uerr)
+					ok_result = false
+					break
+				}
+			}
+			checked += 1
+			}
+		virtual.arena_free_all(&scratch)
 	}
 
 	return _make_result(json.Value(json.Boolean(ok_result)), srv._current_id)

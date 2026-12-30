@@ -8,6 +8,8 @@ import "../wire"
 import "core:fmt"
 import "core:math/rand"
 import "core:os"
+import "core:log"
+import "core:time"
 import "core:testing"
 
 import "core:mem"
@@ -2064,4 +2066,279 @@ test_addr_index_parallel_catchup :: proc(t: ^testing.T) {
 		testing.expect(t, ok, "best present")
 		testing.expect_value(t, best_h, 260)
 	}
+}
+
+// --- 2026-12 audit regressions: connect_block failure atomicity + value rules ---
+
+// Build + mine a block at `height` on `prev_hash` holding a coinbase paying
+// `cb_value` plus `extra` transactions.
+_audit_block :: proc(height: int, prev_hash: Hash256, params: ^consensus.Chain_Params, cb_value: i64, extra: []wire.Tx, nonce: u32) -> wire.Block {
+	txs := make([]wire.Tx, 1 + len(extra), context.temp_allocator)
+	txs[0] = consensus.make_coinbase(height, value = cb_value, extra_nonce = nonce)
+	ids := make([]crypto.Hash256, len(txs), context.temp_allocator)
+	ids[0] = wire.tx_id(&txs[0])
+	for i in 0 ..< len(extra) {
+		txs[1 + i] = extra[i]
+		ids[1 + i] = wire.tx_id(&txs[1 + i])
+	}
+	block := wire.Block {
+		header = wire.Block_Header {
+			version     = 0x20000000,
+			prev_hash   = prev_hash,
+			merkle_root = crypto.merkle_root(ids),
+			timestamp   = u32(1231006505 + height) + nonce,
+			bits        = params.pow_limit_bits,
+		},
+		txs = txs,
+	}
+	consensus.mine_block(&block, params)
+	return block
+}
+
+_audit_tx :: proc(prevouts: []wire.Outpoint, out_value: i64) -> wire.Tx {
+	ins := make([]wire.Tx_In, len(prevouts), context.temp_allocator)
+	for p, i in prevouts {
+		ins[i] = wire.Tx_In{previous_output = p, script_sig = make([]byte, 0, context.temp_allocator), sequence = 0xffffffff}
+	}
+	outs := make([]wire.Tx_Out, 1, context.temp_allocator)
+	spk := make([]byte, 1, context.temp_allocator) // OP_TRUE (heap: a slice literal would dangle on return)
+	spk[0] = 0x51
+	outs[0] = wire.Tx_Out{value = out_value, script_pubkey = spk}
+	return wire.Tx{version = 2, inputs = ins, outputs = outs}
+}
+
+// accept_block with logging silenced: the test runner counts any error-level
+// log line as a failure, and these blocks are SUPPOSED to be rejected loudly.
+_audit_accept_quiet :: proc(cs: ^Chain_State, b: ^wire.Block) -> Chain_Error {
+	context.logger = log.nil_logger()
+	return accept_block(cs, b)
+}
+
+// A block that fails validation must leave the UTXO set EXACTLY as it was.
+// Before the fix: (1) a tx failing partway through its inputs left its
+// already-spent coins unrestored (with nothing applied yet, nothing at all was
+// restored); (2) an over-claiming coinbase returned with every spend/add of the
+// block still applied; (3) a tx creating more than it spent was accepted
+// outright whenever the coinbase under-claimed.
+@(test)
+test_failed_block_leaves_utxo_set_untouched :: proc(t: ^testing.T) {
+	dir := make_test_dir("audit_atomic")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	params.assumevalid_height = 1_000_000 // value/UTXO rules only; scripts are not under test
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	// Blocks 0..101: coinbases 0 and 1 are mature for a block at height 102.
+	prev := HASH_ZERO
+	cb_ids: [2]Hash256
+	for h in 0 ..< 102 {
+		b := make_chain_block(h, prev, &params)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.None)
+		if h < 2 {
+			cb := b.txs[0]
+			cb_ids[h] = wire.tx_id(&cb)
+		}
+		prev = wire.block_header_hash(&b.header)
+		free_all(context.temp_allocator)
+	}
+	op0 := wire.Outpoint{hash = cb_ids[0], index = 0}
+	op1 := wire.Outpoint{hash = cb_ids[1], index = 0}
+	subsidy0 := consensus.get_block_subsidy(0, &params)
+	subsidy1 := consensus.get_block_subsidy(1, &params)
+	subsidy := consensus.get_block_subsidy(102, &params)
+
+	expect_intact :: proc(t: ^testing.T, cs: ^Chain_State, op0, op1: wire.Outpoint, what: string) {
+		c0, f0 := coins_cache_get(&cs.coins, op0)
+		c1, f1 := coins_cache_get(&cs.coins, op1)
+		testing.expectf(t, f0 && c0.is_coinbase && c0.height == 0, "%s: coinbase 0 must still be unspent", what)
+		testing.expectf(t, f1 && c1.is_coinbase && c1.height == 1, "%s: coinbase 1 must still be unspent", what)
+		_, tip_h := chain_tip(cs)
+		testing.expectf(t, tip_h == 101, "%s: tip must not move (got %d)", what, tip_h)
+	}
+
+	// (1) tx fails at its THIRD input (missing) after two real coins were spent.
+	{
+		missing: Hash256
+		missing[0] = 0xEE
+		tx := _audit_tx({op0, op1, {hash = missing, index = 0}}, 1000)
+		b := _audit_block(102, prev, &params, subsidy, {tx}, 1)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.Inputs_Unavailable)
+		expect_intact(t, &cs, op0, op1, "partial-input failure")
+	}
+
+	// (1b) same, but an APPLIED tx precedes the partial one (the old code
+	// shifted every restore window by the partial count).
+	{
+		missing: Hash256
+		missing[0] = 0xEF
+		tx_a := _audit_tx({op0}, subsidy0)
+		tx_b := _audit_tx({op1, {hash = missing, index = 0}}, 1000)
+		b := _audit_block(102, prev, &params, subsidy, {tx_a, tx_b}, 2)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.Inputs_Unavailable)
+		expect_intact(t, &cs, op0, op1, "partial failure after an applied tx")
+		// tx_a's output must be gone again.
+		tx_a_id := wire.tx_id(&tx_a)
+		_, leaked := coins_cache_get(&cs.coins, wire.Outpoint{hash = tx_a_id, index = 0})
+		testing.expect(t, !leaked, "output of a rolled-back tx must not remain")
+	}
+
+	// (2) coinbase claims more than subsidy + fees.
+	{
+		tx := _audit_tx({op0}, subsidy0 - 1000) // fee 1000
+		b := _audit_block(102, prev, &params, subsidy + 1001, {tx}, 3)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.Bad_Coinbase_Value)
+		expect_intact(t, &cs, op0, op1, "over-claiming coinbase")
+	}
+
+	// (3) a tx creating more than it spends, hidden behind a second tx's fee
+	// and an under-claiming coinbase.
+	{
+		inflate := _audit_tx({op0}, subsidy0 + 10 * consensus.COIN)
+		payer := _audit_tx({op1}, subsidy1 - 20 * consensus.COIN)
+		b := _audit_block(102, prev, &params, subsidy, {inflate, payer}, 4)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.Bad_Txns_In_Below_Out)
+		expect_intact(t, &cs, op0, op1, "inputs below outputs")
+	}
+
+	// (4) the same coin spent twice by one tx.
+	{
+		tx := _audit_tx({op0, op0}, subsidy0 * 2)
+		b := _audit_block(102, prev, &params, subsidy, {tx}, 5)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.Consensus_Error)
+		expect_intact(t, &cs, op0, op1, "duplicate inputs")
+	}
+
+	// After five rejected blocks, an honest block spending both coins connects.
+	{
+		tx := _audit_tx({op0, op1}, subsidy0 + subsidy1 - 5000)
+		b := _audit_block(102, prev, &params, subsidy + 5000, {tx}, 6)
+		testing.expect_value(t, _audit_accept_quiet(&cs, &b), Chain_Error.None)
+		_, tip_h := chain_tip(&cs)
+		testing.expect_value(t, tip_h, 102)
+		_, f0 := coins_cache_get(&cs.coins, op0)
+		testing.expect(t, !f0, "coin spent by the connected block must be gone")
+	}
+}
+
+// Regression: serial script verification (--par=1, or auto on a 2-3 core box)
+// with parallel prevout prefetch. The worker pool existed but its arenas did
+// not, so every prefetch worker spun forever waiting for one and the node hung
+// on the first block with uncached inputs. Also checks that completed-task
+// records are discarded instead of accumulating for the life of the process.
+@(test)
+test_prefetch_with_serial_script_verification :: proc(t: ^testing.T) {
+	dir := make_test_dir("prefetch_par1")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params, script_threads = 1, prevout_fetch_threads = 4)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	testing.expect_value(t, len(cs.arena_pool_arenas), 4)
+
+	outpoints := make([]wire.Outpoint, 64, context.temp_allocator)
+	for i in 0 ..< len(outpoints) {
+		outpoints[i].hash[0] = u8(i + 1)
+		outpoints[i].index = u32(i)
+	}
+	for _ in 0 ..< 50 {
+		items := prefetch_utxos_parallel(&cs, &cs.verify_pool, outpoints, context.temp_allocator)
+		testing.expect_value(t, len(items), len(outpoints))
+		for it in items {
+			testing.expect(t, !it.found, "no such coin exists")
+		}
+	}
+	// 50 rounds x 4 tasks were dispatched; at most the last round's stragglers
+	// may still be recorded.
+	testing.expect(t, len(cs.verify_pool.tasks_done) <= 4, "completed pool tasks must not accumulate")
+}
+
+// Regression: re-adding an outpoint over a pending DB delete must not be
+// Fresh. Reorg shape: a tx's output is in the DB; its block is disconnected
+// (spend -> sentinel); the same tx is mined again in the new branch (add); a
+// later block spends it before the next flush. With the re-add flagged Fresh
+// that spend dropped the cache entry, the DB delete was lost, and the spent
+// coin survived in the UTXO database.
+@(test)
+test_readded_coin_over_spent_sentinel_is_deleted_from_db :: proc(t: ^testing.T) {
+	dir := make_test_dir("readd_sentinel")
+	defer remove_test_dir(dir)
+	cc, db, store := _make_test_coins_cache(dir)
+	defer {
+		coins_cache_destroy(&cc)
+		storage.ldb_close(store)
+		free(db)
+		free(store)
+	}
+
+	op := wire.Outpoint{index = 3}
+	op.hash[0] = 0xbb
+	coin := storage.UTXO_Coin{height = 100, amount = 1_0000_0000, script = []byte{0x51}}
+
+	// Created and flushed: the coin is in the DB.
+	coins_cache_add(&cc, op, coin)
+	testing.expect_value(t, coins_cache_flush(&cc, Hash256{}, 100), Chain_Error.None)
+	_, in_db := storage.utxo_db_get(db, op, context.temp_allocator)
+	testing.expect(t, in_db, "coin must be in the DB after the first flush")
+
+	// Disconnect (spend), re-mine (add), spend again — all before a flush.
+	_, s1 := coins_cache_spend(&cc, op)
+	testing.expect(t, s1, "disconnect spends the coin")
+	coins_cache_add(&cc, op, coin)
+	_, s2 := coins_cache_spend(&cc, op)
+	testing.expect(t, s2, "later block spends the re-added coin")
+
+	testing.expect_value(t, coins_cache_flush(&cc, Hash256{}, 101), Chain_Error.None)
+	_, still := storage.utxo_db_get(db, op, context.temp_allocator)
+	testing.expect(t, !still, "a spent coin must not survive in the UTXO database")
+}
+
+// Regression: contextual header rules (Core ContextualCheckBlockHeader) were
+// not enforced at all — timestamps at/before the median time past, far in the
+// future, and obsolete versions were all accepted.
+@(test)
+test_contextual_header_rules :: proc(t: ^testing.T) {
+	dir := make_test_dir("ctx_header")
+	defer remove_test_dir(dir)
+
+	params := consensus.REGTEST_PARAMS
+	cs: Chain_State
+	err := chain_state_init(&cs, dir, &params)
+	testing.expect_value(t, err, Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	context.logger = log.nil_logger() // rejections log warnings
+
+	prev := HASH_ZERO
+	for i in 0 ..< 12 {
+		block := make_chain_block(i, prev, &params)
+		testing.expect_value(t, accept_block(&cs, &block), Chain_Error.None)
+		prev = wire.block_header_hash(&block.header)
+	}
+	tip := cs.block_index.entries[prev]
+	mtp := get_median_time_past(tip)
+
+	try :: proc(cs: ^Chain_State, params: ^consensus.Chain_Params, prev: Hash256, version: i32, timestamp: u32) -> Chain_Error {
+		block := make_chain_block(12, prev, params)
+		block.header.version = version
+		block.header.timestamp = timestamp
+		consensus.mine_block(&block, params)
+		_, herr := accept_block_header(cs, &block.header)
+		return herr
+	}
+
+	testing.expect_value(t, try(&cs, &params, prev, 0x20000000, mtp), Chain_Error.Time_Too_Old)
+	testing.expect_value(t, try(&cs, &params, prev, 0x20000000, mtp - 1), Chain_Error.Time_Too_Old)
+	far := u32(time.to_unix_seconds(time.now()) + MAX_FUTURE_BLOCK_TIME + 600)
+	testing.expect_value(t, try(&cs, &params, prev, 0x20000000, far), Chain_Error.Time_Too_New)
+	testing.expect_value(t, try(&cs, &params, prev, 1, mtp + 1), Chain_Error.Bad_Version)
+	testing.expect_value(t, try(&cs, &params, prev, 3, mtp + 1), Chain_Error.Bad_Version)
+	// The boundary: one second past the median time, current version.
+	testing.expect_value(t, try(&cs, &params, prev, 0x20000000, mtp + 1), Chain_Error.None)
 }

@@ -78,6 +78,12 @@ PEER_INACTIVITY_TIMEOUT_SECS:: 1200  // drop a peer silent this long (Core TIMEO
 SEND_TIMEOUT_SECS           :: 30    // drop a peer with a send stuck in-flight this long
 MAX_HEADERS_PER_MSG         :: 2000
 MAX_BLOCKS_PER_PEER         :: 16   // Bitcoin Core: 16 per peer max
+MAX_USER_AGENT_LENGTH       :: 256  // Bitcoin Core MAX_SUBVERSION_LENGTH
+VERSION_HANDSHAKE_TIMEOUT_SECS :: 60 // Bitcoin Core: version/verack must complete within 60s of connecting
+MAX_BLOCKTXN_DEPTH          :: 10   // Bitcoin Core: getblocktxn only served this close to the tip
+SEND_QUEUE_SOFT_LIMIT       :: 4 * 1024 * 1024   // stop feeding block responses above this many queued bytes
+MAX_SEND_QUEUE_BYTES        :: 128 * 1024 * 1024 // hard cap per peer; exceeding it disconnects
+MAX_PENDING_GETDATA_BLOCKS  :: 50_000            // one max-size getdata worth of unserved block requests
 // Never request a block whose height is more than this far ahead of the
 // connected tip (Bitcoin Core's BLOCK_DOWNLOAD_WINDOW). Bounds how far out of
 // order blocks land in the flat files when connect stalls on a straggler, so

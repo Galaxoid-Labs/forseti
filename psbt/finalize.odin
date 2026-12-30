@@ -66,6 +66,11 @@ _parse_witness_stack :: proc(value: []byte, allocator := context.allocator) -> [
 	if err != nil {
 		return nil
 	}
+	// Each item takes at least one byte; an unchecked count from a user-supplied
+	// PSBT (finalizepsbt / decodepsbt) reached make() directly.
+	if wire.check_element_count(&r, count, 1) != nil {
+		return nil
+	}
 	items := make([][]byte, int(count), allocator)
 	for j in 0 ..< int(count) {
 		item, e := wire.read_var_bytes(&r, allocator)

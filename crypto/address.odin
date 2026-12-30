@@ -131,9 +131,18 @@ wif_decode :: proc(wif: string) -> (seckey: [32]u8, compressed: bool, ok: bool) 
 		if wif[i] != '1' { break }
 		leading_ones += 1
 	}
+	// An input of all (or mostly) '1's decodes to zero: `start` is then 38 and
+	// subtracting the '1' count went negative, indexing decoded[-12] below
+	// (bounds-check panic from any RPC that takes a WIF key).
+	if leading_ones > start {
+		return {}, false, false
+	}
 	start = start - leading_ones
 
 	payload_len := 38 - start
+	if payload_len != 37 && payload_len != 38 {
+		return {}, false, false
+	}
 
 	// Version byte: 0x80 (mainnet) or 0xEF (testnet/regtest/signet)
 	version := decoded[start]
@@ -185,7 +194,13 @@ _bech32_polymod :: proc(values: []u8) -> u32 {
 }
 
 // Expand HRP for checksum computation: high bits, 0, low bits.
-_bech32_hrp_expand :: proc(hrp: string) -> (result: [16]u8, length: int) {
+// Callers must bound the HRP to BECH32_MAX_HRP: the result buffer is fixed.
+// (It was [16]u8 — any HRP longer than 7 characters wrote past it, so an
+// address string like "aaaaaaaaaaaa1qqqqqqq" panicked the decoder.)
+BECH32_MAX_HRP :: 83
+BECH32_MAX_LEN :: 90 // BIP173: a bech32 string is at most 90 characters
+
+_bech32_hrp_expand :: proc(hrp: string) -> (result: [BECH32_MAX_HRP * 2 + 1]u8, length: int) {
 	n := len(hrp)
 	hrp_bytes := transmute([]byte)hrp
 	// high bits
@@ -291,7 +306,14 @@ bech32_decode :: proc(addr: string) -> (hrp: string, version: int, program: [40]
 			break
 		}
 	}
-	if sep_pos < 1 || sep_pos + 7 > len(addr) {
+	// BIP173 length limit first: every fixed buffer below (data_values[128],
+	// chk_input[256], the HRP expansion, _convert_bits' [64]) is sized for it.
+	// Unbounded, a long address string from RPC/Esplora/descriptor input
+	// overran them.
+	if len(addr) > BECH32_MAX_LEN {
+		return "", 0, {}, 0, false
+	}
+	if sep_pos < 1 || sep_pos + 7 > len(addr) || sep_pos > BECH32_MAX_HRP {
 		return "", 0, {}, 0, false
 	}
 
@@ -373,6 +395,10 @@ bech32_decode :: proc(addr: string) -> (hrp: string, version: int, program: [40]
 
 // Encode a witness program as Bech32 (v0) or Bech32m (v1+).
 bech32_encode :: proc(hrp: string, version: int, program: []byte, allocator := context.temp_allocator) -> string {
+	// Witness programs are 2..40 bytes; the fixed buffers below assume it.
+	if len(program) > 40 || len(hrp) == 0 || len(hrp) > 16 {
+		return ""
+	}
 	// Convert 8-bit program to 5-bit groups
 	conv, conv_len, conv_ok := _convert_bits(program, 8, 5, true)
 	if !conv_ok { return "" }

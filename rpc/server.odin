@@ -24,6 +24,8 @@ RPC_Server :: struct {
 	params:       ^consensus.Chain_Params,
 	cm:           ^p2p.Conn_Manager,
 	running:      bool,
+	stop_requested: bool, // per-connection copy: `stop` was dispatched; the serve loop acts after replying
+	stopped:      bool, // set once by the first rpc_server_stop (atomic CAS); makes stop idempotent
 	port:         int,
 	start_time:   i64,
 	data_dir:     string,
@@ -202,6 +204,16 @@ rpc_server_start :: proc(srv: ^RPC_Server) -> bool {
 rpc_server_stop :: proc(srv: ^RPC_Server) {
 	target := srv.shared != nil ? srv.shared : srv
 	target.running = false
+	// IDEMPOTENT: stop is reached from several places on every shutdown (the
+	// `stop` handler or the signal handler, then main after joining P2P, then a
+	// defer). Each extra call used to close(listener) AGAIN — by then the kernel
+	// has handed that fd number to someone else (P2P is still connecting blocks,
+	// LevelDB opens a new table file), so the second close silently closed
+	// LevelDB's file and the final UTXO flush failed with "Bad file descriptor"
+	// (reproduced on signet, 2026-12-29). Only the first caller may touch it.
+	if _, first := sync.atomic_compare_exchange_strong(&target.stopped, false, true); !first {
+		return
+	}
 	// Wake the accept loop. close() alone does NOT interrupt a blocked
 	// accept() in another thread on Linux (POSIX leaves it undefined; macOS
 	// happens to wake it), so shutdown would hang joining the RPC thread. A
@@ -260,14 +272,22 @@ rpc_server_run :: proc(srv: ^RPC_Server) {
 		thread.create_and_start_with_data(rawptr(arg), _serve_connection, self_cleanup = true)
 	}
 
-	// Force-close remaining client sockets so their threads unblock, then
-	// DRAIN: node teardown follows right after this returns, and a handler
-	// still reading LevelDB when the DB closes is a use-after-free inside
-	// leveldb (chainstate corruption risk). Threads deregister themselves;
-	// bound the wait so a wedged handler can't hold shutdown hostage.
+	// Unblock remaining client threads, then DRAIN: node teardown follows
+	// right after this returns, and a handler still reading LevelDB when the DB
+	// closes is a use-after-free inside leveldb (chainstate corruption risk).
+	// Threads deregister themselves; bound the wait so a wedged handler can't
+	// hold shutdown hostage.
+	//
+	// shutdown(), NOT close(): (1) close() from another thread does not wake a
+	// blocked recv() on Linux, shutdown() does (recv returns 0); (2) each
+	// connection thread closes its own socket on exit — closing here too is a
+	// double close, and the second one lands on whatever reused the fd number.
+	// The fd stays owned by its thread; holding conn_mutex guarantees it is
+	// still open here (the thread deregisters under the same mutex BEFORE it
+	// closes).
 	sync.mutex_lock(&srv.conn_mutex)
 	for s in srv.conns {
-		tcp.close(s)
+		tcp.shutdown(s, .Both)
 	}
 	sync.mutex_unlock(&srv.conn_mutex)
 	for _ in 0 ..< 500 {
@@ -315,12 +335,27 @@ _serve_connection :: proc(data: rawptr) {
 		if !ok {
 			return // client closed (normal keep-alive end) or read error
 		}
+		// The read can block for hours on an idle keep-alive connection; the
+		// server may have stopped meanwhile and teardown may be under way.
+		// Never start a handler after stop.
+		if !shared.running {
+			return
+		}
 		if len(shared.rpc_user) > 0 && !_check_auth(&local, auth_header) {
 			_send_http_401(client)
 			return
 		}
 		resp_bytes := _handle_body(&local, body)
-		if !_send_http_response(client, resp_bytes, want_close) {
+		sent := _send_http_response(client, resp_bytes, want_close || local.stop_requested)
+		if local.stop_requested {
+			// `stop` was called on this connection: reply first (above), then stop.
+			rpc_server_stop(&local)
+			if local.cm != nil {
+				p2p.conn_manager_shutdown(local.cm)
+			}
+			return
+		}
+		if !sent {
 			return
 		}
 		if want_close {
@@ -346,15 +381,14 @@ _handle_body :: proc(srv: ^RPC_Server, body: []byte) -> []byte {
 			if i > 0 {
 				strings.write_byte(&b, ',')
 			}
-			resp: RPC_Response
 			req, req_err := _request_from_value(elem)
 			if req_err != nil {
-				resp = _make_error(req_err, "Invalid request", json.Value(nil))
+				resp := _make_error(req_err, "Invalid request", json.Value(nil))
+				strings.write_bytes(&b, _format_response(resp, context.temp_allocator))
 			} else {
 				srv._current_id = req.id
-				resp = _dispatch(srv, req)
+				strings.write_bytes(&b, _dispatch_formatted(srv, req))
 			}
-			strings.write_bytes(&b, _format_response(resp, context.temp_allocator))
 		}
 		strings.write_byte(&b, ']')
 		return transmute([]byte)strings.to_string(b)
@@ -366,7 +400,19 @@ _handle_body :: proc(srv: ^RPC_Server, body: []byte) -> []byte {
 		return _format_response(resp, context.temp_allocator)
 	}
 	srv._current_id = req.id
-	resp := _dispatch(srv, req)
+	return _dispatch_formatted(srv, req)
+}
+
+// Dispatch AND serialize under the node lock. The result tree may still point
+// into node-owned memory (a peer's user agent, a mempool entry's bytes), so it
+// has to be turned into response text before the lock is released — otherwise
+// the P2P thread can free that memory between dispatch and serialization.
+_dispatch_formatted :: proc(srv: ^RPC_Server, req: RPC_Request) -> []byte {
+	if !_runs_without_node_lock(req.method) {
+		chain.node_lock()
+		defer chain.node_unlock()
+	}
+	resp := _dispatch_method(srv, req)
 	return _format_response(resp, context.temp_allocator)
 }
 
@@ -507,7 +553,19 @@ _check_auth :: proc(srv: ^RPC_Server, auth_header: string) -> bool {
 	user := decoded[:colon_idx]
 	pass := decoded[colon_idx + 1:]
 
-	return user == srv.rpc_user && pass == srv.rpc_password
+	// Constant-time: `==` stops at the first differing byte, which leaks how
+	// much of the credential a guess got right.
+	return _ct_equal(user, srv.rpc_user) & _ct_equal(pass, srv.rpc_password) == 1
+}
+
+// 1 if equal, 0 otherwise; time depends only on the lengths.
+_ct_equal :: proc(a, b: string) -> u8 {
+	diff := u8(len(a) ~ len(b)) | u8((len(a) ~ len(b)) >> 8)
+	for i in 0 ..< len(a) {
+		bb: u8 = len(b) > 0 ? b[i % len(b)] : 0
+		diff |= a[i] ~ bb
+	}
+	return diff == 0 ? 1 : 0
 }
 
 // Send an HTTP 401 Unauthorized response.
@@ -544,7 +602,30 @@ _send_http_response :: proc(socket: tcp.TCP_Socket, body: []byte, want_close := 
 }
 
 // Route a request to the appropriate handler.
+// Methods that must NOT run under the node lock: they either never touch
+// chain state (status snapshot / boot globals — and must stay responsive while
+// a block connects or during warmup), or they wait for the P2P thread, which
+// needs the lock to make progress. The waiting ones lock around their own
+// chain-state reads instead.
+_runs_without_node_lock :: proc(method: string) -> bool {
+	switch method {
+	case "getnodestatus", "help", "uptime", "stop",
+	     "waitfornewblock", "waitforblock", "waitforblockheight",
+	     "submitblock", "submitheader", "pruneblockchain":
+		return true
+	}
+	return false
+}
+
 _dispatch :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
+	if !_runs_without_node_lock(req.method) {
+		chain.node_lock()
+		defer chain.node_unlock()
+	}
+	return _dispatch_method(srv, req)
+}
+
+_dispatch_method :: proc(srv: ^RPC_Server, req: RPC_Request) -> RPC_Response {
 	// Read the warmup flag FIRST, then refresh the late-wired pointers. Ordering
 	// is load-bearing: the node thread stores mp then cm (set_mempool/set_cm) and
 	// LAST clears warmup (set_ready). With seq_cst atomics, observing warmup==false

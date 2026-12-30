@@ -51,17 +51,12 @@ _remove_dir_contents :: proc(dir: string) {
 }
 
 _make_test_coinbase :: proc(height: int) -> wire.Tx {
-	height_bytes: [4]byte
-	height_bytes[0] = byte(height & 0xff)
-	height_bytes[1] = byte((height >> 8) & 0xff)
-	height_bytes[2] = byte((height >> 16) & 0xff)
-	height_bytes[3] = byte((height >> 24) & 0xff)
-
-	script_sig := make([]byte, 4, context.temp_allocator)
-	script_sig[0] = 0x03
-	script_sig[1] = height_bytes[0]
-	script_sig[2] = height_bytes[1]
-	script_sig[3] = height_bytes[2]
+	// BIP34 height exactly as consensus requires (CScript() << height), plus a
+	// zero byte so the scriptSig meets the 2-byte coinbase minimum at 0..16.
+	hbuf: [9]byte
+	hn := consensus.bip34_height_script(height, &hbuf)
+	script_sig := make([]byte, hn + 1, context.temp_allocator)
+	copy(script_sig, hbuf[:hn])
 
 	inputs := make([]wire.Tx_In, 1, context.temp_allocator)
 	inputs[0] = wire.Tx_In {
@@ -904,7 +899,10 @@ test_stop :: proc(t: ^testing.T) {
 	result, ok := resp.result.(json.String)
 	testing.expect(t, ok, "result should be string")
 	testing.expect(t, result == "Bitcoin server stopping", "message should match")
-	testing.expect(t, !srv.running, "server should not be running after stop")
+	// The handler only requests the stop; the connection loop performs it
+	// after the reply has been sent (so the caller actually receives it).
+	testing.expect(t, srv.stop_requested, "stop must be requested")
+	testing.expect(t, !srv.stopped, "the handler itself must not stop the server")
 }
 
 @(test)

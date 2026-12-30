@@ -24,11 +24,16 @@ Consensus_Error :: enum {
 	Bad_Tx_Empty_Outputs,
 	Bad_Tx_Negative_Value,
 	Bad_Tx_Too_Large_Value,
+	Bad_Tx_Duplicate_Inputs,
+	Bad_Tx_Prevout_Null,
+	Bad_Coinbase_Length,
 	Bad_Witness_Commitment,
 	Bad_Witness_Nonce,
 	Bad_Signet_Signature,
 	// Contextual errors produced by chain/chainstate.odin during connect_block
 	Duplicate_Tx,
+	Bad_Merkle_Mutated,  // CVE-2012-2459: tx list has a duplicated subtree (right hash, wrong bytes)
+	Unexpected_Witness,  // witness data in a block whose coinbase has no witness commitment
 	Bad_Coinbase_Value,
 	Inputs_Unavailable,
 	Bad_Script,
@@ -100,9 +105,14 @@ check_block :: proc(block: ^wire.Block, height: int, params: ^Chain_Params, prec
 		}
 		tx_ids = computed_ids
 	}
-	computed_root := crypto.merkle_root(tx_ids)
+	computed_root, mutated := crypto.merkle_root_checked(tx_ids)
 	if computed_root != block.header.merkle_root {
 		return .Bad_Merkle_Root
+	}
+	// CVE-2012-2459: a duplicated tx subtree yields the same root. Core
+	// rejects these as "bad-txns-duplicate" (a mutation, not an invalid block).
+	if mutated {
+		return .Bad_Merkle_Mutated
 	}
 
 	// 7. Check block weight
@@ -117,18 +127,23 @@ check_block :: proc(block: ^wire.Block, height: int, params: ^Chain_Params, prec
 
 	// 9. Check witness commitment (if segwit active)
 	if height >= params.segwit_height {
-		has_witness := false
-		for i in 0 ..< len(block.txs) {
-			tx := block.txs[i]
-			if wire.tx_has_witness(&tx) {
-				has_witness = true
-				break
-			}
-		}
-		if has_witness {
+		// Core CheckWitnessMalleation: if the coinbase carries a witness
+		// commitment it MUST verify — whether or not any tx in THIS copy has
+		// witness data. (Checking only "when some tx has a witness" let a peer
+		// hand us a real block with the witnesses stripped: same header hash,
+		// commitment check skipped, block accepted under assumevalid or wedged
+		// above it.) With no commitment, no tx may carry witness data.
+		if has_witness_commitment(block) {
 			witness_err := check_witness_commitment(block)
 			if witness_err != .None {
 				return witness_err
+			}
+		} else {
+			for i in 0 ..< len(block.txs) {
+				tx := block.txs[i]
+				if wire.tx_has_witness(&tx) {
+					return .Unexpected_Witness
+				}
 			}
 		}
 	}
@@ -159,7 +174,110 @@ check_tx_sanity :: proc(tx: ^wire.Tx) -> Consensus_Error {
 		}
 	}
 
+	// Duplicate inputs (Core CheckTransaction "bad-txns-inputs-duplicate",
+	// CVE-2018-17144). Must be checked HERE, context-free: the mempool sums
+	// input values before anything spends them, so [A, A] would otherwise count
+	// A twice and be accepted, relayed and put in a block template.
+	if has_duplicate_inputs(tx) {
+		return .Bad_Tx_Duplicate_Inputs
+	}
+
+	if is_coinbase_tx(tx) {
+		// Core: "bad-cb-length" — coinbase scriptSig must be 2..100 bytes.
+		n := len(tx.inputs[0].script_sig)
+		if n < 2 || n > 100 {
+			return .Bad_Coinbase_Length
+		}
+	} else {
+		// Core: "bad-txns-prevout-null" — only a coinbase may reference the
+		// null outpoint.
+		for i in 0 ..< len(tx.inputs) {
+			po := tx.inputs[i].previous_output
+			if po.index == 0xffffffff && po.hash == wire.HASH_ZERO {
+				return .Bad_Tx_Prevout_Null
+			}
+		}
+	}
+
 	return .None
+}
+
+// True when two inputs of `tx` spend the same outpoint. Small txs (the vast
+// majority) use a quadratic scan with no allocation; larger ones use a set.
+has_duplicate_inputs :: proc(tx: ^wire.Tx) -> bool {
+	n := len(tx.inputs)
+	if n < 2 {
+		return false
+	}
+	if n <= 16 {
+		for i in 1 ..< n {
+			a := tx.inputs[i].previous_output
+			for j in 0 ..< i {
+				b := tx.inputs[j].previous_output
+				if a.index == b.index && a.hash == b.hash {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	seen := make(map[wire.Outpoint]struct{}, n, context.temp_allocator)
+	for i in 0 ..< n {
+		op := tx.inputs[i].previous_output
+		if op in seen {
+			return true
+		}
+		seen[op] = {}
+	}
+	return false
+}
+
+// BIP34: the script prefix a coinbase scriptSig must start with at `height`,
+// i.e. Bitcoin Core's `CScript() << nHeight`: OP_0 for 0, OP_1..OP_16 for
+// 1..16, otherwise a minimal CScriptNum push. Returns the number of bytes
+// written into `buf`.
+bip34_height_script :: proc(height: int, buf: ^[9]byte) -> int {
+	if height == 0 {
+		buf[0] = 0x00
+		return 1
+	}
+	if height >= 1 && height <= 16 {
+		buf[0] = 0x50 + u8(height)
+		return 1
+	}
+	n := 0
+	h := height
+	for h > 0 {
+		buf[1 + n] = u8(h & 0xff)
+		n += 1
+		h >>= 8
+	}
+	if buf[n] & 0x80 != 0 { // top bit set -> needs a sign byte
+		buf[1 + n] = 0
+		n += 1
+	}
+	buf[0] = u8(n)
+	return 1 + n
+}
+
+// BIP34 ("bad-cb-height"): from bip34_height on, the coinbase scriptSig must
+// begin with the block height.
+check_coinbase_height :: proc(coinbase: ^wire.Tx, height: int) -> bool {
+	if len(coinbase.inputs) == 0 {
+		return false
+	}
+	expect: [9]byte
+	n := bip34_height_script(height, &expect)
+	sig := coinbase.inputs[0].script_sig
+	if len(sig) < n {
+		return false
+	}
+	for i in 0 ..< n {
+		if sig[i] != expect[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Check if a transaction is a coinbase transaction.
@@ -350,15 +468,13 @@ get_script_flags :: proc(height: int, params: ^Chain_Params) -> script.Verify_Fl
 }
 
 // BIP141: Check witness commitment in coinbase.
-check_witness_commitment :: proc(block: ^wire.Block) -> Consensus_Error {
+// Index of the coinbase output holding the BIP141 witness commitment (the
+// LAST matching output), or -1.
+witness_commitment_index :: proc(block: ^wire.Block) -> int {
 	if len(block.txs) == 0 {
-		return .Bad_Witness_Commitment
+		return -1
 	}
-
 	coinbase := block.txs[0]
-
-	// Find the last output with OP_RETURN + witness commitment header
-	commitment_idx := -1
 	for i := len(coinbase.outputs) - 1; i >= 0; i -= 1 {
 		spk := coinbase.outputs[i].script_pubkey
 		if len(spk) >= 38 && spk[0] == 0x6a && spk[1] == 0x24 { // OP_RETURN OP_PUSH36
@@ -366,11 +482,25 @@ check_witness_commitment :: proc(block: ^wire.Block) -> Consensus_Error {
 			   spk[3] == COINBASE_WITNESS_COMMITMENT_HEADER[1] &&
 			   spk[4] == COINBASE_WITNESS_COMMITMENT_HEADER[2] &&
 			   spk[5] == COINBASE_WITNESS_COMMITMENT_HEADER[3] {
-				commitment_idx = i
-				break
+				return i
 			}
 		}
 	}
+	return -1
+}
+
+has_witness_commitment :: proc(block: ^wire.Block) -> bool {
+	return witness_commitment_index(block) >= 0
+}
+
+check_witness_commitment :: proc(block: ^wire.Block) -> Consensus_Error {
+	if len(block.txs) == 0 {
+		return .Bad_Witness_Commitment
+	}
+
+	coinbase := block.txs[0]
+
+	commitment_idx := witness_commitment_index(block)
 
 	if commitment_idx < 0 {
 		return .Bad_Witness_Commitment

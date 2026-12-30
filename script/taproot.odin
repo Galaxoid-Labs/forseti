@@ -58,6 +58,9 @@ verify_taproot_key_path :: proc(
 	if !_is_valid_taproot_hash_type(hash_type) {
 		return .Taproot_Sig_Hash_Type
 	}
+	if !_taproot_single_has_output(verifier, hash_type) {
+		return .Taproot_Sig_Hash_Type
+	}
 
 	// Compute sighash
 	sighash := compute_sighash_taproot(verifier, hash_type, annex = annex)
@@ -114,7 +117,20 @@ verify_taproot_script_path :: proc(
 
 	// Execute based on leaf version
 	if leaf_version == TAPROOT_LEAF_TAPSCRIPT {
-		return execute_tapscript(verifier, witness_items[:len(witness_items) - 2], tap_script, &tapleaf, annex)
+		// BIP342 budget input: the serialized size of the ENTIRE witness stack
+		// as it appears in the transaction — every item with its length
+		// prefix, the item count, the script, the control block and the annex.
+		n_items := len(witness_items)
+		wit_size := 0
+		for item in witness_items {
+			wit_size += wire.compact_size_length(u64(len(item))) + len(item)
+		}
+		if annex != nil {
+			n_items += 1
+			wit_size += wire.compact_size_length(u64(len(annex))) + len(annex)
+		}
+		wit_size += wire.compact_size_length(u64(n_items))
+		return execute_tapscript(verifier, witness_items[:len(witness_items) - 2], tap_script, &tapleaf, annex, wit_size)
 	}
 
 	// Unknown leaf versions: succeed (unless discouraged)
@@ -131,11 +147,15 @@ execute_tapscript :: proc(
 	tap_script: []byte,
 	tapleaf_hash: ^Hash256,
 	annex: []byte,
+	witness_serialized_size: int,
 ) -> Script_Error {
 	// Pre-scan for OP_SUCCESS opcodes
 	if _has_op_success(tap_script) {
 		return nil // OP_SUCCESS causes immediate success
 	}
+
+	// BIP342: the initial stack is limited like the running one.
+	if len(witness_stack) > MAX_STACK_SIZE { return .Stack_Size }
 
 	// Build stack from witness items
 	stack := stack_init(context.temp_allocator)
@@ -144,14 +164,13 @@ execute_tapscript :: proc(
 		stack_push(&stack, item)
 	}
 
-	// Compute sigops budget: total witness size / 50
-	witness_size := 0
-	for item in witness_stack {
-		witness_size += len(item)
-	}
-	witness_size += len(tap_script)
-	if annex != nil { witness_size += len(annex) }
-	sigops_budget := max(witness_size / 50, 1)
+	// Validation weight budget (BIP342): serialized witness size + 50; each
+	// executed signature check with a non-empty signature costs 50. The old
+	// computation summed only the item payloads (no length prefixes, no
+	// control block) and floored the division — up to several sigops short of
+	// what consensus allows, rejecting valid spends (a chain split the moment
+	// one is mined).
+	sigops_budget := witness_serialized_size + TAPSCRIPT_WEIGHT_OFFSET
 
 	// Execute with tapscript mode
 	codesep_pos := u32(0xffffffff) // no OP_CODESEPARATOR seen yet

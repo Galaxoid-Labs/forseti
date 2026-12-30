@@ -1176,3 +1176,129 @@ test_count_bomb_rejected :: proc(t: ^testing.T) {
 	_, err3 := deserialize_tx(&r3, context.temp_allocator)
 	testing.expect(t, err3 == .Invalid_Data, "tx input count bomb must be rejected")
 }
+
+// Regression (2026-12 audit): counts read off the wire and passed to make()
+// without a plausibility check. Three hostile shapes per site:
+//   2^63      -> int() is negative -> make() traps (remote crash)
+//   2^61 + 1  -> elem_size*len wraps to a tiny allocation behind a huge
+//                slice length -> heap overwrite as the fill loop runs
+//   2^40      -> terabyte allocation -> nil slice -> index panic
+// Every one must come back as a clean error.
+@(test)
+test_untrusted_counts_never_reach_make :: proc(t: ^testing.T) {
+	hostile := [3]u64{1 << 63, (1 << 61) + 1, 1 << 40}
+
+	put_count :: proc(buf: ^[dynamic]byte, v: u64) {
+		append(buf, 0xFF)
+		for i in 0 ..< 8 { append(buf, u8(v >> (uint(i) * 8))) }
+	}
+
+	for count in hostile {
+		// cmpctblock: 80-byte header + 8-byte nonce + shortid count
+		{
+			buf := make([dynamic]byte, 88, context.temp_allocator)
+			put_count(&buf, count)
+			append(&buf, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06)
+			r := reader_init(buf[:])
+			_, err := deserialize_compact_block(&r, context.temp_allocator)
+			testing.expectf(t, err != nil, "cmpctblock shortid count %x must be rejected", count)
+		}
+		// cmpctblock: zero shortids, hostile prefilled count
+		{
+			buf := make([dynamic]byte, 88, context.temp_allocator)
+			append(&buf, 0x00)
+			put_count(&buf, count)
+			append(&buf, 0x00, 0x00)
+			r := reader_init(buf[:])
+			_, err := deserialize_compact_block(&r, context.temp_allocator)
+			testing.expectf(t, err != nil, "cmpctblock prefilled count %x must be rejected", count)
+		}
+		// getblocktxn: 32-byte hash + index count
+		{
+			buf := make([dynamic]byte, 32, context.temp_allocator)
+			put_count(&buf, count)
+			append(&buf, 0x00, 0x00, 0x00)
+			r := reader_init(buf[:])
+			_, err := deserialize_get_block_txn(&r, context.temp_allocator)
+			testing.expectf(t, err != nil, "getblocktxn count %x must be rejected", count)
+		}
+		// blocktxn: 32-byte hash + tx count
+		{
+			buf := make([dynamic]byte, 32, context.temp_allocator)
+			put_count(&buf, count)
+			append(&buf, 0x00, 0x00, 0x00)
+			r := reader_init(buf[:])
+			_, err := deserialize_block_txn(&r, context.temp_allocator)
+			testing.expectf(t, err != nil, "blocktxn count %x must be rejected", count)
+		}
+		// segwit tx: version, marker+flag, 1 input, 1 output, then a hostile
+		// witness item count for input 0.
+		{
+			buf := make([dynamic]byte, 0, 128, context.temp_allocator)
+			append(&buf, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01)
+			for _ in 0 ..< 36 { append(&buf, 0x00) } // prevout
+			append(&buf, 0x00)                         // empty scriptSig
+			append(&buf, 0xFF, 0xFF, 0xFF, 0xFF)       // sequence
+			append(&buf, 0x01)                         // 1 output
+			for _ in 0 ..< 8 { append(&buf, 0x00) }  // value
+			append(&buf, 0x00)                         // empty scriptPubKey
+			put_count(&buf, count)
+			append(&buf, 0x41, 0x41, 0x41, 0x41, 0x00, 0x00, 0x00, 0x00)
+			r := reader_init(buf[:])
+			_, err := deserialize_tx(&r, context.temp_allocator)
+			testing.expectf(t, err != nil, "witness item count %x must be rejected", count)
+		}
+	}
+
+	// A length >= 2^63 converted with int() is negative; it must read as
+	// "not available", not as "fits".
+	data := [4]byte{1, 2, 3, 4}
+	r := reader_init(data[:])
+	testing.expect(t, !reader_has(&r, -1), "negative length must not be available")
+	testing.expect(t, !reader_has(&r, min(int)), "min(int) length must not be available")
+	_, berr := read_bytes(&r, -1, context.temp_allocator)
+	testing.expect(t, berr != nil, "read_bytes with a negative length must fail")
+	testing.expect(t, reader_has(&r, 4) && !reader_has(&r, 5), "ordinary bounds still hold")
+}
+
+// BIP152 transaction indexes are 16-bit; larger values (and differential sums
+// that would overflow) are rejected at decode so no handler ever sees an index
+// that turns negative when converted to int.
+@(test)
+test_compact_index_bounds :: proc(t: ^testing.T) {
+	put_count :: proc(buf: ^[dynamic]byte, v: u64) {
+		append(buf, 0xFF)
+		for i in 0 ..< 8 { append(buf, u8(v >> (uint(i) * 8))) }
+	}
+	// getblocktxn with one index of 2^63
+	{
+		buf := make([dynamic]byte, 32, context.temp_allocator)
+		append(&buf, 0x01)
+		put_count(&buf, 1 << 63)
+		r := reader_init(buf[:])
+		_, err := deserialize_get_block_txn(&r, context.temp_allocator)
+		testing.expect(t, err != nil, "index 2^63 must be rejected")
+	}
+	// two indexes whose differential sum exceeds 16 bits
+	{
+		buf := make([dynamic]byte, 32, context.temp_allocator)
+		append(&buf, 0x02, 0xFD, 0xFF, 0xFF, 0xFD, 0xFF, 0xFF)
+		r := reader_init(buf[:])
+		_, err := deserialize_get_block_txn(&r, context.temp_allocator)
+		testing.expect(t, err != nil, "differential index overflow must be rejected")
+	}
+	// a valid request still decodes: indexes 0, 2, 3
+	{
+		buf := make([dynamic]byte, 32, context.temp_allocator)
+		append(&buf, 0x03, 0x00, 0x01, 0x00)
+		r := reader_init(buf[:])
+		msg, err := deserialize_get_block_txn(&r, context.temp_allocator)
+		testing.expect(t, err == nil, "valid getblocktxn must decode")
+		if err == nil {
+			testing.expect_value(t, len(msg.indices), 3)
+			testing.expect_value(t, msg.indices[0], u64(0))
+			testing.expect_value(t, msg.indices[1], u64(2))
+			testing.expect_value(t, msg.indices[2], u64(3))
+		}
+	}
+}

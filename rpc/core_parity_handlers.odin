@@ -259,8 +259,23 @@ _handle_scanblocks :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Response
 _WAIT_POLL :: 50 * time.Millisecond
 
 // _wait_current returns the current tip as {hash, height}.
+// The waitfor* handlers run WITHOUT the node lock (they sleep); every tip read
+// takes it briefly.
+_wait_tip :: proc(srv: ^RPC_Server) -> (wire.Hash256, int) {
+	chain.node_lock()
+	defer chain.node_unlock()
+	return chain.chain_tip(srv.chain)
+}
+
+// A waiter must give up when the server is stopping: these loops never looked,
+// so a `waitfornewblock` with no timeout kept its connection thread (and the
+// chain state it polls) alive through shutdown.
+_wait_cancelled :: proc(srv: ^RPC_Server) -> bool {
+	return srv.shared != nil && !srv.shared.running
+}
+
 _wait_current :: proc(srv: ^RPC_Server) -> RPC_Response {
-	h, ht := chain.chain_tip(srv.chain)
+	h, ht := _wait_tip(srv)
 	obj := make(json.Object, 2, context.temp_allocator)
 	obj["hash"] = json.Value(json.String(_hash_to_hex(h)))
 	obj["height"] = json.Value(json.Integer(i64(ht)))
@@ -277,14 +292,14 @@ _handle_waitfornewblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Res
 	if t, ok := _get_int_param(params, 0); ok {
 		timeout_ms = t
 	}
-	start_hash, _ := chain.chain_tip(srv.chain)
+	start_hash, _ := _wait_tip(srv)
 	tick := time.tick_now()
 	for {
-		h, _ := chain.chain_tip(srv.chain)
+		h, _ := _wait_tip(srv)
 		if h != start_hash {
 			break
 		}
-		if _timed_out(tick, timeout_ms) {
+		if _timed_out(tick, timeout_ms) || _wait_cancelled(srv) {
 			break
 		}
 		time.sleep(_WAIT_POLL)
@@ -307,11 +322,11 @@ _handle_waitforblock :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	}
 	tick := time.tick_now()
 	for {
-		h, _ := chain.chain_tip(srv.chain)
+		h, _ := _wait_tip(srv)
 		if h == target {
 			break
 		}
-		if _timed_out(tick, timeout_ms) {
+		if _timed_out(tick, timeout_ms) || _wait_cancelled(srv) {
 			break
 		}
 		time.sleep(_WAIT_POLL)
@@ -330,11 +345,11 @@ _handle_waitforblockheight :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_
 	}
 	tick := time.tick_now()
 	for {
-		_, ht := chain.chain_tip(srv.chain)
+		_, ht := _wait_tip(srv)
 		if ht >= target {
 			break
 		}
-		if _timed_out(tick, timeout_ms) {
+		if _timed_out(tick, timeout_ms) || _wait_cancelled(srv) {
 			break
 		}
 		time.sleep(_WAIT_POLL)

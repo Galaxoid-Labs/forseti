@@ -1269,3 +1269,98 @@ test_download_window_bounds_frontier :: proc(t: ^testing.T) {
 	_, present := sm.blocks_in_flight[edge_plus1]
 	testing.expect(t, !present, "block one past the window must not be requested")
 }
+
+// --- Audit regressions ---
+
+// A block hash commits only to the header. A body that does not hash to the
+// header's Merkle root (or is a CVE-2012-2459 duplicate-subtree mutation of
+// it) must be rejected BEFORE staging: once staged under the real hash, the
+// genuine block was dropped as a duplicate and the node wedged on the fake.
+@(test)
+test_block_body_must_match_header :: proc(t: ^testing.T) {
+	sm: Sync_Manager
+	cs, ok := _make_test_chain_state(t, 3)
+	testing.expect(t, ok, "failed to make test chain state")
+	sync_manager_init(&sm, cs, &consensus.REGTEST_PARAMS)
+	defer sync_manager_destroy(&sm)
+
+	a := _make_cmpct_test_tx(1)
+	b := _make_cmpct_test_tx(2)
+	c := _make_cmpct_test_tx(3)
+	other := _make_cmpct_test_tx(99)
+
+	ids := [3]Hash256{wire.tx_id(&a), wire.tx_id(&b), wire.tx_id(&c)}
+	root := crypto.merkle_root(ids[:])
+
+	hdr := wire.Block_Header{
+		version = 1, prev_hash = cs.active_chain[3], merkle_root = root,
+		timestamp = 1296688602 + 4 * 600, bits = 0x207fffff, nonce = 4,
+	}
+	hash := wire.block_header_hash(&hdr)
+	entry := chain.block_index_add(&cs.block_index, &hdr, 4, storage.Block_Status{.Valid_Header})
+
+	good := wire.Block{header = hdr, txs = []wire.Tx{a, b, c}}
+	testing.expect(t, _block_body_matches_header(&sm, &good, hash), "the real body must match")
+
+	wrong := wire.Block{header = hdr, txs = []wire.Tx{a, b, other}}
+	testing.expect(t, !_block_body_matches_header(&sm, &wrong, hash), "different transactions must not match")
+
+	// [a,b,c,c] hashes to the SAME root as [a,b,c] (odd level duplicates the
+	// last node) — the classic mutation.
+	mutated := wire.Block{header = hdr, txs = []wire.Tx{a, b, c, c}}
+	testing.expect(t, !_block_body_matches_header(&sm, &mutated, hash), "duplicate-subtree mutation must not match")
+
+	empty := wire.Block{header = hdr}
+	testing.expect(t, !_block_body_matches_header(&sm, &empty, hash), "an empty body must not match")
+
+	// Through the handler: nothing staged, requeued if it was requested, and
+	// the sync state is untouched (an unsolicited block used to flip a
+	// header-syncing node to In_Sync).
+	peers := make(map[Peer_Id]^Peer, 1, context.temp_allocator)
+	sm.state = .Syncing_Headers
+	sm.blocks_in_flight[hash] = 7
+	testing.expect(t, !sync_handle_block(&sm, 7, &wrong, &peers), "handler must report the mismatch")
+	testing.expect(t, !entry.buffered, "a mismatched body must never be staged")
+	testing.expect_value(t, len(sm.requeue_list), 1)
+	testing.expect_value(t, sm.state, Sync_State.Syncing_Headers)
+}
+
+// Reconstructed compact-block transactions must be deep copies. They used to
+// alias mempool entries, which are freed when the block connects (and by any
+// RBF/eviction while waiting on getblocktxn) — the block was then re-serialized
+// for relay from freed memory.
+@(test)
+test_compact_clone_is_independent :: proc(t: ^testing.T) {
+	src := new(wire.Tx)
+	src.version = 2
+	src.inputs = make([]wire.Tx_In, 1)
+	src.inputs[0].script_sig = make([]byte, 4)
+	src.inputs[0].script_sig[0] = 0xAA
+	src.witness = make([][][]byte, 1)
+	src.witness[0] = make([][]byte, 1)
+	src.witness[0][0] = make([]byte, 3)
+	src.witness[0][0][0] = 0xBB
+	src.outputs = make([]wire.Tx_Out, 1)
+	src.outputs[0].script_pubkey = make([]byte, 2)
+	src.outputs[0].script_pubkey[0] = 0xCC
+
+	clone := _clone_tx(src)
+	defer _free_cloned_tx(&clone)
+
+	// Scribble over, then free, the source — as mempool removal does.
+	src.inputs[0].script_sig[0] = 0
+	src.witness[0][0][0] = 0
+	src.outputs[0].script_pubkey[0] = 0
+	delete(src.inputs[0].script_sig)
+	delete(src.witness[0][0])
+	delete(src.witness[0])
+	delete(src.witness)
+	delete(src.inputs)
+	delete(src.outputs[0].script_pubkey)
+	delete(src.outputs)
+	free(src)
+
+	testing.expect_value(t, clone.inputs[0].script_sig[0], u8(0xAA))
+	testing.expect_value(t, clone.witness[0][0][0], u8(0xBB))
+	testing.expect_value(t, clone.outputs[0].script_pubkey[0], u8(0xCC))
+}

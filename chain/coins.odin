@@ -55,6 +55,7 @@ Coins_Cache :: struct {
 	flush_written:    int,
 	flush_deleted:    int,
 	flush_failed:     bool,
+	flush_give_up:    bool, // set by flush_join after repeated failures: stop respawning the worker
 	// Live flush state for the GUI (written by the flushing thread, read
 	// cross-thread by the status snapshot — plain ints, torn reads harmless).
 	flushing:       bool,
@@ -247,6 +248,35 @@ coins_cache_add :: proc(cc: ^Coins_Cache, outpoint: wire.Outpoint, coin: storage
 		flags = {.Dirty}
 	}
 
+	// Fresh is also wrong when this outpoint is ALREADY known below us (Core's
+	// AddCoin: "fresh = !IsDirty" on a spent entry). The common case is a
+	// reorg: a flushed tx's output is disconnected (leaving a Dirty spent
+	// sentinel = "delete from DB at next flush"), then the same tx is mined
+	// again in the new branch and re-adds the same outpoint. Marked Fresh, a
+	// later spend dropped the entry outright — the pending DB delete was lost
+	// and the spent coin stayed in the UTXO database forever (a spendable
+	// ghost coin, and a wrong gettxoutsetinfo). Same for a coin shadowing the
+	// frozen (mid-flush) layer, and for a BIP30 duplicate coinbase replacing
+	// a coin that is only in the DB.
+	if existing, in_cache := &cc.cache[outpoint]; in_cache {
+		if .Fresh not_in existing.flags {
+			flags -= {.Fresh}
+		}
+		// Replacing the entry: release its accounting first.
+		cc.mem_usage -= CACHE_ENTRY_OVERHEAD + len(existing.coin.script)
+	} else {
+		in_lower := false
+		if cc.frozen != nil {
+			_, in_lower = cc.frozen[outpoint]
+		}
+		if !in_lower && coin.is_coinbase && cc.db != nil {
+			_, in_lower = storage.utxo_db_get(cc.db, outpoint, context.temp_allocator)
+		}
+		if in_lower {
+			flags -= {.Fresh}
+		}
+	}
+
 	cc.cache[outpoint] = Cache_Entry {
 		coin  = storage.UTXO_Coin {
 			height      = coin.height,
@@ -401,8 +431,13 @@ coins_cache_restore :: proc(cc: ^Coins_Cache, outpoint: wire.Outpoint, coin: sto
 // idempotently (see the chunking rationale below and flush_bg.odin).
 coins_cache_flush :: proc(cc: ^Coins_Cache, tip_hash: Hash256, tip_height: int, dc_state: []byte = nil) -> Chain_Error {
 	// A concurrently-running background flush would race this one's tip
-	// marker ahead of its own chunks — reap it fully first.
-	coins_cache_flush_join(cc)
+	// marker ahead of its own chunks — reap it fully first. If it cannot be
+	// completed (storage keeps failing) its frozen layer is not durable, and
+	// writing a NEWER tip marker over it would declare those coins flushed.
+	if !coins_cache_flush_join(cc) {
+		log.errorf("UTXO flush: a previous background flush could not be completed — not writing a new tip")
+		return .Storage_Error
+	}
 	cache_size := len(cc.cache)
 	cc.flushing = true
 	cc.flush_total = cache_size

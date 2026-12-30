@@ -87,7 +87,7 @@ publisher_start :: proc(endpoint_str: string, topics: []string) -> ^Publisher {
 		p.topics[t] = true
 	}
 	p.seq = make(map[string]u32)
-	p.queue = make([dynamic]Notification, 0, 64)
+	p.queue = make([dynamic]Notification, 0, 64, p.allocator)
 	p.subs = make([dynamic]^Sub, 0, 4)
 	p.running = true
 	p.th = thread.create_and_start_with_data(rawptr(p), _publisher_loop)
@@ -143,6 +143,9 @@ _sub_free :: proc(s: ^Sub) {
 
 _publisher_loop :: proc(data: rawptr) {
 	p := cast(^Publisher)data
+	// Everything this thread allocates is freed by whoever stops the
+	// publisher, so both sides must use the same allocator.
+	context.allocator = p.allocator
 	context.logger = log.create_console_logger(.Info, {.Level, .Time, .Terminal_Color})
 	defer log.destroy_console_logger(context.logger)
 
@@ -197,7 +200,11 @@ _publisher_loop :: proc(data: rawptr) {
 		// 3. Drain the queue and fan out.
 		sync.mutex_lock(&p.mutex)
 		pending := p.queue
-		p.queue = make([dynamic]Notification, 0, 64)
+		// Allocate with the publisher's allocator (this thread's default
+		// context is a different one) and free `pending` below: the swapped-
+		// out backing array was never released, leaking one array per
+		// iteration — every 50 ms for the life of the node.
+		p.queue = make([dynamic]Notification, 0, 64, p.allocator)
 		sync.mutex_unlock(&p.mutex)
 
 		for note in pending {
@@ -212,6 +219,7 @@ _publisher_loop :: proc(data: rawptr) {
 			}
 			delete(note.payload, p.allocator)
 		}
+		delete(pending)
 		free_all(context.temp_allocator)
 
 		// 4. Reap dead subscribers.

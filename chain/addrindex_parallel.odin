@@ -124,6 +124,7 @@ _addr_index_catchup_parallel :: proc(cs: ^Chain_State, start, tip_height: int) -
 			off += sz
 		}
 		sync.wait_group_wait(&wg)
+		_pool_discard_done(&cs.verify_pool)
 
 		// Serial ordered apply — coalesce the whole batch into ONE RocksDB commit.
 		// Per-block commits were the serial-apply bottleneck (lock + WAL append ×

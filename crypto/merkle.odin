@@ -5,11 +5,25 @@ package btccrypto
 // the last element is duplicated.
 // Uses SHA256D64 for parallel SIMD hashing of 64-byte pairs (up to 8-way AVX2).
 merkle_root :: proc(hashes: []Hash256) -> Hash256 {
+	root, _ := merkle_root_checked(hashes)
+	return root
+}
+
+// Merkle root plus CVE-2012-2459 mutation detection (Bitcoin Core
+// ComputeMerkleRoot's `mutated` out-param). Bitcoin's tree duplicates the last
+// node of an odd level, so a tx list with its tail duplicated hashes to the
+// SAME root as the original: [a, b, c] and [a, b, c, c] are indistinguishable
+// by root alone. `mutated` is true when any level contains two identical
+// adjacent nodes forming a pair — the signature of such a duplicated subtree.
+// A block whose tx list is mutated has the right hash but the wrong bytes: it
+// must be discarded WITHOUT marking the block hash as invalid or as "have
+// data", or a peer can make the node permanently refuse the real block.
+merkle_root_checked :: proc(hashes: []Hash256) -> (root: Hash256, mutated: bool) {
 	if len(hashes) == 0 {
-		return HASH_ZERO
+		return HASH_ZERO, false
 	}
 	if len(hashes) == 1 {
-		return hashes[0]
+		return hashes[0], false
 	}
 
 	// Allocate enough space to handle odd-length duplication.
@@ -19,6 +33,13 @@ merkle_root :: proc(hashes: []Hash256) -> Hash256 {
 
 	n := len(hashes)
 	for n > 1 {
+		// Mutation check on the level as received, BEFORE our own odd-level
+		// duplication (which legitimately creates an identical final pair).
+		for pos := 0; pos + 1 < n; pos += 2 {
+			if buf[pos] == buf[pos + 1] {
+				mutated = true
+			}
+		}
 		// If odd, duplicate the last hash
 		if n % 2 != 0 {
 			buf[n] = buf[n - 1]
@@ -35,7 +56,7 @@ merkle_root :: proc(hashes: []Hash256) -> Hash256 {
 		n = num_pairs
 	}
 
-	return buf[0]
+	return buf[0], mutated
 }
 
 // --- Partial Merkle Tree (Bitcoin Core CPartialMerkleTree format) ---

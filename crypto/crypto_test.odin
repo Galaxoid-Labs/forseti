@@ -715,3 +715,33 @@ test_message_hash_long :: proc(t: ^testing.T) {
 	testing.expect(t, h2 != Hash256{}, "short message hashes")
 	testing.expect(t, h != h2, "different messages hash differently")
 }
+
+// Audit regressions: the address decoders use fixed stack buffers and are fed
+// raw strings from RPC / Esplora / descriptors. Hostile lengths must fail, not
+// overrun (each of these was a bounds-check panic that took the node down).
+@(test)
+test_address_decoders_reject_hostile_lengths :: proc(t: ^testing.T) {
+	// HRP longer than the old 7-character expansion buffer.
+	_, _, _, _, ok1 := bech32_decode("aaaaaaaaaaaaaaaaaaaa1qqqqqqqqqqqq")
+	testing.expect(t, !ok1, "long HRP must be rejected")
+
+	// Far beyond the 90-character BIP173 limit.
+	long := make([]byte, 400, context.temp_allocator)
+	for i in 0 ..< len(long) { long[i] = 'q' }
+	long[2] = '1'
+	_, _, _, _, ok2 := bech32_decode(string(long))
+	testing.expect(t, !ok2, "over-long bech32 string must be rejected")
+
+	// A real address still decodes.
+	_, ver, _, plen, ok3 := bech32_decode("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+	testing.expect(t, ok3, "BIP173 test vector must decode")
+	testing.expect_value(t, ver, 0)
+	testing.expect_value(t, plen, 20)
+
+	// WIF made only of '1' (base58 zero): the start index went negative.
+	ones := "111111111111111111111111111111111111111111111111111"
+	_, _, ok4 := wif_decode(ones)
+	testing.expect(t, !ok4, "all-'1' WIF must be rejected")
+	_, _, ok5 := wif_decode("1111111111111111111111111111111111111111111111111z")
+	testing.expect(t, !ok5, "mostly-'1' WIF must be rejected")
+}

@@ -24,42 +24,43 @@ fee_rate_less :: proc(a, b: Fee_Rate) -> bool {
 	return a.satoshis * i64(b.size) < b.satoshis * i64(a.size)
 }
 
-// Minimum output value to not be considered dust.
-// dust = 3 * (output_size + input_spending_size) * dust_relay_fee_per_byte
-// dust_relay_fee = 3000 sat/kvB = 3 sat/byte (Bitcoin Core default)
+// Minimum output value to not be considered dust — Bitcoin Core's
+// GetDustThreshold: the output is dust if it costs more to spend than it is
+// worth at the dust relay fee.
+//
+//   size = serialized output + the input that would spend it
+//          (witness program: 32+4+1+(107/4)+4 = 67; anything else: 148)
+//   dust = size * dust_relay_fee / 1000
+//
+// dust_relay_fee is ALREADY Core's "3x the minimum relay fee" (3000 sat/kvB);
+// an earlier version multiplied by 3 again, giving 1638 sat for P2PKH instead
+// of 546 and rejecting ordinary 330/546-sat outputs as non-standard.
+// Results at the default: P2PKH 546, P2SH 540, P2WPKH 294, P2WSH/P2TR 330.
 DUST_RELAY_FEE_PER_KVB :: i64(3000)
 
 get_dust_threshold :: proc(script_pubkey: []byte, dust_relay_fee: i64 = DUST_RELAY_FEE_PER_KVB) -> i64 {
 	n := len(script_pubkey)
 
-	// Output serialization: 8 (value) + compact_size(script_len) + script_len
-	output_size := 8 + _compact_size_len(n) + n
-
-	// Input spending size depends on script type
-	input_size: int
-	if n == 25 && script_pubkey[0] == 0x76 && script_pubkey[1] == 0xa9 {
-		// P2PKH: 32 (txid) + 4 (vout) + 1 (script_len) + 107 (sig+pubkey) + 4 (sequence)
-		input_size = 148
-	} else if n == 23 && script_pubkey[0] == 0xa9 {
-		// P2SH: estimate as P2SH-P2WPKH = 32+4+1+23+4 = 64 (non-witness) + witness
-		input_size = 91
-	} else if n == 22 && script_pubkey[0] == 0x00 && script_pubkey[1] == 0x14 {
-		// P2WPKH: 32+4+1+0+4 = 41 base + 107 witness / 4 ≈ 68 vbytes
-		input_size = 68
-	} else if n == 34 && script_pubkey[0] == 0x00 && script_pubkey[1] == 0x20 {
-		// P2WSH: conservative estimate
-		input_size = 108
-	} else if n == 34 && script_pubkey[0] == 0x51 && script_pubkey[1] == 0x20 {
-		// P2TR: 32+4+1+0+4 = 41 base + 66 witness / 4 ≈ 58 vbytes
-		input_size = 58
-	} else {
-		// Unknown: use P2PKH estimate
-		input_size = 148
+	// Provably unspendable outputs are never dust (Core IsUnspendable).
+	if (n > 0 && script_pubkey[0] == 0x6a) || n > 10_000 {
+		return 0
 	}
 
-	total := output_size + input_size
-	// dust = 3 * total * (dust_relay_fee / 1000)
-	return (3 * i64(total) * dust_relay_fee) / 1000
+	// Output serialization: 8 (value) + compact_size(script_len) + script_len
+	size := 8 + _compact_size_len(n) + n
+
+	// Witness program: 4..42 bytes, version opcode (OP_0 / OP_1..OP_16), then
+	// one direct push covering the rest.
+	is_witness_program := n >= 4 && n <= 42 &&
+		(script_pubkey[0] == 0x00 || (script_pubkey[0] >= 0x51 && script_pubkey[0] <= 0x60)) &&
+		int(script_pubkey[1]) == n - 2
+	if is_witness_program {
+		size += 32 + 4 + 1 + (107 / 4) + 4
+	} else {
+		size += 32 + 4 + 1 + 107 + 4
+	}
+
+	return i64(size) * dust_relay_fee / 1000
 }
 
 _compact_size_len :: proc(n: int) -> int {

@@ -1932,3 +1932,200 @@ test_mainnet_909068_tapscript_annex :: proc(t: ^testing.T) {
 	serr := verify_script(&verifier, tx.inputs[0].script_sig, spk, tx.witness[0])
 	testing.expect(t, serr == .None, fmt.tprintf("annex script-path spend should verify: got %v", serr))
 }
+
+// Regression (2026-12 audit): witness v0 scripts must end with exactly one
+// TRUE stack element. Before the fix, verify_witness_program returned
+// execute_script's result directly and verify_script then replaced the stack
+// with `true`, so a P2WPKH output could be spent with witness [<empty>, <pubkey>]
+// (OP_CHECKSIG with an empty signature pushes false without erroring) — by
+// anyone who knew the public key, with no signature at all.
+@(test)
+test_witness_v0_requires_true_final_stack :: proc(t: ^testing.T) {
+	crypto.init_secp256k1()
+	defer crypto.destroy_secp256k1()
+
+	// Consensus flags as used for block validation (no NULLFAIL — policy only).
+	flags := Verify_Flags{.P2SH, .DER_Sig, .Check_Locktime, .Check_Sequence, .Witness, .Null_Dummy}
+
+	run :: proc(flags: Verify_Flags, script_pubkey: []byte, witness: [][]byte) -> Script_Error {
+		tx := wire.Tx {
+			version = 2,
+			inputs  = []wire.Tx_In{{sequence = 0xFFFFFFFF}},
+			outputs = []wire.Tx_Out{{value = 1000, script_pubkey = []byte{0x51}}},
+			witness = [][][]byte{witness},
+		}
+		spent := []wire.Tx_Out{{value = 5000, script_pubkey = script_pubkey}}
+		cache: Sighash_Cache
+		verifier := Script_Verifier {
+			tx            = &tx,
+			input_idx     = 0,
+			amount        = 5000,
+			flags         = flags,
+			spent_outputs = spent,
+			sighash_cache = &cache,
+		}
+		return verify_script(&verifier, nil, script_pubkey, witness)
+	}
+
+	// --- P2WPKH spent with an EMPTY signature must be rejected ---
+	pubkey := [33]byte{}
+	pubkey[0] = 0x02
+	for i in 1 ..< 33 { pubkey[i] = u8(i) }
+	h160 := crypto.hash160(pubkey[:])
+	p2wpkh := make([]byte, 22, context.temp_allocator)
+	p2wpkh[0] = 0x00
+	p2wpkh[1] = 0x14
+	copy(p2wpkh[2:], h160[:])
+	err := run(flags, p2wpkh, [][]byte{{}, pubkey[:]})
+	testing.expect_value(t, err, Script_Error.Eval_False)
+
+	// --- P2WSH helpers ---
+	p2wsh_for :: proc(witness_script: []byte) -> []byte {
+		h := crypto.sha256_hash(witness_script)
+		spk := make([]byte, 34, context.temp_allocator)
+		spk[0] = 0x00
+		spk[1] = 0x20
+		copy(spk[2:], h[:])
+		return spk
+	}
+
+	// Script leaving FALSE on the stack: OP_0
+	ws_false := []byte{0x00}
+	testing.expect_value(t, run(flags, p2wsh_for(ws_false), [][]byte{ws_false}), Script_Error.Eval_False)
+
+	// Script leaving TWO elements: OP_1 OP_1 (cleanstack is consensus for witness)
+	ws_two := []byte{0x51, 0x51}
+	testing.expect_value(t, run(flags, p2wsh_for(ws_two), [][]byte{ws_two}), Script_Error.Clean_Stack)
+
+	// Script leaving an EMPTY stack: OP_1 OP_DROP
+	ws_empty := []byte{0x51, 0x75}
+	testing.expect_value(t, run(flags, p2wsh_for(ws_empty), [][]byte{ws_empty}), Script_Error.Clean_Stack)
+
+	// 1-of-1 CHECKMULTISIG satisfied with an empty signature -> false -> reject
+	ws_multi := make([dynamic]byte, 0, 40, context.temp_allocator)
+	append(&ws_multi, 0x51, 0x21)
+	append(&ws_multi, ..pubkey[:])
+	append(&ws_multi, 0x51, 0xae)
+	testing.expect_value(t, run(flags, p2wsh_for(ws_multi[:]), [][]byte{{}, {}, ws_multi[:]}), Script_Error.Eval_False)
+
+	// Control: a script leaving exactly one TRUE still passes.
+	ws_true := []byte{0x51}
+	testing.expect_value(t, run(flags, p2wsh_for(ws_true), [][]byte{ws_true}), Script_Error.None)
+}
+
+// Audit regressions: interpreter rules that diverged from Bitcoin Core's
+// EvalScript. Each "must fail" case below was ACCEPTED before the fix (a
+// block containing it would have split this node from the network), and the
+// tapscript budget case was REJECTED although consensus allows it.
+@(test)
+test_interpreter_core_parity_rules :: proc(t: ^testing.T) {
+	crypto.init_secp256k1()
+	defer crypto.destroy_secp256k1()
+
+	Case :: struct {
+		flags:    Verify_Flags,
+		mode:     Exec_Mode,
+		witness:  bool,
+		locktime: u32,
+	}
+	exec :: proc(c: Case, script: []byte, initial: [][]byte = nil, budget: ^int = nil) -> Script_Error {
+		tx := wire.Tx {
+			version  = 2,
+			inputs   = []wire.Tx_In{{sequence = 0}},
+			outputs  = []wire.Tx_Out{{value = 1000, script_pubkey = []byte{0x51}}},
+			locktime = c.locktime,
+		}
+		spent := []wire.Tx_Out{{value = 5000, script_pubkey = []byte{0x51}}}
+		cache: Sighash_Cache
+		verifier := Script_Verifier {
+			tx = &tx, input_idx = 0, amount = 5000, flags = c.flags,
+			spent_outputs = spent, sighash_cache = &cache,
+		}
+		stack := stack_init(context.temp_allocator)
+		for item in initial {
+			stack_push(&stack, item)
+		}
+		leaf: Hash256
+		csep := u32(0xffffffff)
+		return execute_script(&verifier, script, &stack, is_witness = c.witness, exec_mode = c.mode,
+			tapleaf_hash = &leaf, codesep_pos = &csep, sigops_budget = budget)
+	}
+	legacy := Case{flags = {.P2SH, .Check_Locktime, .Check_Sequence}}
+	tapscript := Case{flags = {.P2SH, .Witness, .Taproot}, mode = .Tapscript, witness = true}
+
+	// --- stack limit applies to push opcodes ---
+	pushes := make([]byte, 1001, context.temp_allocator)
+	for i in 0 ..< len(pushes) { pushes[i] = 0x51 } // OP_1
+	testing.expect_value(t, exec(legacy, pushes[:1000]), Script_Error(nil))
+	testing.expect_value(t, exec(legacy, pushes), Script_Error.Stack_Size)
+
+	// --- 520-byte push limit, executed or not ---
+	big :: proc(n: int, in_dead_branch: bool) -> []byte {
+		s := make([dynamic]byte, 0, n + 16, context.temp_allocator)
+		if in_dead_branch { append(&s, 0x00, 0x63) } // OP_0 OP_IF
+		append(&s, 0x4d, u8(n & 0xff), u8(n >> 8)) // OP_PUSHDATA2
+		for _ in 0 ..< n { append(&s, 0xAB) }
+		if in_dead_branch { append(&s, 0x68, 0x51) } // OP_ENDIF OP_1
+		return s[:]
+	}
+	testing.expect_value(t, exec(legacy, big(520, false)), Script_Error(nil))
+	testing.expect_value(t, exec(legacy, big(521, false)), Script_Error.Push_Size)
+	testing.expect_value(t, exec(legacy, big(521, true)), Script_Error.Push_Size)
+
+	// --- OP_VERIF / OP_VERNOTIF fail even in a branch that does not execute ---
+	testing.expect_value(t, exec(legacy, []byte{0x00, 0x63, 0x68, 0x51}), Script_Error(nil)) // control
+	testing.expect(t, exec(legacy, []byte{0x00, 0x63, 0x65, 0x68, 0x51}) != nil, "OP_VERIF in dead branch must fail")
+	testing.expect(t, exec(legacy, []byte{0x00, 0x63, 0x66, 0x68, 0x51}) != nil, "OP_VERNOTIF in dead branch must fail")
+
+	// --- tapscript: OP_IF argument must be empty or 0x01, with no policy flag set ---
+	if_script := []byte{0x63, 0x68, 0x51} // OP_IF OP_ENDIF OP_1
+	testing.expect_value(t, exec(tapscript, if_script, [][]byte{{0x01}}), Script_Error(nil))
+	testing.expect_value(t, exec(tapscript, if_script, [][]byte{{0x02}}), Script_Error.Minimal_If)
+	testing.expect_value(t, exec(tapscript, if_script, [][]byte{{0x01, 0x00}}), Script_Error.Minimal_If)
+	// Legacy scripts are never subject to MINIMALIF, flag or not.
+	legacy_mif := Case{flags = {.P2SH, .Minimal_If}}
+	testing.expect_value(t, exec(legacy_mif, if_script, [][]byte{{0x02}}), Script_Error(nil))
+
+	// --- OP_CHECKSIGADD: the counter is a 4-byte script number ---
+	pk := make([]byte, 32, context.temp_allocator)
+	pk[0] = 0x01
+	csa := []byte{0xba, 0x51, 0x87} // OP_CHECKSIGADD OP_1 OP_EQUAL  (empty sig => n unchanged)
+	testing.expect_value(t, exec(tapscript, csa, [][]byte{{}, {0x01, 0x00, 0x00, 0x00}, pk}), Script_Error(nil))
+	testing.expect(t, exec(tapscript, csa, [][]byte{{}, {0x01, 0x00, 0x00, 0x00, 0x00}, pk}) != nil,
+		"5-byte OP_CHECKSIGADD counter must fail")
+
+	// --- CLTV compares 64-bit: 2^32+5 is not satisfied by a locktime of 5 ---
+	cltv_ok := Case{flags = legacy.flags, locktime = 5}
+	testing.expect_value(t, exec(cltv_ok, []byte{0x55, 0xb1}), Script_Error(nil)) // OP_5 OP_CLTV
+	testing.expect_value(t, exec(cltv_ok, []byte{0x05, 0x05, 0x00, 0x00, 0x00, 0x01, 0xb1}),
+		Script_Error.Unsatisfied_Locktime)
+
+	// --- tapscript validation weight: 50 units per non-empty signature ---
+	sig := make([]byte, 64, context.temp_allocator)
+	sig[0] = 0x01
+	checksig := []byte{0xac} // OP_CHECKSIG
+	enough := 50
+	short := 49
+	testing.expect(t, exec(tapscript, checksig, [][]byte{sig, pk}, &enough) != Script_Error.Taproot_Sigops_Budget,
+		"a budget of 50 covers one signature check")
+	testing.expect_value(t, exec(tapscript, checksig, [][]byte{sig, pk}, &short), Script_Error.Taproot_Sigops_Budget)
+
+	// --- taproot SIGHASH_SINGLE without a matching output is an invalid signature ---
+	{
+		tx := wire.Tx {
+			version = 2,
+			inputs  = []wire.Tx_In{{sequence = 0}, {sequence = 0}},
+			outputs = []wire.Tx_Out{{value = 1000, script_pubkey = []byte{0x51}}},
+		}
+		spent := []wire.Tx_Out{{value = 5000, script_pubkey = []byte{0x51}}, {value = 5000, script_pubkey = []byte{0x51}}}
+		cache: Sighash_Cache
+		verifier := Script_Verifier {
+			tx = &tx, input_idx = 1, amount = 5000, flags = tapscript.flags,
+			spent_outputs = spent, sighash_cache = &cache,
+		}
+		sig65 := make([]byte, 65, context.temp_allocator)
+		sig65[0] = 0x01
+		sig65[64] = 0x03 // SIGHASH_SINGLE, input 1, but only output 0 exists
+		testing.expect_value(t, verify_taproot_key_path(&verifier, sig65, pk, nil), Script_Error.Taproot_Sig_Hash_Type)
+	}
+}

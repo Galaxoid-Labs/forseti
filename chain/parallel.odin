@@ -99,6 +99,23 @@ _arena_pool_acquire :: proc(cs: ^Chain_State) -> ^virtual.Arena {
 	}
 }
 
+// Drop the pool's record of completed tasks. core:thread appends every
+// finished task to pool.tasks_done and keeps it until someone pops it; nothing
+// here ever did, so the list grew by one entry per script check / prefetch
+// chunk for the whole life of the node (millions of entries, re-copied on each
+// growth, during IBD). Results travel through the task data + wait group, so
+// the entries are pure garbage. Cleared in one step under the pool mutex
+// (pool_pop_done is a pop_front — quadratic for a block's worth).
+_pool_discard_done :: proc(pool: ^thread.Pool) {
+	sync.mutex_lock(&pool.mutex)
+	n := len(pool.tasks_done)
+	clear(&pool.tasks_done)
+	sync.mutex_unlock(&pool.mutex)
+	if n > 0 {
+		sync.atomic_sub(&pool.num_done, n)
+	}
+}
+
 // Return an arena to the pool.
 _arena_pool_release :: proc(cs: ^Chain_State, arena: ^virtual.Arena) {
 	sync.mutex_lock(&cs.arena_pool_mu)
@@ -145,6 +162,7 @@ verify_checks_parallel :: proc(
 
 	// Block until all checks complete.
 	sync.wait_group_wait(wg)
+	_pool_discard_done(pool)
 
 	// Check for errors.
 	err_val := sync.atomic_load(&ctrl.first_error)
@@ -262,6 +280,7 @@ prefetch_utxos_parallel :: proc(
 	}
 
 	sync.wait_group_wait(&wg)
+	_pool_discard_done(pool)
 	return items
 }
 

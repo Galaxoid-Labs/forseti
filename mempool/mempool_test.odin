@@ -48,17 +48,12 @@ _remove_dir_contents :: proc(dir: string) {
 // Build a coinbase tx with OP_TRUE output script for easy spending in tests.
 _make_test_coinbase :: proc(height: int) -> wire.Tx {
 	// BIP34 coinbase script: push height
-	height_bytes: [4]byte
-	height_bytes[0] = byte(height & 0xff)
-	height_bytes[1] = byte((height >> 8) & 0xff)
-	height_bytes[2] = byte((height >> 16) & 0xff)
-	height_bytes[3] = byte((height >> 24) & 0xff)
-
-	script_sig := make([]byte, 4, context.temp_allocator)
-	script_sig[0] = 0x03 // push 3 bytes
-	script_sig[1] = height_bytes[0]
-	script_sig[2] = height_bytes[1]
-	script_sig[3] = height_bytes[2]
+	// BIP34 height exactly as consensus requires (CScript() << height), plus a
+	// zero byte so the scriptSig meets the 2-byte coinbase minimum at 0..16.
+	hbuf: [9]byte
+	hn := consensus.bip34_height_script(height, &hbuf)
+	script_sig := make([]byte, hn + 1, context.temp_allocator)
+	copy(script_sig, hbuf[:hn])
 
 	inputs := make([]wire.Tx_In, 1, context.temp_allocator)
 	inputs[0] = wire.Tx_In {
@@ -892,20 +887,36 @@ test_fee_rate_creation :: proc(t: ^testing.T) {
 @(test)
 test_dust_threshold :: proc(t: ^testing.T) {
 	// P2PKH: output_size=8+1+25=34, input_size=148, total=182
-	// dust = 3 * 182 * 3000 / 1000 = 1638
+	// dust = 182 * 3000 / 1000 = 546 (Bitcoin Core's well-known P2PKH dust limit)
 	p2pkh_spk := make([]byte, 25, context.temp_allocator)
 	p2pkh_spk[0] = 0x76; p2pkh_spk[1] = 0xa9; p2pkh_spk[2] = 0x14
 	p2pkh_spk[23] = 0x88; p2pkh_spk[24] = 0xac
 	dust := get_dust_threshold(p2pkh_spk)
 	testing.expect(t, dust > 0, fmt.tprintf("P2PKH dust threshold should be >0, got %d", dust))
-	testing.expect_value(t, dust, i64(1638))
+	testing.expect_value(t, dust, i64(546))
 
-	// P2WPKH: smaller spend cost → lower dust
+	// The other Core reference values (2026-12 audit: the old formula applied
+	// the 3x factor twice — 1638/891/909 — and rejected normal small outputs).
 	p2wpkh_spk := make([]byte, 22, context.temp_allocator)
 	p2wpkh_spk[0] = 0x00; p2wpkh_spk[1] = 0x14
-	dust_wpkh := get_dust_threshold(p2wpkh_spk)
-	testing.expect(t, dust_wpkh > 0, "P2WPKH dust should be >0")
-	testing.expect(t, dust_wpkh < dust, "P2WPKH dust should be less than P2PKH")
+	testing.expect_value(t, get_dust_threshold(p2wpkh_spk), i64(294))
+
+	p2sh_spk := make([]byte, 23, context.temp_allocator)
+	p2sh_spk[0] = 0xa9; p2sh_spk[1] = 0x14; p2sh_spk[22] = 0x87
+	testing.expect_value(t, get_dust_threshold(p2sh_spk), i64(540))
+
+	p2wsh_spk := make([]byte, 34, context.temp_allocator)
+	p2wsh_spk[0] = 0x00; p2wsh_spk[1] = 0x20
+	testing.expect_value(t, get_dust_threshold(p2wsh_spk), i64(330))
+
+	p2tr_spk := make([]byte, 34, context.temp_allocator)
+	p2tr_spk[0] = 0x51; p2tr_spk[1] = 0x20
+	testing.expect_value(t, get_dust_threshold(p2tr_spk), i64(330))
+
+	// OP_RETURN outputs are unspendable and never dust.
+	op_return := make([]byte, 10, context.temp_allocator)
+	op_return[0] = 0x6a
+	testing.expect_value(t, get_dust_threshold(op_return), i64(0))
 }
 
 // --- Mempool config tests ---
@@ -1232,21 +1243,21 @@ test_mempool_datacarrier_disabled :: proc(t: ^testing.T) {
 @(test)
 test_mempool_dust_relay_fee :: proc(t: ^testing.T) {
 	// Test that custom dust_relay_fee changes the threshold
-	// Default: 3000 sat/kvB → P2PKH dust = 1638
+	// Default: 3000 sat/kvB → P2PKH dust = 546
 	p2pkh_spk := make([]byte, 25, context.temp_allocator)
 	p2pkh_spk[0] = 0x76; p2pkh_spk[1] = 0xa9; p2pkh_spk[2] = 0x14
 	p2pkh_spk[23] = 0x88; p2pkh_spk[24] = 0xac
 
 	dust_default := get_dust_threshold(p2pkh_spk, 3000)
-	testing.expect_value(t, dust_default, i64(1638))
+	testing.expect_value(t, dust_default, i64(546))
 
 	// With higher dust relay fee: 6000 sat/kvB → dust should double
 	dust_high := get_dust_threshold(p2pkh_spk, 6000)
-	testing.expect_value(t, dust_high, i64(3276))
+	testing.expect_value(t, dust_high, i64(1092))
 
 	// With lower dust relay fee: 1000 sat/kvB → dust should be lower
 	dust_low := get_dust_threshold(p2pkh_spk, 1000)
-	testing.expect_value(t, dust_low, i64(546))
+	testing.expect_value(t, dust_low, i64(182))
 }
 
 // --- BIP339 wtxid index tests ---
@@ -1296,4 +1307,57 @@ test_mempool_wtxid_index :: proc(t: ^testing.T) {
 	testing.expect(t, !mempool_has_wtxid(mp, wtxid), "wtxid should be gone after remove")
 	_, found2 := mempool_get_by_wtxid(mp, wtxid)
 	testing.expect(t, !found2, "get_by_wtxid should return false after remove")
+}
+
+// Audit regression: a mempool tx that conflicts with a connected block leaves
+// the mempool together with its descendants. They used to stay behind as
+// orphans — still relayed, still selected into block templates.
+@(test)
+test_block_conflict_removes_descendants :: proc(t: ^testing.T) {
+	mp, cs, params, dir := _make_test_mempool(t, "conflict_desc", 103)
+	defer {
+		mempool_destroy(mp)
+		free(mp)
+		chain.chain_state_destroy(cs)
+		free(cs)
+		free(params)
+		_remove_test_dir(dir)
+	}
+
+	subsidy := consensus.get_block_subsidy(0, &consensus.REGTEST_PARAMS)
+
+	// Parent spends coinbase 0.
+	op0 := wire.Outpoint{hash = _get_coinbase_txid(0), index = 0}
+	parent := _make_spend_tx(op0, subsidy, subsidy - 1000)
+	testing.expect_value(t, mempool_add(mp, &parent), Mempool_Error.None)
+	parent_id := wire.tx_id(&parent)
+
+	// Child: spends coinbase 1 (so it passes script checks) and is wired as a
+	// spender of the parent's output, as in test_rbf_evicts_descendants.
+	op1 := wire.Outpoint{hash = _get_coinbase_txid(1), index = 0}
+	child := _make_spend_tx(op1, subsidy, subsidy - 1000)
+	testing.expect_value(t, mempool_add(mp, &child), Mempool_Error.None)
+	child_id := wire.tx_id(&child)
+	mp.spent_outpoints[wire.Outpoint{hash = parent_id, index = 0}] = child_id
+
+	// Unrelated tx stays.
+	op2 := wire.Outpoint{hash = _get_coinbase_txid(2), index = 0}
+	other := _make_spend_tx(op2, subsidy, subsidy - 1000)
+	testing.expect_value(t, mempool_add(mp, &other), Mempool_Error.None)
+	testing.expect_value(t, mempool_count(mp), 3)
+
+	// A block confirms a DIFFERENT spend of coinbase 0.
+	rival := _make_spend_tx(op0, subsidy, subsidy - 5000)
+	block_txs := make([]wire.Tx, 2, context.temp_allocator)
+	block_txs[0] = _make_test_coinbase(103)
+	block_txs[1] = rival
+	block := wire.Block{txs = block_txs}
+	mempool_remove_for_block(mp, &block)
+
+	_, parent_left := mempool_get(mp, parent_id)
+	_, child_left := mempool_get(mp, child_id)
+	testing.expect(t, !parent_left, "conflicting tx must be removed")
+	testing.expect(t, !child_left, "its descendant must be removed with it")
+	testing.expect_value(t, mempool_count(mp), 1)
+	delete_key(&mp.spent_outpoints, wire.Outpoint{hash = parent_id, index = 0})
 }

@@ -272,11 +272,17 @@ chain_state_init :: proc(cs: ^Chain_State, data_dir: string, params: ^consensus.
 		thread.pool_start(&cs.verify_pool)
 	}
 
-	// Growing arenas are used only by parallel script-check workers.
-	if script_threads >= 2 {
-		cs.arena_pool_arenas = make([]virtual.Arena, script_threads)
-		cs.arena_pool_stack = make([dynamic]int, 0, script_threads)
-		for i in 0 ..< script_threads {
+	// One growing arena per POOL thread. Every pool task (script check, prevout
+	// prefetch, address-index build) acquires one, so the arena count must
+	// follow the pool size, not script_threads: with --par=1 (or any 2-3 core
+	// box, where auto-par resolves to 1) the pool still ran prefetch workers
+	// but NO arenas existed, and each worker spun forever in
+	// _arena_pool_acquire — the node hung at 100% CPU on the first block with
+	// uncached inputs. With arenas == threads, acquire can never starve.
+	if pool_size >= 2 {
+		cs.arena_pool_arenas = make([]virtual.Arena, pool_size)
+		cs.arena_pool_stack = make([dynamic]int, 0, pool_size)
+		for i in 0 ..< pool_size {
 			if verr := virtual.arena_init_growing(&cs.arena_pool_arenas[i], 8 * 1024 * 1024); verr != nil {
 				return .Storage_Error
 			}
@@ -386,8 +392,8 @@ chain_state_destroy :: proc(cs: ^Chain_State) {
 		thread.pool_join(&cs.verify_pool)
 		thread.pool_destroy(&cs.verify_pool)
 	}
-	// Script-worker arenas exist only when script verification is parallel.
-	if cs.script_threads >= 2 {
+	// Worker arenas exist whenever the pool does.
+	if len(cs.arena_pool_arenas) > 0 {
 		for &arena in cs.arena_pool_arenas {
 			virtual.arena_destroy(&arena)
 		}
@@ -500,6 +506,15 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		log.errorf("check_block failed at height %d: %v", height, cerr)
 		return .Consensus_Error
 	}
+	// 1b. BIP34: coinbase must commit to the block height.
+	// (Genesis is exempt: it is never contextually checked and predates BIP34.)
+	if height > 0 && height >= cs.params.bip34_height {
+		coinbase := block.txs[0]
+		if !consensus.check_coinbase_height(&coinbase, height) {
+			log.errorf("Block %d: coinbase scriptSig does not start with the height (BIP34)", height)
+			return .Bad_Coinbase_Height
+		}
+	}
 	t_txid := time.tick_now()
 
 	// 2. Check duplicate txids within block
@@ -561,6 +576,13 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 	script_flags := consensus.get_script_flags(height, cs.params)
 	skip_scripts := cs.params.assumevalid_height > 0 && height <= cs.params.assumevalid_height
 
+	// Block sigop cost: the legacy part from the block's own scripts, plus the
+	// P2SH and witness parts added per transaction below (they need the spent
+	// outputs). Enforced regardless of assumevalid, like Core.
+	block_sigop_cost := consensus.count_block_sigops(block) * consensus.WITNESS_SCALE_FACTOR
+	sigops_p2sh := .P2SH in script_flags
+	sigops_witness := .Witness in script_flags
+
 	undo_coins := make([dynamic]Undo_Coin, 0, 64, context.temp_allocator)
 	applied_tx_indices := make([dynamic]int, 0, len(block.txs), context.temp_allocator)
 
@@ -599,7 +621,7 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 			// The returned coin's script is cloned to temp_allocator.
 			spent_coin, ok := coins_cache_spend(&cs.coins, prev_out)
 			if !ok {
-				_rollback_applied_txs(cs, block, applied_tx_indices[:], undo_coins[:])
+				_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
 				return .Inputs_Unavailable
 			}
 
@@ -607,7 +629,7 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 				if height - int(spent_coin.height) < consensus.COINBASE_MATURITY {
 					// Restore the spent coin before rolling back
 					coins_cache_restore(&cs.coins, prev_out, spent_coin)
-					_rollback_applied_txs(cs, block, applied_tx_indices[:], undo_coins[:])
+					_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
 					return .Coinbase_Not_Mature
 				}
 			}
@@ -624,16 +646,31 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 			// Collect undo coins immediately
 			append(&undo_coins, Undo_Coin{outpoint = prev_out, coin = spent_coin})
 
+			// "bad-txns-inputvalues-outofrange": each spent value and the
+			// running sum must stay within MoneyRange (also keeps the i64 sum
+			// from ever overflowing).
+			if spent_coin.amount < 0 || spent_coin.amount > consensus.MAX_MONEY || input_sum > consensus.MAX_MONEY {
+				_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+				return .Bad_Txns_Input_Value
+			}
+
 			// Collect for BIP158 filter.
 			if cs.filter_db != nil {
 				append(&all_spent_scripts, spent_coin.script)
 			}
 		}
 
+		// "bad-blk-sigops": P2SH + witness sigop cost of this tx's inputs.
+		block_sigop_cost += consensus.tx_input_sigop_cost(&block.txs[tx_idx], spent_outputs, sigops_p2sh, sigops_witness)
+		if block_sigop_cost > consensus.MAX_BLOCK_SIGOPS_COST {
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+			return .Bad_Block_Sigops
+		}
+
 		// 4a2. BIP 68: Check relative lock-time (sequence locks)
 		if height >= cs.params.csv_height {
 			if !check_sequence_locks(cs, &tx, height, input_heights, mtp_current) {
-				_rollback_applied_txs(cs, block, applied_tx_indices[:], undo_coins[:])
+				_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
 				return .Non_Final_Tx
 			}
 		}
@@ -670,7 +707,22 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		for out_idx in 0 ..< len(tx.outputs) {
 			output_sum += tx.outputs[out_idx].value
 		}
-		total_fees += input_sum - output_sum
+		// Core Consensus::CheckTxInputs "bad-txns-in-belowout": EVERY tx must
+		// cover its own outputs. Summing (in - out) across the block without
+		// this let one tx create coins from nothing as long as another tx's
+		// fee, or an under-claiming coinbase, absorbed the difference.
+		if input_sum < output_sum {
+			log.errorf("Block %d tx %d: inputs %d < outputs %d", height, tx_idx, input_sum, output_sum)
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+			return .Bad_Txns_In_Below_Out
+		}
+		tx_fee := input_sum - output_sum
+		total_fees += tx_fee
+		// "bad-txns-fee-outofrange" / "bad-txns-accumulated-fee-outofrange"
+		if tx_fee > consensus.MAX_MONEY || total_fees > consensus.MAX_MONEY {
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+			return .Bad_Txns_Input_Value
+		}
 
 		// 4d. Add outputs (available for later txs in same block)
 		for out_idx in 0 ..< len(tx.outputs) {
@@ -701,22 +753,19 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 			serr = verify_checks_serial(cs, batch.checks[:], height)
 		}
 		if serr != .None {
-			_rollback_applied_txs(cs, block, applied_tx_indices[:], undo_coins[:])
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
 			return .Bad_Script
 		}
 	}
 
 	t_scripts := time.tick_now()
 
-	// 4e. Drivechain (BIP300/301): validate against + apply to D1/D2. In
-	// enforce mode a violation rejects the block (DC state already restored
-	// inside the hook; UTXO changes rolled back here).
-	if cs.dc_mode != .Off {
-		if !_dc_connect(cs, block, entry, txids) {
-			_rollback_applied_txs(cs, block, applied_tx_indices[:], undo_coins[:])
-			return .Drivechain_Violation
-		}
-	}
+	// From here on, order matters for atomicity: every step that can FAIL runs
+	// before the first step that cannot be undone by _rollback_applied_txs, and
+	// every failure rolls the UTXO changes back. (Previously a coinbase that
+	// over-claimed, or a failed undo write — disk full — returned with the
+	// whole block's spends and adds still in the coins cache under the OLD tip;
+	// the next flush then persisted a UTXO set matching no block.)
 
 	// 5. Verify coinbase value <= subsidy + total_fees
 	{
@@ -727,11 +776,33 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		}
 		max_coinbase := consensus.get_block_subsidy(height, cs.params) + total_fees
 		if coinbase_value > max_coinbase {
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
 			return .Bad_Coinbase_Value
 		}
 	}
 
-	// 6. Add coinbase outputs
+	// 6. Write undo data (before any coinbase output is added, so a failed
+	// write leaves nothing beyond what the rollback restores).
+	undo := Block_Undo{spent_coins = undo_coins[:]}
+	uerr := write_block_undo(&cs.undo_files, entry, undo)
+	if uerr != .None {
+		_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+		return uerr
+	}
+
+	// 7. Drivechain (BIP300/301): validate against + apply to D1/D2. In
+	// enforce mode a violation rejects the block (DC state already restored
+	// inside the hook; UTXO changes rolled back here). LAST fallible step:
+	// nothing after it can fail, so applied DC state never outlives a
+	// rejected block.
+	if cs.dc_mode != .Off {
+		if !_dc_connect(cs, block, entry, txids) {
+			_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
+			return .Drivechain_Violation
+		}
+	}
+
+	// 8. Add coinbase outputs
 	{
 		coinbase := block.txs[0]
 		for out_idx in 0 ..< len(coinbase.outputs) {
@@ -749,16 +820,9 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		}
 	}
 
-	// 7. Write undo data
-	undo := Block_Undo{spent_coins = undo_coins[:]}
-	uerr := write_block_undo(&cs.undo_files, entry, undo)
-	if uerr != .None {
-		return uerr
-	}
-
 	t_undo := time.tick_now()
 
-	// 8. Update entry status and append to active chain
+	// 9. Update entry status and append to active chain
 	entry.status += {.Valid_Transactions, .Valid_Chain}
 	entry.num_tx = u32(len(block.txs))
 	prev_chain_tx: i64 = 0
@@ -973,7 +1037,7 @@ get_median_time_past :: proc(entry: ^Block_Index_Entry) -> u32 {
 check_sequence_locks :: proc(cs: ^Chain_State, tx: ^wire.Tx, height: int,
 	input_heights: []int, mtp_current: u32) -> bool {
 	// BIP 68 only applies to version 2+ transactions
-	if tx.version < 2 {
+	if u32(tx.version) < 2 { // Core compares nVersion as uint32
 		return true
 	}
 
@@ -1075,6 +1139,42 @@ get_next_work_required :: proc(cs: ^Chain_State, parent_entry: ^Block_Index_Entr
 }
 
 // Accept a block header: validate and add to block index.
+MAX_FUTURE_BLOCK_TIME :: 2 * 60 * 60 // seconds a header may be ahead of our clock (Core)
+MAX_TIMEWARP          :: 600         // BIP94
+
+// Contextual header rules (Core ContextualCheckBlockHeader), everything that
+// depends on the parent rather than on the 80 bytes alone. None of these were
+// enforced: a header with a timestamp at or before the median time past, days
+// in the future, or with an obsolete version was indexed and its block
+// connected — a chain the rest of the network rejects.
+contextual_check_header :: proc(cs: ^Chain_State, header: ^wire.Block_Header, parent: ^Block_Index_Entry) -> Chain_Error {
+	if parent == nil {
+		return .None // genesis
+	}
+	if .Failed in parent.status {
+		return .Bad_Prev_Block
+	}
+	height := parent.height + 1
+
+	if header.timestamp <= get_median_time_past(parent) {
+		return .Time_Too_Old
+	}
+	if cs.params.enforce_bip94 && height % int(cs.params.retarget_interval) == 0 {
+		if i64(header.timestamp) < i64(parent.timestamp) - MAX_TIMEWARP {
+			return .Time_Warp
+		}
+	}
+	if i64(header.timestamp) > time.to_unix_seconds(time.now()) + MAX_FUTURE_BLOCK_TIME {
+		return .Time_Too_New
+	}
+	if (header.version < 2 && height >= cs.params.bip34_height) ||
+	   (header.version < 3 && height >= cs.params.bip66_height) ||
+	   (header.version < 4 && height >= cs.params.bip65_height) {
+		return .Bad_Version
+	}
+	return .None
+}
+
 accept_block_header :: proc(cs: ^Chain_State, header: ^wire.Block_Header) -> (^Block_Index_Entry, Chain_Error) {
 	hash := wire.block_header_hash(header)
 
@@ -1109,6 +1209,10 @@ accept_block_header :: proc(cs: ^Chain_State, header: ^wire.Block_Header) -> (^B
 		if header.bits != expected_bits {
 			log.warnf("Bad difficulty at height %d: expected %08x, got %08x", parent_height + 1, expected_bits, header.bits)
 			return nil, .Bad_Difficulty
+		}
+		if herr := contextual_check_header(cs, header, parent_entry); herr != .None {
+			log.warnf("Header at height %d rejected: %v", parent_height + 1, herr)
+			return nil, herr
 		}
 	}
 
@@ -1170,6 +1274,10 @@ accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Heade
 			expected_bits := get_next_work_required(cs, batch_parent, hdr.timestamp)
 			if hdr.bits != expected_bits {
 				log.warnf("Bad difficulty at height %d: expected %08x, got %08x", parent_height + 1, expected_bits, hdr.bits)
+				continue
+			}
+			if herr := contextual_check_header(cs, &hdr, batch_parent); herr != .None {
+				log.warnf("Header at height %d rejected: %v", parent_height + 1, herr)
 				continue
 			}
 		}
@@ -1512,20 +1620,35 @@ _prefetch_block_utxos :: proc(cs: ^Chain_State, block: ^wire.Block, block_alloc:
 // Processes applied transactions in reverse order: first removes outputs,
 // then restores spent inputs. This handles intra-block spending correctly
 // because reversing in order ensures outputs are restored before being removed.
-_rollback_applied_txs :: proc(cs: ^Chain_State, block: ^wire.Block, applied: []int, undo_coins: []Undo_Coin) {
-	if len(applied) == 0 {
-		return
+_rollback_applied_txs :: proc(cs: ^Chain_State, block: ^wire.Block, txids: []Hash256, applied: []int, undo_coins: []Undo_Coin) {
+	// undo_coins is appended per INPUT as each coin is spent, but a tx only
+	// enters `applied` once ALL its inputs are spent and its outputs added. So
+	// when a tx fails partway (input k missing / immature, or sequence locks
+	// after every input was spent), undo_coins ends with that tx's already-spent
+	// coins, which belong to no applied tx. They were spent LAST, so they are
+	// restored FIRST. (Previously the restore windows were computed backwards
+	// from len(undo_coins) assuming it held only applied txs' coins: every
+	// window was shifted by the partial count, the first coins of the block
+	// were never restored, and with nothing applied yet NOTHING was restored —
+	// the leaked spends were then flushed to disk as deletions.)
+	applied_inputs := 0
+	for tx_idx in applied {
+		applied_inputs += len(block.txs[tx_idx].inputs)
+	}
+	for j := len(undo_coins) - 1; j >= applied_inputs; j -= 1 {
+		uc := undo_coins[j]
+		coins_cache_restore(&cs.coins, uc.outpoint, uc.coin)
 	}
 
 	// Walk applied txs in reverse, undoing outputs then restoring inputs.
-	undo_offset := len(undo_coins)
+	undo_offset := applied_inputs
 
 	for i := len(applied) - 1; i >= 0; i -= 1 {
 		tx_idx := applied[i]
 		tx := block.txs[tx_idx]
 
 		// Remove this tx's outputs (they were added as Fresh, so spending removes them).
-		txid := wire.tx_id(&tx)
+		txid := txids[tx_idx]
 		for out_idx := len(tx.outputs) - 1; out_idx >= 0; out_idx -= 1 {
 			op := wire.Outpoint{hash = txid, index = u32(out_idx)}
 			coins_cache_spend(&cs.coins, op)

@@ -266,7 +266,9 @@ _utxo_decode_value :: proc(data: []byte, allocator := context.allocator) -> (coi
 	}
 	off += cs_size
 
-	if off + int(script_len) > len(data) {
+	// Compare unsigned: int(script_len) of a corrupt value >= 2^63 is negative
+	// and slipped through `off + n > len`, then make() trapped.
+	if script_len > u64(len(data) - off) {
 		return {}, false
 	}
 

@@ -65,6 +65,8 @@ MAX_SCRIPT_SIZE     :: 10_000
 MAX_OPS_PER_SCRIPT  :: 201
 MAX_PUBKEYS_PER_MULTISIG :: 20
 MAX_SCRIPT_ELEMENT_SIZE  :: 520
+TAPSCRIPT_WEIGHT_PER_SIGOP :: 50 // BIP342 VALIDATION_WEIGHT_PER_SIGOP_PASSED
+TAPSCRIPT_WEIGHT_OFFSET    :: 50 // BIP342 VALIDATION_WEIGHT_OFFSET
 
 // Sighash types
 SIGHASH_ALL          :: u32(1)
@@ -303,6 +305,19 @@ _is_single_push :: proc(script_sig: []byte, data: []byte) -> bool {
 	return false
 }
 
+// Witness v0 scripts must finish with EXACTLY one stack element, and it must
+// be true (Bitcoin Core ExecuteWitnessScript: SCRIPT_ERR_CLEANSTACK /
+// SCRIPT_ERR_EVAL_FALSE). This is consensus, not policy: without it a script
+// whose last opcode pushes false without erroring — OP_CHECKSIG given an empty
+// signature — would be accepted, making any P2WPKH output spendable by anyone
+// who knows the public key.
+_witness_v0_final_stack :: proc(stack: ^Script_Stack) -> Script_Error {
+	if stack_size(stack) != 1 { return .Clean_Stack }
+	top := stack_top(stack) or_return
+	if !stack_to_bool(top) { return .Eval_False }
+	return .None
+}
+
 // Verify a witness program (v0 P2WPKH/P2WSH, v1 Taproot).
 verify_witness_program :: proc(
 	verifier: ^Script_Verifier,
@@ -336,7 +351,9 @@ verify_witness_program :: proc(
 			for item in witness {
 				stack_push(&stack, item)
 			}
-			return execute_script(verifier, p2pkh_script, &stack, is_witness = true)
+			err := execute_script(verifier, p2pkh_script, &stack, is_witness = true)
+			if err != nil { return err }
+			return _witness_v0_final_stack(&stack)
 		} else if len(program) == 32 {
 			// P2WSH
 			if witness == nil || len(witness) == 0 { return .Witness_Program_Empty }
@@ -356,7 +373,9 @@ verify_witness_program :: proc(
 				if len(witness[i]) > MAX_SCRIPT_ELEMENT_SIZE { return .Push_Size }
 				stack_push(&stack, witness[i])
 			}
-			return execute_script(verifier, witness_script, &stack, is_witness = true)
+			err := execute_script(verifier, witness_script, &stack, is_witness = true)
+			if err != nil { return err }
+			return _witness_v0_final_stack(&stack)
 		} else {
 			return .Witness_Program_Wrong_Length
 		}
@@ -413,8 +432,23 @@ execute_script :: proc(
 	code_sep_pos := 0 // position of last OP_CODESEPARATOR (byte offset for legacy)
 	opcode_idx := 0   // opcode index for BIP342 code_separator_pos
 
+	// Number of false entries on cond_stack: executing <=> zero. (Scanning the
+	// whole condition stack per opcode was quadratic — a tapscript of nested
+	// OP_IFs made every later opcode walk thousands of entries.)
+	false_conds := 0
+	ran_opcode := false
+
 	pos := 0
 	for pos < len(script) {
+		// Combined stack limit, enforced after EVERY opcode — including the
+		// push opcodes, which `continue` past the check at the bottom of this
+		// loop. Without this a script of 1001+ plain pushes was accepted
+		// (Core: SCRIPT_ERR_STACK_SIZE).
+		if ran_opcode && stack_size(stack) + stack_size(alt) > MAX_STACK_SIZE {
+			return .Stack_Size
+		}
+		ran_opcode = true
+
 		cur_opcode_idx := opcode_idx
 		opcode_idx += 1
 
@@ -422,10 +456,7 @@ execute_script :: proc(
 		pos += 1
 
 		// Determine if we're currently executing (all conditions true)
-		executing := true
-		for c in cond_stack {
-			if !c { executing = false; break }
-		}
+		executing := false_conds == 0
 
 		// Data push: 0x01-0x4b (push N bytes directly)
 		if op >= 0x01 && op <= 0x4b {
@@ -459,6 +490,10 @@ execute_script :: proc(
 			n := int(script[pos]) | int(script[pos + 1]) << 8
 			pos += 2
 			if pos + n > len(script) { return .Script_Too_Large }
+			// Core: a push larger than 520 bytes fails the script whether or
+			// not the branch executes (SCRIPT_ERR_PUSH_SIZE), in every script
+			// version. Only PUSHDATA2/4 can encode one.
+			if n > MAX_SCRIPT_ELEMENT_SIZE { return .Push_Size }
 			if require_minimal && n <= 0xff {
 				return .Minimal_Data
 			}
@@ -469,7 +504,8 @@ execute_script :: proc(
 			if pos + 3 >= len(script) { return .Script_Too_Large }
 			n := int(script[pos]) | int(script[pos + 1]) << 8 | int(script[pos + 2]) << 16 | int(script[pos + 3]) << 24
 			pos += 4
-			if pos + n > len(script) { return .Script_Too_Large }
+			if n < 0 || pos + n > len(script) { return .Script_Too_Large }
+			if n > MAX_SCRIPT_ELEMENT_SIZE { return .Push_Size }
 			if require_minimal && n <= 0xffff {
 				return .Minimal_Data
 			}
@@ -508,12 +544,20 @@ execute_script :: proc(
 			#partial switch Opcode(op) {
 			case .OP_IF, .OP_NOTIF:
 				append(&cond_stack, false)
+				false_conds += 1
+			case .OP_VERIF, .OP_VERNOTIF:
+				// Core evaluates every opcode in OP_IF..OP_ENDIF even in a
+				// non-executing branch; these two have no handler there and
+				// fail the script (SCRIPT_ERR_BAD_OPCODE). Skipping them
+				// accepted scripts Core rejects.
+				return .Disabled_Opcode
 			case .OP_ELSE:
 				if len(cond_stack) == 0 { return .Unbalanced_Conditional }
+				false_conds += 1 if cond_stack[len(cond_stack) - 1] else -1
 				cond_stack[len(cond_stack) - 1] = !cond_stack[len(cond_stack) - 1]
 			case .OP_ENDIF:
 				if len(cond_stack) == 0 { return .Unbalanced_Conditional }
-				pop(&cond_stack)
+				if !pop(&cond_stack) { false_conds -= 1 }
 			case:
 				// Skip non-flow-control opcodes in non-executing branch
 			}
@@ -533,7 +577,10 @@ execute_script :: proc(
 		case .OP_IF, .OP_NOTIF:
 			val := false
 			top_data := stack_pop(stack) or_return
-			if .Minimal_If in flags {
+			// BIP342: in tapscript the argument MUST be empty or exactly 0x01 —
+			// a consensus rule, independent of flags. For witness v0 it is the
+			// MINIMALIF policy flag; legacy scripts are never subject to it.
+			if exec_mode == .Tapscript || (.Minimal_If in flags && is_witness) {
 				if len(top_data) > 1 || (len(top_data) == 1 && top_data[0] != 1) {
 					return .Minimal_If
 				}
@@ -541,17 +588,19 @@ execute_script :: proc(
 			val = stack_to_bool(top_data)
 			if Opcode(op) == .OP_NOTIF { val = !val }
 			append(&cond_stack, val)
+			if !val { false_conds += 1 }
 
 		case .OP_VERIF, .OP_VERNOTIF:
 			return .Verify // Always fail
 
 		case .OP_ELSE:
 			if len(cond_stack) == 0 { return .Unbalanced_Conditional }
+			false_conds += 1 if cond_stack[len(cond_stack) - 1] else -1
 			cond_stack[len(cond_stack) - 1] = !cond_stack[len(cond_stack) - 1]
 
 		case .OP_ENDIF:
 			if len(cond_stack) == 0 { return .Unbalanced_Conditional }
-			pop(&cond_stack)
+			if !pop(&cond_stack) { false_conds -= 1 }
 
 		case .OP_VERIFY:
 			top_data := stack_top(stack) or_return
@@ -847,7 +896,9 @@ execute_script :: proc(
 			n_data := stack_pop(stack) or_return
 			sig_data := stack_pop(stack) or_return
 
-			n := script_num_decode(n_data, max_len = 5, require_minimal = require_minimal) or_return
+			// Core: CScriptNum with the default 4-byte limit. Accepting 5 bytes
+			// here validated scripts Core fails with a script-number overflow.
+			n := script_num_decode(n_data, max_len = 4, require_minimal = require_minimal) or_return
 
 			success := _tapscript_checksig(verifier, pubkey_data, sig_data, tapleaf_hash, codesep_pos, sigops_budget) or_return
 			if success {
@@ -982,11 +1033,14 @@ execute_script :: proc(
 				locktime_data := stack_top(stack) or_return
 				locktime_val := script_num_decode(locktime_data, max_len = 5, require_minimal = require_minimal) or_return
 				if locktime_val < 0 { return .Negative_Locktime }
-				locktime := u32(locktime_val)
+				// Compare as 64-bit (Core CheckLockTime). The operand may be up
+				// to 5 bytes; truncating it to u32 turned e.g. 2^32+5 into 5,
+				// so a lock that can never be satisfied passed.
+				locktime := locktime_val
 
-				tx_locktime := verifier.tx.locktime
+				tx_locktime := i64(verifier.tx.locktime)
 				// Both must be same type (block height or time)
-				if (locktime < LOCKTIME_THRESHOLD) != (tx_locktime < LOCKTIME_THRESHOLD) {
+				if (locktime < i64(LOCKTIME_THRESHOLD)) != (tx_locktime < i64(LOCKTIME_THRESHOLD)) {
 					return .Unsatisfied_Locktime
 				}
 				if locktime > tx_locktime { return .Unsatisfied_Locktime }
@@ -1014,7 +1068,7 @@ execute_script :: proc(
 					// NOP
 				} else {
 					// Version 2+ required for CSV
-					if verifier.tx.version < 2 { return .Unsatisfied_Locktime }
+					if u32(verifier.tx.version) < 2 { return .Unsatisfied_Locktime } // Core compares nVersion as uint32
 
 					tx_seq := verifier.tx.inputs[verifier.input_idx].sequence
 					if tx_seq & SEQUENCE_LOCKTIME_DISABLE_FLAG != 0 {
@@ -1048,11 +1102,26 @@ execute_script :: proc(
 		}
 	}
 
+	// The final opcode may have been a push (see the check at the loop top).
+	if ran_opcode && stack_size(stack) + stack_size(alt) > MAX_STACK_SIZE {
+		return .Stack_Size
+	}
+
 	if len(cond_stack) != 0 {
 		return .Unbalanced_Conditional
 	}
 
 	return nil
+}
+
+// BIP341: SIGHASH_SINGLE with no output at the input's index is an invalid
+// signature (Core SignatureHashSchnorr returns false). The sighash routine
+// just omitted the output hash, so a signature over that digest verified.
+_taproot_single_has_output :: proc(verifier: ^Script_Verifier, hash_type: u32) -> bool {
+	if hash_type & 3 == SIGHASH_SINGLE {
+		return verifier.input_idx < len(verifier.tx.outputs)
+	}
+	return true
 }
 
 // --- Tapscript CHECKSIG helper ---
@@ -1074,9 +1143,10 @@ _tapscript_checksig :: proc(
 		return false, nil
 	}
 
-	// Deduct sigops budget
+	// BIP342 validation weight: each non-empty signature costs 50 units of the
+	// budget (serialized witness size + 50).
 	if sigops_budget != nil {
-		sigops_budget^ -= 1
+		sigops_budget^ -= TAPSCRIPT_WEIGHT_PER_SIGOP
 		if sigops_budget^ < 0 {
 			return false, .Taproot_Sigops_Budget
 		}
@@ -1100,6 +1170,10 @@ _tapscript_checksig :: proc(
 		}
 
 		if !_is_valid_taproot_hash_type(hash_type) {
+			return false, .Taproot_Sig_Hash_Type
+		}
+
+		if !_taproot_single_has_output(verifier, hash_type) {
 			return false, .Taproot_Sig_Hash_Type
 		}
 

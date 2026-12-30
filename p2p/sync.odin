@@ -33,7 +33,7 @@ Compact_Block_State :: struct {
 	header:          wire.Block_Header,
 	block_hash:      Hash256,
 	txs:             []^wire.Tx,  // nil entries = missing
-	txs_owned:       []wire.Tx,   // heap-cloned prefilled txs (owned memory)
+	txs_owned:       []wire.Tx,   // ONE slot per block position; every filled slot is a heap deep-clone we own
 	total_txs:       int,
 	missing_count:   int,
 	missing_indices: []u64,
@@ -272,8 +272,47 @@ sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire
 	}
 }
 
-// Process a received block.
-sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Block, peers: ^map[Peer_Id]^Peer) {
+// Does this block BODY actually belong to its header? The block hash commits
+// only to the 80-byte header, so a peer can attach any transaction list to a
+// real header. Before staging we require: the tx list hashes to the header's
+// Merkle root, it is not a CVE-2012-2459 duplicate-subtree mutation, and (post
+// segwit) the witness data matches the coinbase commitment — i.e. witnesses
+// were not stripped or altered. A body failing these is "wrong bytes for this
+// hash", NOT an invalid block: it must never be staged (the real block would
+// then be dropped as a duplicate and sync would halt on the fake).
+_block_body_matches_header :: proc(sm: ^Sync_Manager, block: ^wire.Block, block_hash: Hash256) -> bool {
+	if len(block.txs) == 0 {
+		return false
+	}
+	txids := make([]Hash256, len(block.txs), context.temp_allocator)
+	for i in 0 ..< len(block.txs) {
+		txids[i] = wire.tx_id(&block.txs[i])
+	}
+	root, mutated := crypto.merkle_root_checked(txids)
+	if root != block.header.merkle_root || mutated {
+		return false
+	}
+	entry, known := sm.chain.block_index.entries[block_hash]
+	if known && entry.height >= sm.chain.params.segwit_height {
+		if consensus.has_witness_commitment(block) {
+			if consensus.check_witness_commitment(block) != .None {
+				return false
+			}
+		} else {
+			for i in 0 ..< len(block.txs) {
+				if wire.tx_has_witness(&block.txs[i]) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// Process a received block. Returns false when the body does not belong to
+// its header (mutated / witness-stripped): nothing was staged, the block is
+// requeued, and the caller should treat the sender as misbehaving.
+sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Block, peers: ^map[Peer_Id]^Peer) -> bool {
 	block_hash := wire.block_header_hash(&block.header)
 
 	// Remove from in-flight tracking — decrement the OWNER's count (the peer
@@ -292,6 +331,14 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 		}
 	}
 
+	if !_block_body_matches_header(sm, block, block_hash) {
+		log.warnf("Peer %d sent a block whose transactions do not match its header (mutated or witness-stripped) — discarding and re-requesting", peer_id)
+		if was_in_flight {
+			append(&sm.requeue_list, block_hash)
+		}
+		return false
+	}
+
 	// Credit delivery to the actual sender.
 	ps, ps_found := sm.peer_sync[peer_id]
 	if ps_found {
@@ -306,7 +353,7 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 	serr := chain.buffer_block(sm.chain, &blk)
 	if serr != .None {
 		log.errorf("Failed to buffer block: %v", serr)
-		return
+		return true
 	}
 
 	// Try to connect as many consecutive blocks as possible from tip.
@@ -330,7 +377,7 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 			log.errorf("Block validation failed at height %d: %v — sync halted", tip_height + 1, cerr)
 		}
 		// Don't requeue or request more blocks — chain is stuck.
-		return
+		return true
 	}
 
 	// If a competing branch now carries more work than the active chain
@@ -411,13 +458,17 @@ sync_handle_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, block: ^wire.Bloc
 	// Request more blocks.
 	sync_request_blocks(sm, peers)
 
-	// Check if we're done.
+	// Check if we're done. ONLY from Downloading_Blocks: this check used to run
+	// in every state, so one unsolicited block during header sync (empty queue,
+	// nothing in flight) flipped the node to In_Sync on a stale chain — header
+	// sync stopped, the listener opened, and txs were accepted against an old tip.
 	remaining := len(sm.requeue_list) + len(sm.blocks_to_download) - sm.download_cursor
-	if remaining == 0 && len(sm.blocks_in_flight) == 0 {
+	if sm.state == .Downloading_Blocks && remaining == 0 && len(sm.blocks_in_flight) == 0 {
 		_, height := chain.chain_tip(sm.chain)
 		log.infof("Block download complete. In sync at height %d", height)
 		sm.state = .In_Sync
 	}
+	return true
 }
 
 // Compute the dynamic block limit for a peer based on throughput scoring.
@@ -1036,8 +1087,10 @@ sync_handle_compact_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, cmpct: ^w
 
 	if mp != nil {
 		for _, mp_entry in mp.entries {
-			wtxid := wire.tx_witness_id(&mp_entry.tx)
-			sid := crypto.compact_block_shortid(k0, k1, wtxid)
+			// entry.wtxid is cached at acceptance — recomputing it here
+			// re-serialized and double-SHA256'd the ENTIRE mempool on every
+			// compact block, on the P2P thread, right as a new block arrives.
+			sid := crypto.compact_block_shortid(k0, k1, mp_entry.wtxid)
 			// Handle collision: if two mempool txs produce same shortid, mark as ambiguous.
 			if sid in sid_map {
 				collisions[sid] = true
@@ -1053,8 +1106,13 @@ sync_handle_compact_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, cmpct: ^w
 
 	// Allocate tx pointer array and fill from prefilled + shortids.
 	tx_ptrs := make([]^wire.Tx, total_txs)
-	// Deep-clone prefilled txs to heap (compact block data is temp-allocated).
-	txs_owned := make([]wire.Tx, len(cmpct.prefilled_txs))
+	// One OWNED deep-clone per block position, for prefilled AND mempool txs.
+	// Mempool txs must be cloned, never aliased: (a) connecting this very
+	// block removes them from the mempool (mempool_remove_for_block frees the
+	// entry) BEFORE the block is re-serialized for the cmpctblock / ZMQ
+	// announcement, and (b) while waiting on getblocktxn any RBF, eviction or
+	// expiry can free an entry we still point at. Both were use-after-frees.
+	txs_owned := make([]wire.Tx, total_txs)
 
 	// Build a set of prefilled indices for position mapping.
 	prefilled_positions := make(map[u64]int, len(cmpct.prefilled_txs), context.temp_allocator)
@@ -1070,9 +1128,9 @@ sync_handle_compact_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, cmpct: ^w
 	for pos in 0 ..< total_txs {
 		pi, is_prefilled := prefilled_positions[u64(pos)]
 		if is_prefilled {
-			// Deep clone the prefilled tx.
-			txs_owned[pi] = _clone_tx(&cmpct.prefilled_txs[pi].tx)
-			tx_ptrs[pos] = &txs_owned[pi]
+			// Deep clone the prefilled tx (compact block data is temp-allocated).
+			txs_owned[pos] = _clone_tx(&cmpct.prefilled_txs[pi].tx)
+			tx_ptrs[pos] = &txs_owned[pos]
 		} else {
 			// Map from shortid.
 			if shortid_cursor < len(cmpct.shortids) {
@@ -1080,7 +1138,8 @@ sync_handle_compact_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, cmpct: ^w
 				shortid_cursor += 1
 				mp_tx, found := sid_map[sid]
 				if found {
-					tx_ptrs[pos] = mp_tx
+					txs_owned[pos] = _clone_tx(mp_tx)
+					tx_ptrs[pos] = &txs_owned[pos]
 				} else {
 					missing_count += 1
 					append(&missing_indices, u64(pos))
@@ -1098,14 +1157,19 @@ sync_handle_compact_block :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, cmpct: ^w
 		log.infof("Compact block reconstructed from mempool (%d txs)", total_txs)
 
 		// IMPORTANT: free owned txs AFTER sync_handle_block, because the
-		// assembled block's tx slices point into txs_owned/mempool memory.
-		sync_handle_block(sm, peer_id, &block, peers)
+		// assembled block's tx slices point into txs_owned memory.
+		body_ok := sync_handle_block(sm, peer_id, &block, peers)
 
 		for i in 0 ..< len(txs_owned) {
 			_free_cloned_tx(&txs_owned[i])
 		}
 		delete(txs_owned)
 		delete(tx_ptrs)
+		if !body_ok {
+			// Short-ID collision (or a lying peer): the reconstruction is not
+			// the block. Fetch the full block instead (BIP152).
+			_request_full_block(peers, peer_id, block_hash)
+		}
 		return
 	}
 
@@ -1147,6 +1211,12 @@ sync_handle_block_txn :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, msg: ^wire.Bl
 		log.warnf("blocktxn hash mismatch — ignoring")
 		return
 	}
+	// Only the peer we asked may answer: otherwise any peer could race in
+	// garbage transactions for a block another peer announced.
+	if peer_id != cs.from_peer {
+		log.debugf("blocktxn from peer %d but request went to peer %d — ignoring", peer_id, cs.from_peer)
+		return
+	}
 
 	// Verify tx count matches missing count.
 	if len(msg.txs) != cs.missing_count {
@@ -1155,35 +1225,17 @@ sync_handle_block_txn :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, msg: ^wire.Bl
 		return
 	}
 
-	// Extend owned txs array to include blocktxn responses.
-	old_owned := cs.txs_owned
-	new_owned := make([]wire.Tx, len(old_owned) + len(msg.txs))
-	copy(new_owned, old_owned)
-	owned_cursor := len(old_owned)
-
-	// Fix up prefilled tx pointers: they currently point into old_owned,
-	// which we're about to free. Redirect them to the same index in new_owned.
-	for i in 0 ..< len(old_owned) {
-		old_ptr := &old_owned[i]
-		for j in 0 ..< len(cs.txs) {
-			if cs.txs[j] == old_ptr {
-				cs.txs[j] = &new_owned[i]
-				break
-			}
-		}
-	}
-
-	// Fill missing slots.
+	// Fill the missing slots with owned clones. txs_owned has one slot per
+	// block position, so no reallocation or pointer fix-up is needed.
 	for i in 0 ..< cs.missing_count {
-		idx := cs.missing_indices[i]
-		new_owned[owned_cursor] = _clone_tx(&msg.txs[i])
-		cs.txs[idx] = &new_owned[owned_cursor]
-		owned_cursor += 1
+		idx := int(cs.missing_indices[i])
+		if idx < 0 || idx >= len(cs.txs_owned) {
+			_compact_state_fallback(sm, peers)
+			return
+		}
+		cs.txs_owned[idx] = _clone_tx(&msg.txs[i])
+		cs.txs[idx] = &cs.txs_owned[idx]
 	}
-
-	// Free old owned array (new one supersedes it — all pointers redirected above).
-	delete(old_owned)
-	cs.txs_owned = new_owned
 
 	// Assemble block.
 	block := _assemble_block(&cs.header, cs.txs)
@@ -1194,8 +1246,27 @@ sync_handle_block_txn :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, msg: ^wire.Bl
 	// IMPORTANT: destroy compact state AFTER sync_handle_block, because the
 	// assembled block's tx slices point into cs.txs_owned memory. Destroying
 	// before store_block would be use-after-free.
-	sync_handle_block(sm, from_peer, &block, peers)
+	body_ok := sync_handle_block(sm, from_peer, &block, peers)
+	block_hash := cs.block_hash
 	_compact_state_destroy(sm)
+	if !body_ok {
+		_request_full_block(peers, from_peer, block_hash)
+	}
+}
+
+// Ask for the full block: from `prefer` if it is still active, else any active peer.
+_request_full_block :: proc(peers: ^map[Peer_Id]^Peer, prefer: Peer_Id, block_hash: Hash256) {
+	inv := [1]wire.Inv_Vector{{type = .Witness_Block, hash = block_hash}}
+	if peer, found := peers[prefer]; found && peer.state == .Active {
+		peer_send_getdata(peer, inv[:])
+		return
+	}
+	for _, p in peers {
+		if p.state == .Active {
+			peer_send_getdata(p, inv[:])
+			return
+		}
+	}
 }
 
 // Assemble a full block from header + array of tx pointers.

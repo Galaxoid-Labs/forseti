@@ -106,6 +106,14 @@ check_signet_block :: proc(block: ^wire.Block, params: ^Chain_Params) -> Consens
 		if wc_err != .None {
 			return .Bad_Signet_Signature
 		}
+		// The count comes straight from the block's coinbase, which is checked
+		// BEFORE proof-of-work on signet: every item needs at least one byte, so
+		// a count larger than the bytes left is a lie. Unchecked, 2^63 made a
+		// negative-length make() (panic) and 2^40 a terabyte allocation — a
+		// single unmined block from any peer took a signet node down.
+		if wire.check_element_count(&r, witness_count_val, 1) != .None {
+			return .Bad_Signet_Signature
+		}
 		witness_count := int(witness_count_val)
 		sol_witness = make([][]byte, witness_count, context.temp_allocator)
 		for i in 0 ..< witness_count {

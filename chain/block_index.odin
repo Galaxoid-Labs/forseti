@@ -1,5 +1,7 @@
 package chain
 
+import "core:log"
+
 import "../consensus"
 import "core:mem"
 import "../storage"
@@ -62,6 +64,8 @@ block_index_destroy :: proc(idx: ^Block_Index) {
 	delete(idx.by_prev)
 }
 
+MAX_PLAUSIBLE_HEIGHT :: 100_000_000 // ~1,900 years of 10-minute blocks
+
 // Load all records from Index_DB, link prev pointers, build skip lists.
 block_index_load :: proc(idx: ^Block_Index, db: ^storage.Index_DB) {
 	n := len(db.records)
@@ -78,6 +82,12 @@ block_index_load :: proc(idx: ^Block_Index, db: ^storage.Index_DB) {
 	for hash, rec in db.records {
 		entry := &idx.slab[i]
 		i += 1
+		// A corrupt record's height sizes the counting-sort table below; an
+		// absurd value was a multi-gigabyte allocation (or a negative index).
+		if int(rec.height) < 0 || int(rec.height) > MAX_PLAUSIBLE_HEIGHT {
+			log.errorf("Block index: skipping corrupt record with height %d", rec.height)
+			continue // the slab slot stays unused
+		}
 		entry.hash = hash
 		entry.prev_hash = rec.prev_hash
 		entry.height = int(rec.height)
@@ -95,6 +105,7 @@ block_index_load :: proc(idx: ^Block_Index, db: ^storage.Index_DB) {
 		entry.undo_size = rec.undo_size
 		idx.entries[hash] = entry
 	}
+	n = len(idx.entries) // skipped corrupt records leave slab slots unused
 
 	// Link prev pointers, find genesis, build by_prev index.
 	max_h := 0

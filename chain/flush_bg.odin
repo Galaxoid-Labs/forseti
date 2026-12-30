@@ -4,6 +4,7 @@ import "core:log"
 import "core:mem/virtual"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import "../storage"
 import "../wire"
 
@@ -101,6 +102,10 @@ coins_cache_flush_pump :: proc(cc: ^Coins_Cache) -> (completed: bool, err: Chain
 		// for reads (dropping it would vanish coins until a restart). Retain
 		// it and respawn the worker — chunk writes are idempotent, so a
 		// partial previous attempt is harmless.
+		if cc.flush_give_up {
+			log.errorf("UTXO background flush FAILED repeatedly — giving up (frozen layer retained, tip marker NOT advanced)")
+			return false, .Storage_Error
+		}
 		log.errorf("UTXO background flush FAILED — retaining frozen layer and retrying")
 		cc.flush_failed = false
 		cc.flush_done = false
@@ -129,6 +134,10 @@ coins_cache_flush_pump :: proc(cc: ^Coins_Cache) -> (completed: bool, err: Chain
 	werr := storage.ldb_batch_write(cc.db.store.chainstate_db, cc.db.store.sync_opts, batch)
 	if werr != .None {
 		// Same retention logic: without the tip marker nothing is durable yet.
+		if cc.flush_give_up {
+			log.errorf("UTXO background flush: tip marker write FAILED repeatedly — giving up (tip marker NOT advanced)")
+			return false, .Storage_Error
+		}
 		log.errorf("UTXO background flush: tip marker write failed — will retry on next pump")
 		cc.flush_done = true // stay reapable
 		cc.flush_thread = thread.create_and_start_with_data(rawptr(cc), _flush_worker)
@@ -153,17 +162,41 @@ coins_cache_flush_pump :: proc(cc: ^Coins_Cache) -> (completed: bool, err: Chain
 
 // Block until any in-flight background flush is fully reaped. Used by the
 // shutdown path and by backpressure (cache overfilling while a flush runs).
-coins_cache_flush_join :: proc(cc: ^Coins_Cache) {
+// Returns false when the flush could NOT be completed: storage failed
+// FLUSH_JOIN_MAX_FAILURES times in a row. The frozen layer is then still in
+// memory and the tip marker was not advanced, so on-disk state is exactly what
+// crash recovery expects — the caller must treat the flush as failed.
+//
+// This loop used to retry forever with no pause: on a persistent error (disk
+// full, a dead filesystem, the 2026 bad-fd incident) every caller — including
+// shutdown — hung at 100% CPU and the only way out was kill -9.
+FLUSH_JOIN_MAX_FAILURES :: 3
+
+coins_cache_flush_join :: proc(cc: ^Coins_Cache) -> bool {
 	if cc.flush_thread == nil {
-		return
+		return !cc.flush_give_up || cc.frozen == nil
 	}
+	failures := 0
 	for {
-		completed, _ := coins_cache_flush_pump(cc)
-		if completed {
-			return
+		if failures >= FLUSH_JOIN_MAX_FAILURES - 1 {
+			cc.flush_give_up = true
 		}
-		sync.cpu_relax()
-		thread.yield()
+		completed, err := coins_cache_flush_pump(cc)
+		if completed {
+			cc.flush_give_up = false
+			return true
+		}
+		if err != .None {
+			failures += 1
+			if cc.flush_thread == nil {
+				return false // gave up; nothing is running
+			}
+			time.sleep(500 * time.Millisecond) // back off before the retry is reaped
+		} else {
+			// Worker still running: sleep instead of spinning a core for the
+			// minutes a large flush takes.
+			time.sleep(time.Millisecond)
+		}
 	}
 }
 

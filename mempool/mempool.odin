@@ -348,7 +348,7 @@ mempool_add :: proc(mp: ^Mempool, tx: ^wire.Tx) -> Mempool_Error {
 
 	// Evict conflicting txs + descendants before adding replacement
 	for txid in conflict_set {
-		mempool_remove(mp, txid)
+		mempool_remove_recursive(mp, txid)
 	}
 
 	// 9. Clone tx, create entry, add to maps
@@ -409,8 +409,47 @@ mempool_remove :: proc(mp: ^Mempool, txid: Hash256) {
 	delete_key(&mp.entries, txid)
 }
 
+// Remove a transaction AND every in-mempool descendant (anything spending its
+// outputs, transitively). Use this whenever the transaction is leaving the
+// mempool WITHOUT confirming — conflict with a block, eviction, expiry,
+// replacement: its children then spend outputs that will never exist. Plain
+// mempool_remove left those children behind as orphans, which were still
+// relayed and still selected into block templates (an invalid block for any
+// miner using getblocktemplate).
+mempool_remove_recursive :: proc(mp: ^Mempool, txid: Hash256) -> int {
+	pending := make([dynamic]Hash256, 0, 8, context.temp_allocator)
+	append(&pending, txid)
+	removed := 0
+	for len(pending) > 0 {
+		id := pop(&pending)
+		entry, found := mp.entries[id]
+		if !found {
+			continue // already removed via another path
+		}
+		for out_idx in 0 ..< len(entry.tx.outputs) {
+			if child, spent := mp.spent_outpoints[wire.Outpoint{hash = id, index = u32(out_idx)}]; spent {
+				append(&pending, child)
+			}
+		}
+		mempool_remove(mp, id)
+		removed += 1
+	}
+	return removed
+}
+
 // Remove all confirmed transactions and any conflicting transactions.
 mempool_remove_for_block :: proc(mp: ^Mempool, block: ^wire.Block) {
+	// Nothing to reconcile against an empty mempool (all of IBD): skip the
+	// per-transaction txid hashing below — it was two double-SHA256 passes
+	// over every transaction of every block for no effect.
+	if len(mp.entries) == 0 {
+		estimator_process_block(&mp.estimator, chain.chain_height(mp.chain), nil)
+		mp.min_fee = mp.config.min_relay_tx_fee
+		mempool_update_tip(mp)
+		mp.estimator.best_height = max(mp.tip_height, 0)
+		return
+	}
+
 	// Fee estimation: record confirmations at the block's height (the chain
 	// has already connected it) before the entries disappear.
 	{
@@ -422,8 +461,10 @@ mempool_remove_for_block :: proc(mp: ^Mempool, block: ^wire.Block) {
 		estimator_process_block(&mp.estimator, chain.chain_height(mp.chain), confirmed[:])
 	}
 
-	// Collect txids to remove (confirmed + conflicting)
+	// Collect txids to remove. Confirmed txs leave alone (their children stay
+	// valid); conflicting txs take their descendants with them.
 	to_remove := make([dynamic]Hash256, 0, len(block.txs), context.temp_allocator)
+	conflicts := make([dynamic]Hash256, 0, 8, context.temp_allocator)
 
 	for tx_idx in 0 ..< len(block.txs) {
 		tx := block.txs[tx_idx]
@@ -440,7 +481,7 @@ mempool_remove_for_block :: proc(mp: ^Mempool, block: ^wire.Block) {
 				prev_out := tx.inputs[in_idx].previous_output
 				conflicting, cfound := mp.spent_outpoints[prev_out]
 				if cfound && conflicting != tx_hash {
-					append(&to_remove, conflicting)
+					append(&conflicts, conflicting)
 				}
 			}
 		}
@@ -448,6 +489,9 @@ mempool_remove_for_block :: proc(mp: ^Mempool, block: ^wire.Block) {
 
 	for hash in to_remove {
 		mempool_remove(mp, hash)
+	}
+	for hash in conflicts {
+		mempool_remove_recursive(mp, hash)
 	}
 
 	// Reset dynamic min fee if usage dropped below limit
@@ -609,21 +653,56 @@ _mempool_limit_size :: proc(mp: ^Mempool, protect_txid: Hash256) {
 
 	// Sort entries ascending by fee rate
 	sorted := mempool_get_sorted(mp, context.temp_allocator)
+	// Copy out what the loop needs BEFORE removing anything: eviction takes
+	// descendants along, so later `sorted` pointers may already be freed.
+	Victim :: struct { txid: Hash256, rate: i64 }
+	victims := make([]Victim, len(sorted), context.temp_allocator)
+	for e, i in sorted {
+		victims[i] = Victim{txid = e.txid, rate = fee_rate_per_kvb(e.fee_rate)}
+	}
 	// sorted is descending — iterate from the end (lowest fee rate)
-	idx := len(sorted) - 1
+	idx := len(victims) - 1
 	for idx >= 0 && mp.usage > limit_bytes {
-		entry := sorted[idx]
+		v := victims[idx]
 		idx -= 1
-		if entry.txid == protect_txid {
+		if v.txid == protect_txid || v.txid not_in mp.entries {
+			continue
+		}
+		// Never evict an ancestor of the just-added tx out from under it.
+		if _is_ancestor_of(mp, v.txid, protect_txid) {
 			continue
 		}
 		// Update min_fee to the evicted entry's fee rate
-		evicted_rate := fee_rate_per_kvb(entry.fee_rate)
-		if evicted_rate > mp.min_fee {
-			mp.min_fee = evicted_rate
+		if v.rate > mp.min_fee {
+			mp.min_fee = v.rate
 		}
-		mempool_remove(mp, entry.txid)
+		mempool_remove_recursive(mp, v.txid)
 	}
+}
+
+// Is `ancestor` an in-mempool ancestor of `txid`?
+_is_ancestor_of :: proc(mp: ^Mempool, ancestor, txid: Hash256) -> bool {
+	pending := make([dynamic]Hash256, 0, 8, context.temp_allocator)
+	seen := make(map[Hash256]bool, 8, context.temp_allocator)
+	append(&pending, txid)
+	for len(pending) > 0 {
+		id := pop(&pending)
+		entry, found := mp.entries[id]
+		if !found {
+			continue
+		}
+		for in_idx in 0 ..< len(entry.tx.inputs) {
+			parent := entry.tx.inputs[in_idx].previous_output.hash
+			if parent == ancestor {
+				return true
+			}
+			if parent in mp.entries && parent not_in seen {
+				seen[parent] = true
+				append(&pending, parent)
+			}
+		}
+	}
+	return false
 }
 
 // --- Transaction expiry ---
@@ -644,10 +723,11 @@ mempool_expire :: proc(mp: ^Mempool) -> int {
 		}
 	}
 
+	removed := 0
 	for txid in to_remove {
-		mempool_remove(mp, txid)
+		removed += mempool_remove_recursive(mp, txid)
 	}
-	return len(to_remove)
+	return removed
 }
 
 // --- Chain limits ---

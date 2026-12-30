@@ -28,8 +28,12 @@ check_element_count :: proc(r: ^Wire_Reader, count: u64, min_element_size: int) 
 	return nil
 }
 
+// n may come from an untrusted length converted with int(u64): a negative n
+// (value >= 2^63) must be "not available", never "fits" — `pos + n <= len` is
+// true for negative n, and the caller would then make() a negative-length
+// slice, which traps and takes the node down.
 reader_has :: proc(r: ^Wire_Reader, n: int) -> bool {
-	return r.pos + n <= len(r.data)
+	return n >= 0 && n <= len(r.data) - r.pos
 }
 
 // --- Primitive reads (little-endian) ---
@@ -284,6 +288,10 @@ deserialize_witness :: proc(r: ^Wire_Reader, input_count: int, allocator := cont
 	witness = make([][][]byte, input_count, allocator)
 	for i in 0 ..< input_count {
 		item_count := read_compact_size(r) or_return
+		// Each witness item is at least its 1-byte CompactSize length. Without
+		// this a count of 2^60+1 makes elem_size*len wrap to a tiny allocation
+		// behind a huge slice length (heap overwrite); 2^63 traps in make().
+		check_element_count(r, item_count, 1) or_return
 		items := make([][]byte, int(item_count), allocator)
 		for j in 0 ..< int(item_count) {
 			items[j] = read_var_bytes(r, allocator) or_return

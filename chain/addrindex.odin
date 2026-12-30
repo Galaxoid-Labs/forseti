@@ -40,6 +40,12 @@ _addr_index_build_rows :: proc(
 		// Spending rows (non-coinbase inputs) — consume the spent coins in order.
 		if !consensus.is_coinbase_tx(tx) {
 			for in_idx in 0 ..< len(tx.inputs) {
+				if cursor >= len(spent) {
+					// Undo data shorter than the block's inputs (corrupt rev
+					// record): index what we have rather than index out of range.
+					log.errorf("addrindex: undo data for height %d has %d coins, fewer than the block's inputs", height, len(spent))
+					return f[:], s[:], t[:]
+				}
 				uc := spent[cursor]
 				cursor += 1
 				sh := crypto.sha256_hash(uc.coin.script)

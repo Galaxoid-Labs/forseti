@@ -744,6 +744,24 @@ main :: proc() {
 		return
 	}
 
+	// Option conflicts are refused HERE, before the datadir lock, the RPC
+	// server or any thread exists. Several of these were only detected deep in
+	// startup — after the P2P thread was running — where the error `return`
+	// ran the deferred teardown (free of the connection manager and chain
+	// state) underneath live threads.
+	if cfg.esplora != "" && cfg.esplora != "0" && cfg.esplora != "false" && !cfg.index_addresses {
+		fmt.eprintln("Error: --esplora requires --index-addresses (the scripthash index it serves)")
+		return
+	}
+	if cfg.prune_mb > 0 && cfg.txindex {
+		fmt.eprintln("Error: --txindex is incompatible with --prune (the index reads txs from full block files)")
+		return
+	}
+	if cfg.prune_mb > 0 && cfg.index_addresses {
+		fmt.eprintln("Error: --index-addresses is incompatible with --prune (the index reads txs from full block files)")
+		return
+	}
+
 	// Validate rpcuser/rpcpassword: must set both or neither.
 	has_user := len(cfg.rpc_user) > 0
 	has_pass := len(cfg.rpc_password) > 0
@@ -858,7 +876,21 @@ main :: proc() {
 		cookie_content := fmt.aprintf("__cookie__:%s", cookie_hex)
 		defer delete(cookie_content)
 
-		if os.write_entire_file(cookie_path, transmute([]byte)cookie_content) != nil {
+		// Owner-only (0600), like bitcoind. It was created with the default
+		// mode (0644): any local user could read the RPC credential and drive
+		// the node (stop, pruneblockchain, sendrawtransaction...).
+		cookie_written := false
+		{
+			cpath := strings.clone_to_cstring(cookie_path, context.temp_allocator)
+			cfd := posix.open(cpath, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+			if cfd >= 0 {
+				posix.fchmod(cfd, {.IRUSR, .IWUSR}) // an existing file keeps its old mode otherwise
+				n := posix.write(cfd, raw_data(cookie_content), len(cookie_content))
+				cookie_written = n == len(cookie_content)
+				posix.close(cfd)
+			}
+		}
+		if !cookie_written {
 			fmt.eprintln("Error: failed to write cookie file:", cookie_path)
 			delete(cookie_path)
 			return
@@ -1338,10 +1370,9 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	esrv: ^rpc.Esplora_Server
 	esplora_thread: ^thread.Thread
 	if cfg.esplora != "" && cfg.esplora != "0" && cfg.esplora != "false" {
-		if !cfg.index_addresses {
-			log.error("--esplora requires --index-addresses (the scripthash index it serves)")
-			return
-		}
+		// (--esplora without --index-addresses is refused earlier, before any
+		// thread starts — returning from here would free the connection manager
+		// out from under the running P2P thread.)
 		ebind := ""
 		eport := 3000
 		if cfg.esplora != "1" && cfg.esplora != "true" {

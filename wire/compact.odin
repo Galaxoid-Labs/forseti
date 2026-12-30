@@ -54,12 +54,17 @@ serialize_compact_block :: proc(w: ^Wire_Writer, msg: ^Compact_Block_Message) {
 	}
 }
 
+// BIP152 transaction indexes are 16-bit on the wire (a block cannot hold more
+// than 65535 txs at the minimum tx size anyway).
+MAX_COMPACT_INDEX :: 0xffff
+
 deserialize_compact_block :: proc(r: ^Wire_Reader, allocator := context.allocator) -> (msg: Compact_Block_Message, err: Wire_Error) {
 	msg.header = deserialize_block_header(r) or_return
 	msg.nonce = read_u64le(r) or_return
 
 	// Short IDs.
 	sid_count := read_compact_size(r) or_return
+	check_element_count(r, sid_count, 6) or_return // 6-byte short id
 	msg.shortids = make([]u64, int(sid_count), allocator)
 	for i in 0 ..< int(sid_count) {
 		msg.shortids[i] = _read_u48le(r) or_return
@@ -67,16 +72,21 @@ deserialize_compact_block :: proc(r: ^Wire_Reader, allocator := context.allocato
 
 	// Prefilled txs with differential index decoding.
 	ptx_count := read_compact_size(r) or_return
+	check_element_count(r, ptx_count, 11) or_return // 1-byte index + 10-byte minimal tx
 	msg.prefilled_txs = make([]Prefilled_Tx, int(ptx_count), allocator)
 	last_index: u64 = 0
 	for i in 0 ..< int(ptx_count) {
 		diff_idx := read_compact_size(r) or_return
+		// BIP152: indexes must fit in 16 bits (Core rejects larger). Bounding
+		// the diff first also makes the differential sum overflow-free.
+		if diff_idx > MAX_COMPACT_INDEX { return {}, .Invalid_Data }
 		abs_idx: u64
 		if i == 0 {
 			abs_idx = diff_idx
 		} else {
 			abs_idx = last_index + diff_idx + 1
 		}
+		if abs_idx > MAX_COMPACT_INDEX { return {}, .Invalid_Data }
 		msg.prefilled_txs[i].index = abs_idx
 		msg.prefilled_txs[i].tx = deserialize_tx(r, allocator) or_return
 		last_index = abs_idx
@@ -105,16 +115,19 @@ serialize_get_block_txn :: proc(w: ^Wire_Writer, msg: ^Get_Block_Txn_Message) {
 deserialize_get_block_txn :: proc(r: ^Wire_Reader, allocator := context.allocator) -> (msg: Get_Block_Txn_Message, err: Wire_Error) {
 	msg.block_hash = read_hash(r) or_return
 	count := read_compact_size(r) or_return
+	check_element_count(r, count, 1) or_return // 1-byte minimal index
 	msg.indices = make([]u64, int(count), allocator)
 	last_index: u64 = 0
 	for i in 0 ..< int(count) {
 		diff_idx := read_compact_size(r) or_return
+		if diff_idx > MAX_COMPACT_INDEX { return {}, .Invalid_Data }
 		abs_idx: u64
 		if i == 0 {
 			abs_idx = diff_idx
 		} else {
 			abs_idx = last_index + diff_idx + 1
 		}
+		if abs_idx > MAX_COMPACT_INDEX { return {}, .Invalid_Data }
 		msg.indices[i] = abs_idx
 		last_index = abs_idx
 	}
@@ -134,6 +147,7 @@ serialize_block_txn :: proc(w: ^Wire_Writer, msg: ^Block_Txn_Message) {
 deserialize_block_txn :: proc(r: ^Wire_Reader, allocator := context.allocator) -> (msg: Block_Txn_Message, err: Wire_Error) {
 	msg.block_hash = read_hash(r) or_return
 	count := read_compact_size(r) or_return
+	check_element_count(r, count, 10) or_return // minimal tx is 10 bytes
 	msg.txs = make([]Tx, int(count), allocator)
 	for i in 0 ..< int(count) {
 		msg.txs[i] = deserialize_tx(r, allocator) or_return
