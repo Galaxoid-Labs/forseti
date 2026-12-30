@@ -1043,6 +1043,11 @@ execute_script :: proc(
 				if (locktime < i64(LOCKTIME_THRESHOLD)) != (tx_locktime < i64(LOCKTIME_THRESHOLD)) {
 					return .Unsatisfied_Locktime
 				}
+				// eCash: the replay-protection locktime is not a height lock
+				// (and, being below the threshold, not a time lock either).
+				if .Ecash in flags && verifier.tx.locktime == ECASH_REPLAY_LOCKTIME {
+					return .Unsatisfied_Locktime
+				}
 				if locktime > tx_locktime { return .Unsatisfied_Locktime }
 
 				// Input sequence must not be final
@@ -1087,8 +1092,23 @@ execute_script :: proc(
 			}
 
 		// --- NOPs ---
-		case .OP_NOP1, .OP_NOP4, .OP_NOP5, .OP_NOP6, .OP_NOP7, .OP_NOP8, .OP_NOP9, .OP_NOP10:
+		case .OP_NOP1, .OP_NOP4, .OP_NOP5, .OP_NOP6, .OP_NOP7, .OP_NOP9, .OP_NOP10:
 			if .Discourage_Upgradable_Nops in flags {
+				return .Verify
+			}
+
+		case .OP_NOP8:
+			if .Ecash in flags {
+				// eCash OP_DRIVECHAIN (ecash-com/bitcoin interpreter.cpp): a
+				// script that is exactly 4 bytes and starts with this opcode
+				// succeeds outright — push a true value and stop; the other
+				// three bytes are never executed. Anywhere else it is a plain
+				// no-op (and, unlike the other NOPs, not "discouraged").
+				if len(script) == 4 && script[0] == OP_DRIVECHAIN_ECASH {
+					stack_push(stack, []byte{0xDC})
+					pos = len(script)
+				}
+			} else if .Discourage_Upgradable_Nops in flags {
 				return .Verify
 			}
 

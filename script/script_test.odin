@@ -2129,3 +2129,71 @@ test_interpreter_core_parity_rules :: proc(t: ^testing.T) {
 		testing.expect_value(t, verify_taproot_key_path(&verifier, sig65, pk, nil), Script_Error.Taproot_Sig_Hash_Type)
 	}
 }
+
+// eCash script rules (ecash-com/bitcoin interpreter.cpp), active only with the
+// Ecash flag: OP_DRIVECHAIN (0xb7) and the replay-protection locktime in CLTV.
+// Without the flag every case must behave exactly as on Bitcoin.
+@(test)
+test_ecash_script_rules :: proc(t: ^testing.T) {
+	crypto.init_secp256k1()
+	defer crypto.destroy_secp256k1()
+
+	spend :: proc(flags: Verify_Flags, script_pubkey: []byte, locktime: u32 = 0) -> Script_Error {
+		tx := wire.Tx {
+			version  = 2,
+			inputs   = []wire.Tx_In{{sequence = 0}},
+			outputs  = []wire.Tx_Out{{value = 1000, script_pubkey = []byte{0x51}}},
+			locktime = locktime,
+		}
+		spent := []wire.Tx_Out{{value = 5000, script_pubkey = script_pubkey}}
+		cache: Sighash_Cache
+		verifier := Script_Verifier {
+			tx = &tx, input_idx = 0, amount = 5000, flags = flags,
+			spent_outputs = spent, sighash_cache = &cache,
+		}
+		return verify_script(&verifier, nil, script_pubkey, nil)
+	}
+	btc := Verify_Flags{.P2SH, .Check_Locktime, .Witness}
+	ecx := btc + {.Ecash}
+
+	// The 4-byte OP_DRIVECHAIN output: spendable with an empty scriptSig on
+	// eCash; its last three bytes are never executed (0xff is not an opcode).
+	dc := []byte{0xb7, 0x01, 0xff, 0xff}
+	testing.expect_value(t, spend(ecx, dc), Script_Error.None)
+	// On Bitcoin 0xb7 is OP_NOP8: the rest runs — push 0xff, then a bad opcode.
+	testing.expect(t, spend(btc, dc) != .None, "Bitcoin: the same script is not a free spend")
+	// A form that is valid on both: NOP8, push 1 byte (true), NOP.
+	both := []byte{0xb7, 0x01, 0x01, 0x61}
+	testing.expect_value(t, spend(btc, both), Script_Error.None)
+	testing.expect_value(t, spend(ecx, both), Script_Error.None)
+	// eCash stops immediately, so even a script that Bitcoin evaluates to FALSE passes.
+	falsey := []byte{0xb7, 0x00, 0x61, 0x61} // NOP8 OP_0 NOP NOP → false on Bitcoin
+	testing.expect(t, spend(btc, falsey) != .None, "Bitcoin: evaluates to false")
+	testing.expect_value(t, spend(ecx, falsey), Script_Error.None)
+
+	// Only EXACTLY four bytes starting with 0xb7. Otherwise a plain no-op on both.
+	five := []byte{0xb7, 0x01, 0xff, 0xff, 0xff}
+	testing.expect(t, spend(ecx, five) != .None, "5 bytes: not the drivechain form")
+	nop_then_true := []byte{0xb7, 0x51} // NOP8 OP_1
+	testing.expect_value(t, spend(ecx, nop_then_true), Script_Error.None)
+	testing.expect_value(t, spend(btc, nop_then_true), Script_Error.None)
+	not_first := []byte{0x51, 0xb7, 0x61, 0x61} // 4 bytes but 0xb7 is not first
+	testing.expect_value(t, spend(ecx, not_first), Script_Error.None) // OP_1 NOP8 NOP NOP → true either way
+	not_first_false := []byte{0x00, 0xb7, 0x61, 0x61}
+	testing.expect(t, spend(ecx, not_first_false) != .None, "0xb7 not in first position does not short-circuit")
+
+	// eCash does not treat 0xb7 as a discouraged upgradable NOP; Bitcoin policy does.
+	testing.expect_value(t, spend(ecx + {.Discourage_Upgradable_Nops}, nop_then_true), Script_Error.None)
+	testing.expect(t, spend(btc + {.Discourage_Upgradable_Nops}, nop_then_true) != .None, "Bitcoin policy discourages NOP8")
+
+	// CLTV: <100> OP_CHECKLOCKTIMEVERIFY OP_DROP OP_1
+	cltv := []byte{0x01, 0x64, 0xb1, 0x75, 0x51}
+	testing.expect_value(t, spend(btc, cltv, 200), Script_Error.None)
+	testing.expect_value(t, spend(ecx, cltv, 200), Script_Error.None)
+	// With the replay-protection locktime the tx is "locked" to no height at all on eCash.
+	testing.expect_value(t, spend(btc, cltv, ECASH_REPLAY_LOCKTIME), Script_Error.None)
+	testing.expect_value(t, spend(ecx, cltv, ECASH_REPLAY_LOCKTIME), Script_Error.Unsatisfied_Locktime)
+	// One off either side is an ordinary height lock.
+	testing.expect_value(t, spend(ecx, cltv, ECASH_REPLAY_LOCKTIME - 1), Script_Error.None)
+	testing.expect_value(t, spend(ecx, cltv, ECASH_REPLAY_LOCKTIME + 1), Script_Error.None)
+}

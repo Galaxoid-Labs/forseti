@@ -105,12 +105,8 @@ reorgs exact. Read the state via the `listsidechains`, `getsidechaininfo`,
 and `listwithdrawalstatus` RPCs. State is tracked from the height the flag is
 first enabled; resync with the flag on for full-history tracking.
 
-**On the announced "eCash" fork (block ~964,000, ~August 2026):** if that
-BIP300-activating hard fork ships and you want this node to follow the fork
-chain, `--drivechain=enforce` alone will not be enough. Peer discovery is the
-first problem: the DNS seeds and the address manager serve majority-chain
-peers, which will ban/ignore a fork follower — expect to need explicit
-fork-aware peers via `--connect=<ip:port>` (or future `addnode`) rather than
-normal discovery. The fork also reportedly changes more than BIP300 (coin
-split), so consensus-side work beyond this implementation would be required;
-out of scope until something concrete ships to validate against.
+**eCash (ECX):** the eCash hard fork of Bitcoin is a separate network with its
+own consensus rules, supported with `--network=ecash` (not with
+`--drivechain`). Its `OP_DRIVECHAIN` is opcode `0xb7` with different semantics
+from the BIP300 escrow output this section describes, and its reference client
+has no M1–M6 rules. See `docs/plans/ecash-network.md`.

@@ -9,6 +9,7 @@ HASH_ZERO :: crypto.HASH_ZERO
 // --- Protocol constants ---
 
 MAINNET_MAGIC  :: u32(0xD9B4BEF9)
+ECASH_MAGIC    :: u32(0xB7DCA5EC) // bytes ec a5 dc b7 (eCash / ECX mainnet)
 TESTNET3_MAGIC :: u32(0x0709110B)
 TESTNET4_MAGIC :: u32(0x283F161C)
 SIGNET_MAGIC   :: u32(0x40CF030A)

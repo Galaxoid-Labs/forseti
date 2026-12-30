@@ -92,7 +92,7 @@ Filter_Index_Flag :: distinct bool
 // --flag=value). Field order is the --help order; the usage tags ARE the
 // help text, so parse behavior and documentation cannot drift apart.
 CLI_Config :: struct {
-	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest (default: regtest)."`,
+	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, or ecash (the ECX fork of Bitcoin; use a separate datadir) (default: regtest)."`,
 	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data)."`,
 
 	// RPC
@@ -663,6 +663,11 @@ _select_params :: proc(network: string) -> (params: ^consensus.Chain_Params, rpc
 	case "mainnet":
 		params^ = consensus.MAINNET_PARAMS
 		return params, 8332, true
+	case "ecash":
+		// eCash (ECX): Bitcoin's chain up to the fork height, then its own
+		// rules, on its own P2P network. Needs its own datadir.
+		params^ = consensus.ECASH_PARAMS
+		return params, 8532, true
 	case "testnet3":
 		params^ = consensus.TESTNET3_PARAMS
 		return params, 18332, true
@@ -839,6 +844,26 @@ main :: proc() {
 		}
 		// Deliberately never closed/unlocked — the OS releases it at process
 		// exit, however the process ends.
+	}
+
+	// Network marker. eCash shares Bitcoin's genesis block and its whole
+	// history up to the fork, so nothing else distinguishes an eCash datadir
+	// from a Bitcoin mainnet one — and running the wrong rules over it would
+	// reject (or accept) the other chain's post-fork blocks. The datadir
+	// records which network it belongs to; a mismatch refuses to start.
+	// A datadir without the marker (created by an older version) is stamped
+	// with the network it is started on.
+	{
+		marker_path := fmt.tprintf("%s/network", cfg.data_dir)
+		if existing, rerr := os.read_entire_file(marker_path, context.temp_allocator); rerr == nil {
+			recorded := strings.trim_space(string(existing))
+			if recorded != "" && recorded != cfg.network {
+				fmt.eprintfln("Error: datadir %s belongs to network '%s', not '%s'. Use a separate --datadir for each network.", cfg.data_dir, recorded, cfg.network)
+				return
+			}
+		} else {
+			_ = os.write_entire_file(marker_path, transmute([]byte)cfg.network)
+		}
 	}
 
 	// Generate cookie file if no explicit credentials and server is enabled.

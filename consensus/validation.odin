@@ -296,8 +296,14 @@ is_coinbase_tx :: proc(tx: ^wire.Tx) -> bool {
 
 // Check if a transaction is final for inclusion in a block at the given height and time.
 // Implements Bitcoin Core's IsFinalTx.
-is_tx_final :: proc(tx: ^wire.Tx, height: int, block_time: u32) -> bool {
+// `ecash_rules`: on eCash a transaction whose nLockTime is exactly
+// ECASH_REPLAY_LOCKTIME is always final (opt-in replay protection — on Bitcoin
+// the same value is a block height that will never be reached).
+is_tx_final :: proc(tx: ^wire.Tx, height: int, block_time: u32, ecash_rules := false) -> bool {
 	if tx.locktime == 0 {
+		return true
+	}
+	if ecash_rules && tx.locktime == ECASH_REPLAY_LOCKTIME {
 		return true
 	}
 	// Height-based or time-based locktime
@@ -462,6 +468,12 @@ get_script_flags :: proc(height: int, params: ^Chain_Params) -> script.Verify_Fl
 	// they were spent with empty witnesses historically (mainnet 692261 tx 193).
 	if height >= params.taproot_height {
 		flags += {.Taproot}
+	}
+
+	// eCash script rules are not height-gated in the reference (the fork's
+	// interpreter applies them to every block of that chain).
+	if params.ecash_rules {
+		flags += {.Ecash}
 	}
 
 	return flags

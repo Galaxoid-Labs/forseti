@@ -152,7 +152,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest` | `regtest` |
+| `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, or `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir — see `docs/plans/ecash-network.md`) | `regtest` |
 | `--wizard` | Interactive first-run setup: write a `forseti.conf`, then exit (see above) | — |
 | `--daemon` | Run in the background: fork, detach from the terminal, log to `<datadir>/debug.log`. Prints the PID and exits. Mutually exclusive with `--gui`/`--tui` | foreground |
 | `--gui` | GUI dashboard window (raylib; node stays headless without it) | headless |

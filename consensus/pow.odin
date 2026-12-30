@@ -61,11 +61,13 @@ target_to_bits :: proc(target: [32]byte) -> u32 {
 	mantissa: u32
 
 	if exponent <= 2 {
-		// Pack remaining bytes
-		mantissa = u32(target[first_nonzero]) << (8 * (exponent - 1))
-		if first_nonzero + 1 < 32 && exponent >= 2 {
-			mantissa |= u32(target[first_nonzero + 1])
-		}
+		// Core GetCompact: the value's low bytes shifted up to fill the
+		// 3-byte mantissa (1 → 0x01010000). This branch used to leave the
+		// value unshifted (1 → 0x01000001); no Bitcoin target is this small,
+		// but ASERT's floor is exactly 1.
+		low: u32 = u32(target[31])
+		if exponent == 2 { low |= u32(target[30]) << 8 }
+		mantissa = low << (8 * (3 - exponent))
 	} else {
 		mantissa = u32(target[first_nonzero]) << 16
 		if first_nonzero + 1 < 32 {
@@ -311,4 +313,137 @@ work_from_bits :: proc(bits: u32) -> [32]byte {
 	t_plus_1 := u256_add(target, one)
 	q := u256_div(inv, t_plus_1)
 	return u256_add(q, one)
+}
+
+
+// --- eCash difficulty ---
+
+// Core's DeriveTarget: the target a compact value encodes, or ok=false if it
+// is negative, zero, overflows 256 bits, or is easier than the network limit.
+derive_target :: proc(bits: u32, params: ^Chain_Params) -> (target: [32]byte, ok: bool) {
+	size := bits >> 24
+	word := bits & 0x007fffff
+	if word == 0 { return }                            // zero
+	if bits & 0x00800000 != 0 { return }               // negative
+	if size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32) { return } // overflow
+	target = bits_to_target(bits)
+	if u256_is_zero(target) || u256_compare(target, params.pow_limit) > 0 { return }
+	return target, true
+}
+
+// Number of significant bits (Core arith_uint256::bits).
+u256_bits :: proc(a: [32]byte) -> int {
+	for i in 0 ..< 32 {
+		if a[i] != 0 {
+			b := a[i]
+			n := 0
+			for b != 0 { n += 1; b >>= 1 }
+			return (31 - i) * 8 + n
+		}
+	}
+	return 0
+}
+
+u256_from_u64 :: proc(v: u64) -> (r: [32]byte) {
+	for i in 0 ..< 8 {
+		r[31 - i] = byte(v >> (8 * uint(i)))
+	}
+	return
+}
+
+u256_low64 :: proc(a: [32]byte) -> (v: u64) {
+	for i in 0 ..< 8 {
+		v |= u64(a[31 - i]) << (8 * uint(i))
+	}
+	return
+}
+
+// Logical shifts on a big-endian 256-bit value; bits shifted out are lost.
+u256_shr :: proc(a: [32]byte, n: int) -> (r: [32]byte) {
+	if n >= 256 { return }
+	bytes, bits := n / 8, uint(n % 8)
+	for i := 31; i >= bytes; i -= 1 {
+		v := u16(a[i - bytes]) >> bits
+		if bits > 0 && i - bytes - 1 >= 0 {
+			v |= u16(a[i - bytes - 1]) << (8 - bits)
+		}
+		r[i] = byte(v)
+	}
+	return
+}
+
+u256_shl :: proc(a: [32]byte, n: int) -> (r: [32]byte) {
+	if n >= 256 { return }
+	bytes, bits := n / 8, uint(n % 8)
+	for i in 0 ..< 32 - bytes {
+		v := u16(a[i + bytes]) << bits
+		if bits > 0 && i + bytes + 1 < 32 {
+			v |= u16(a[i + bytes + 1]) >> (8 - bits)
+		}
+		r[i] = byte(v)
+	}
+	return
+}
+
+// eCash legacy retarget (fork height up to ASERT activation): every 288
+// blocks, the new target is the old one moved one seventh of the way toward
+// the measured target — target * (6T + actual) / 7T, with `actual` clamped to
+// [T/4, 4T], T = 288 * spacing.
+calculate_next_work_required_ecash :: proc(first_time: u32, last_time: u32, current_bits: u32, params: ^Chain_Params) -> u32 {
+	if params.pow_no_retargeting {
+		return current_bits
+	}
+	timespan := i64(ECASH_RETARGET_INTERVAL) * i64(params.target_spacing)
+	actual := i64(last_time) - i64(first_time)
+	actual = clamp(actual, timespan / 4, timespan * 4)
+
+	new_target := _u256_multiply_ratio(bits_to_target(current_bits), u64(6 * timespan + actual), u64(7 * timespan))
+	if u256_compare(new_target, params.pow_limit) > 0 {
+		new_target = params.pow_limit
+	}
+	return target_to_bits(new_target)
+}
+
+// aserti3-2d (Bitcoin Cash, 2020-11-15; https://reference.cash/protocol/forks/2020-11-15-asert),
+// as used by eCash: the target for the block after a parent that is
+// `height_diff` blocks above the anchor and whose timestamp is `time_diff`
+// seconds after the anchor's PARENT. Half-life two days.
+// Returns 0 for an invalid anchor (never a valid nBits).
+// Line-for-line port of ecash-com/bitcoin CalculateASERTTarget.
+calculate_asert_target :: proc(anchor_bits: u32, time_diff: i64, height_diff: i64, params: ^Chain_Params) -> u32 {
+	anchor, ok := derive_target(anchor_bits, params)
+	if !ok || height_diff < 0 || height_diff > i64(max(i32)) {
+		return 0
+	}
+	HALF_LIFE :: i64(2 * 24 * 60 * 60)
+	RADIX     :: i64(1 << 16)
+	expected := i64(params.target_spacing) * (height_diff + 1)
+	limit := params.pow_limit
+	// Beyond 256 half-lives every positive 256-bit anchor reaches the same bound.
+	if time_diff >= expected + 256 * HALF_LIFE { return target_to_bits(limit) }
+	if time_diff <= expected - 256 * HALF_LIFE { return target_to_bits(u256_from_u64(1)) }
+
+	// Division truncates toward zero; the arithmetic shift below then floors
+	// the integer part (the fractional part is the low 16 bits as unsigned).
+	exponent := (time_diff - expected) * RADIX / HALF_LIFE
+	frac := u64(u16(exponent))
+	factor := u64(RADIX) + ((195766423245049 * frac + 971821376 * frac * frac + 5127 * frac * frac * frac + (1 << 47)) >> 48)
+
+	// Compact targets have at most 23 significant bits: set the trailing
+	// zeros aside so mantissa * factor is exact and fits in 64 bits.
+	anchor_shift := max(0, u256_bits(anchor) - 23)
+	mantissa := u256_low64(u256_shr(anchor, anchor_shift))
+	target := u256_from_u64(mantissa * factor)
+	shift := int(exponent >> 16) + anchor_shift - 16
+	if shift < 0 {
+		target = u256_shr(target, -shift)
+	} else {
+		if shift >= 256 || u256_compare(target, u256_shr(limit, shift)) > 0 {
+			return target_to_bits(limit)
+		}
+		target = u256_shl(target, shift)
+	}
+	if u256_is_zero(target) { target = u256_from_u64(1) }
+	if u256_compare(target, limit) > 0 { target = limit }
+	return target_to_bits(target)
 }

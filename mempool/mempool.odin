@@ -198,7 +198,7 @@ _mempool_validate_internal :: proc(mp: ^Mempool, tx: ^wire.Tx) -> (
 	// 4b. BIP 113: Check tx finality for next block
 	{
 		next_height := mp.tip_height + 1
-		if !consensus.is_tx_final(tx, next_height, mp.tip_mtp) {
+		if !consensus.is_tx_final(tx, next_height, mp.tip_mtp, mp.params.ecash_rules) {
 			return 0, 0, {}, .Non_Final
 		}
 	}
@@ -217,7 +217,7 @@ _mempool_validate_internal :: proc(mp: ^Mempool, tx: ^wire.Tx) -> (
 		if found {
 			// Check coinbase maturity
 			if coin.is_coinbase {
-				if (height + 1) - int(coin.height) < consensus.COINBASE_MATURITY {
+				if (height + 1) - int(coin.height) < consensus.coinbase_maturity(mp.params, int(coin.height)) {
 					return 0, 0, {}, .Coinbase_Not_Mature
 				}
 			}
@@ -309,7 +309,9 @@ _mempool_validate_internal :: proc(mp: ^Mempool, tx: ^wire.Tx) -> (
 	script_flags += script.STANDARD_FLAGS
 
 	sighash_cache: script.Sighash_Cache
-	for in_idx in 0 ..< len(tx.inputs) {
+	// eCash: the repurpose set is valid without script checks (see consensus/ecash_repurpose.odin).
+	n_script_inputs := consensus.is_ecash_repurpose_tx(mp.params, wire.tx_id(tx)) ? 0 : len(tx.inputs)
+	for in_idx in 0 ..< n_script_inputs {
 		verifier := script.Script_Verifier {
 			tx            = tx,
 			input_idx     = in_idx,

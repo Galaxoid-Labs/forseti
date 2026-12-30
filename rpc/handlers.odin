@@ -1404,7 +1404,7 @@ _handle_getnetworkinfo :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Resp
 // reports (strict clients — bitcoincore-rpc serde — reject anything else).
 _bip70_chain_name :: proc(name: string) -> string {
 	switch name {
-	case "mainnet":
+	case "mainnet", "ecash": // the eCash reference client also reports "main"
 		return "main"
 	case "testnet3":
 		return "test"

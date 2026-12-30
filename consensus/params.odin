@@ -41,7 +41,51 @@ Chain_Params :: struct {
 	bech32_hrp:                string,
 	// Hardcoded genesis block header
 	genesis_header:            wire.Block_Header,
+
+	// --- eCash (ECX) hard fork. All zero/false on every Bitcoin network. ---
+	// Height at which the chain leaves Bitcoin's rules. The block at this
+	// height must carry exactly ecash_fork_bits (a one-time difficulty reset);
+	// from here the legacy retarget runs every 288 blocks, damped.
+	ecash_height:              int,
+	ecash_fork_bits:           u32,
+	// First block whose difficulty comes from per-block ASERT (aserti3-2d).
+	ecash_asert_height:        int,
+	// Coinbases created at or after this height need ECASH_COINBASE_MATURITY
+	// confirmations; earlier ones keep 100, so nothing spendable is re-locked.
+	ecash_maturity_height:     int,
+	// Height-independent eCash rules: replay-protection locktime,
+	// OP_DRIVECHAIN (0xb7), and the repurpose transaction set.
+	ecash_rules:               bool,
 }
+
+ECASH_RETARGET_INTERVAL  :: 288
+ECASH_COINBASE_MATURITY  :: 4032 // 4 weeks of 10-minute blocks
+// A transaction with exactly this nLockTime is always final on eCash and can
+// never be mined on Bitcoin (there it is a block height 499,999,998 in the
+// future) — opt-in replay protection.
+ECASH_REPLAY_LOCKTIME    :: u32(500_000_000 - 2)
+
+// Retarget period at `height` (also what timestamp rules key on).
+retarget_interval_at :: proc "contextless" (params: ^Chain_Params, height: int) -> int {
+	if params.ecash_height > 0 && height >= params.ecash_height {
+		return ECASH_RETARGET_INTERVAL
+	}
+	return params.retarget_interval
+}
+
+asert_active :: proc "contextless" (params: ^Chain_Params, height: int) -> bool {
+	return params.ecash_asert_height > 0 && height >= params.ecash_asert_height
+}
+
+// Confirmations a coinbase created at `coinbase_height` needs before it can be spent.
+coinbase_maturity :: proc "contextless" (params: ^Chain_Params, coinbase_height: int) -> int {
+	if params.ecash_maturity_height > 0 && coinbase_height >= params.ecash_maturity_height {
+		return ECASH_COINBASE_MATURITY
+	}
+	return COINBASE_MATURITY
+}
+
+ECASH_PARAMS: Chain_Params
 
 MAINNET_PARAMS: Chain_Params
 TESTNET3_PARAMS: Chain_Params
@@ -298,6 +342,21 @@ _init_params :: proc "contextless" () {
 	REGTEST_PARAMS.pow_limit[2] = 0xff
 
 	// Genesis block headers (version=1, prev_hash=zeros for all networks)
+	defer {
+		// eCash (ECX) mainnet: Bitcoin's chain — same genesis, same history,
+		// same address formats — up to the fork height, then its own rules,
+		// on its own P2P network (different magic, so the two never peer).
+		// Values from ecash-com/bitcoin master (v1.4.0) kernel/chainparams.cpp.
+		ECASH_PARAMS = MAINNET_PARAMS
+		ECASH_PARAMS.name = "ecash"
+		ECASH_PARAMS.network_magic = wire.ECASH_MAGIC
+		ECASH_PARAMS.ecash_height = 973_728          // a 2016 boundary (2016 * 483) and a 288 boundary
+		ECASH_PARAMS.ecash_fork_bits = 0x1901a6e1    // difficulty ~2.6e9 at the fork block
+		ECASH_PARAMS.ecash_asert_height = 987_840
+		ECASH_PARAMS.ecash_maturity_height = 987_840 // activates with ASERT
+		ECASH_PARAMS.ecash_rules = true
+	}
+
 	// Merkle root is Satoshi's coinbase tx for all except testnet4 (BIP94)
 	// Display: 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b
 	genesis_merkle := [32]byte{

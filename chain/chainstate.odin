@@ -564,7 +564,7 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 		}
 		for tx_idx in 0 ..< len(block.txs) {
 			tx := block.txs[tx_idx]
-			if !consensus.is_tx_final(&tx, height, block_time) {
+			if !consensus.is_tx_final(&tx, height, block_time, cs.params.ecash_rules) {
 				return .Non_Final_Tx
 			}
 		}
@@ -629,7 +629,7 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 			}
 
 			if spent_coin.is_coinbase {
-				if height - int(spent_coin.height) < consensus.COINBASE_MATURITY {
+				if height - int(spent_coin.height) < consensus.coinbase_maturity(cs.params, int(spent_coin.height)) {
 					// Restore the spent coin before rolling back
 					coins_cache_restore(&cs.coins, prev_out, spent_coin)
 					_rollback_applied_txs(cs, block, txids, applied_tx_indices[:], undo_coins[:])
@@ -678,8 +678,9 @@ connect_block :: proc(cs: ^Chain_State, block: ^wire.Block, entry: ^Block_Index_
 			}
 		}
 
-		// 4b. Collect script checks (skipped under assumevalid)
-		if !skip_scripts {
+		// 4b. Collect script checks (skipped under assumevalid, and for the
+		// eCash repurpose set, whose scripts that chain does not check).
+		if !skip_scripts && !consensus.is_ecash_repurpose_tx(cs.params, txids[tx_idx]) {
 			cache_idx := len(batch.caches)
 			append(&batch.caches, script.Sighash_Cache{})
 			script.sighash_cache_precompute(&batch.caches[cache_idx], &block.txs[tx_idx], spent_outputs)
@@ -1093,12 +1094,31 @@ get_next_work_required :: proc(cs: ^Chain_State, parent_entry: ^Block_Index_Entr
 	params := cs.params
 	new_height := parent_entry.height + 1
 
+	// eCash: per-block ASERT from its activation height. The anchor is the
+	// last pre-ASERT block ON THIS BRANCH; time is measured from the anchor's
+	// parent. A branch without them yields 0, which no header can match.
+	if consensus.asert_active(params, new_height) {
+		anchor := block_index_get_ancestor(parent_entry, params.ecash_asert_height - 1)
+		if anchor == nil || anchor.prev == nil {
+			return 0
+		}
+		return consensus.calculate_asert_target(
+			anchor.bits,
+			i64(parent_entry.timestamp) - i64(anchor.prev.timestamp),
+			i64(parent_entry.height - anchor.height),
+			params,
+		)
+	}
+
 	if params.pow_no_retargeting {
 		return parent_entry.bits
 	}
 
-	// At a retarget boundary (new_height % retarget_interval == 0)?
-	at_retarget := new_height % params.retarget_interval == 0
+	// Retarget period: 2016, or 288 from the eCash fork height.
+	interval := consensus.retarget_interval_at(params, new_height)
+
+	// At a retarget boundary (new_height % interval == 0)?
+	at_retarget := new_height % interval == 0
 
 	if !at_retarget {
 		// Not at retarget — check testnet 20-minute rule
@@ -1109,7 +1129,7 @@ get_next_work_required :: proc(cs: ^Chain_State, parent_entry: ^Block_Index_Entr
 			}
 			// Otherwise, walk back to find last non-min-difficulty block
 			current := parent_entry
-			for current.prev != nil && current.height % params.retarget_interval != 0 && current.bits == params.pow_limit_bits {
+			for current.prev != nil && current.height % interval != 0 && current.bits == params.pow_limit_bits {
 				current = current.prev
 			}
 			return current.bits
@@ -1119,7 +1139,17 @@ get_next_work_required :: proc(cs: ^Chain_State, parent_entry: ^Block_Index_Entr
 
 	// At a retarget boundary. Compute new difficulty.
 	// Find the first block of the current retarget period.
-	first_height := new_height - params.retarget_interval
+	// eCash fork block: a one-time difficulty reset to a fixed value.
+	if params.ecash_height > 0 && new_height == params.ecash_height {
+		return params.ecash_fork_bits
+	}
+	first_height := new_height - interval
+	ecash_daa := params.ecash_height > 0 && new_height > params.ecash_height
+	if ecash_daa {
+		// eCash windows share the previous window's endpoint (289 timestamps,
+		// 288 intervals) without reaching back before the fork block.
+		first_height = max(first_height - 1, params.ecash_height)
+	}
 	first_entry := block_index_get_ancestor(parent_entry, first_height)
 	if first_entry == nil {
 		return parent_entry.bits
@@ -1131,6 +1161,10 @@ get_next_work_required :: proc(cs: ^Chain_State, parent_entry: ^Block_Index_Entr
 	reference_bits := parent_entry.bits
 	if params.enforce_bip94 {
 		reference_bits = first_entry.bits
+	}
+
+	if ecash_daa {
+		return consensus.calculate_next_work_required_ecash(first_entry.timestamp, parent_entry.timestamp, parent_entry.bits, params)
 	}
 
 	return consensus.calculate_next_work_required(
@@ -1162,7 +1196,7 @@ contextual_check_header :: proc(cs: ^Chain_State, header: ^wire.Block_Header, pa
 	if header.timestamp <= get_median_time_past(parent) {
 		return .Time_Too_Old
 	}
-	if cs.params.enforce_bip94 && height % int(cs.params.retarget_interval) == 0 {
+	if cs.params.enforce_bip94 && height % consensus.retarget_interval_at(cs.params, height) == 0 {
 		if i64(header.timestamp) < i64(parent.timestamp) - MAX_TIMEWARP {
 			return .Time_Warp
 		}

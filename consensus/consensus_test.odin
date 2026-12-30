@@ -904,3 +904,102 @@ test_genesis_coinbase_rebuilds_for_every_network :: proc(t: ^testing.T) {
 	t4, _ := genesis_coinbase_tx(&TESTNET4_PARAMS, context.temp_allocator)
 	testing.expect_value(t, len(t4.outputs[0].script_pubkey), 35)
 }
+
+// --- eCash (ECX) difficulty ---
+
+// ASERT against the fork's own unit vectors (ecash-com/bitcoin
+// src/test/pow_tests.cpp asert_compact_targets), which include the published
+// aserti3-2d run06 rows.
+@(test)
+test_ecash_asert_vectors :: proc(t: ^testing.T) {
+	p := &ECASH_PARAMS
+	Case :: struct { anchor: u32, time_diff, height_diff: i64, want: u32 }
+	cases := [?]Case{
+		{0x1802aee8, 1200, 1, 0x1802aee8}, // run06 rows 1, 2, 8
+		{0x1802aee8, 1310, 2, 0x1802ad91},
+		{0x1802aee8, 7099, 8, 0x1802b39c},
+		{0x19020000, 173400, 288, 0x19020000}, // on schedule
+		{0x19020000, 600, 288, 0x19010000},    // a half-life ahead → target halves
+		{0x19020000, 346200, 288, 0x19040000}, // a half-life behind → target doubles
+		{0x19020000, -4_000_000_000, 0, 0x01010000}, // floor: target 1
+		{0x19020000, 4_000_000_000, 0, 0x1d00ffff},  // ceiling: pow limit
+		{0x1d80ffff, 600, 0, 0},                     // negative anchor → invalid
+	}
+	for c in cases {
+		got := calculate_asert_target(c.anchor, c.time_diff, c.height_diff, p)
+		testing.expectf(t, got == c.want, "asert(%08x, %d, %d) = %08x, want %08x", c.anchor, c.time_diff, c.height_diff, got, c.want)
+	}
+	// Fractional scaling must keep its high bits even near a 255-bit limit.
+	w := &REGTEST_PARAMS
+	testing.expect_value(t, calculate_asert_target(0x207fffff, 600, 0, w), u32(0x207fffff))
+	testing.expect_value(t, calculate_asert_target(0x207fffff, 600, 288, w), u32(0x203fffff))
+	testing.expect_value(t, calculate_asert_target(0x19020000, 600, -1, p), u32(0))
+}
+
+// The 288-block rule damps a doubled timespan to 8/7 (fork test
+// asert_mainnet_activation), and the params match the reference.
+@(test)
+test_ecash_params_and_damped_retarget :: proc(t: ^testing.T) {
+	p := &ECASH_PARAMS
+	testing.expect_value(t, p.ecash_height, 973_728)
+	testing.expect_value(t, p.ecash_height % 2016, 0)
+	testing.expect_value(t, p.ecash_height % ECASH_RETARGET_INTERVAL, 0)
+	testing.expect_value(t, p.ecash_fork_bits, u32(0x1901a6e1))
+	testing.expect_value(t, p.network_magic, u32(0xB7DCA5EC))
+	testing.expect(t, p.genesis_hash == MAINNET_PARAMS.genesis_hash, "eCash shares Bitcoin's genesis")
+	testing.expect(t, !asert_active(p, 987_839) && asert_active(p, 987_840), "ASERT activation height")
+	testing.expect_value(t, retarget_interval_at(p, 973_727), 2016)
+	testing.expect_value(t, retarget_interval_at(p, 973_728), 288)
+	testing.expect_value(t, coinbase_maturity(p, 987_839), 100)
+	testing.expect_value(t, coinbase_maturity(p, 987_840), 4032)
+
+	// No Bitcoin network has any of it.
+	for q in ([?]^Chain_Params{&MAINNET_PARAMS, &TESTNET3_PARAMS, &TESTNET4_PARAMS, &SIGNET_PARAMS, &REGTEST_PARAMS}) {
+		testing.expect(t, q.ecash_height == 0 && q.ecash_asert_height == 0 && !q.ecash_rules, "Bitcoin networks carry no eCash rules")
+		testing.expect_value(t, retarget_interval_at(q, 1_000_000), q.retarget_interval)
+		testing.expect_value(t, coinbase_maturity(q, 1_000_000), 100)
+		testing.expect(t, !asert_active(q, 1_000_000), "no ASERT")
+	}
+
+	// 2x the target timespan → target * 8/7.
+	testing.expect_value(t, calculate_next_work_required_ecash(0, 2 * 288 * 600, 0x18070000, p), u32(0x18080000))
+	// On schedule → unchanged; far too fast → clamped at T/4 → * 6.25/7.
+	testing.expect_value(t, calculate_next_work_required_ecash(0, 288 * 600, 0x18070000, p), u32(0x18070000))
+	testing.expect_value(t, calculate_next_work_required_ecash(0, 1, 0x18070000, p), u32(0x18064000))
+
+	// Compact encoding of tiny values follows Core's GetCompact.
+	testing.expect_value(t, target_to_bits(u256_from_u64(1)), u32(0x01010000))
+	testing.expect_value(t, target_to_bits(u256_from_u64(0x1234)), u32(0x02123400))
+	testing.expect_value(t, target_to_bits(u256_from_u64(0x80)), u32(0x02008000))
+	testing.expect_value(t, target_to_bits(bits_to_target(0x1901a6e1)), u32(0x1901a6e1))
+}
+
+// eCash transaction-level rules; each must be inert on Bitcoin networks.
+@(test)
+test_ecash_tx_rules :: proc(t: ^testing.T) {
+	ins := []wire.Tx_In{{sequence = 0}}
+	tx := wire.Tx{version = 2, inputs = ins, locktime = ECASH_REPLAY_LOCKTIME}
+	testing.expect(t, !is_tx_final(&tx, 990_000, 1_800_000_000), "Bitcoin: a height lock 499 million blocks away")
+	testing.expect(t, is_tx_final(&tx, 990_000, 1_800_000_000, true), "eCash: the replay-protection locktime is always final")
+	tx.locktime = ECASH_REPLAY_LOCKTIME - 1
+	testing.expect(t, !is_tx_final(&tx, 990_000, 1_800_000_000, true), "only the exact value")
+	tx.locktime = ECASH_REPLAY_LOCKTIME + 1
+	testing.expect(t, !is_tx_final(&tx, 990_000, 1_800_000_000, true), "only the exact value")
+
+	testing.expect(t, .Ecash in get_script_flags(1, &ECASH_PARAMS), "eCash flag at every height")
+	testing.expect(t, .Ecash in get_script_flags(990_000, &ECASH_PARAMS), "eCash flag at every height")
+	testing.expect(t, .Ecash not_in get_script_flags(990_000, &MAINNET_PARAMS), "never on Bitcoin")
+
+	// Repurpose set: 232 txids, consulted only on eCash.
+	testing.expect_value(t, ECASH_REPURPOSE_TX_COUNT, 232)
+	first: [32]byte // db6dc9c1…6460, display order reversed
+	hex := "db6dc9c1931c2887481a60e5e071e8de588712e7eb4c966f5a25262dfaad6460"
+	for i in 0 ..< 32 {
+		first[31 - i] = _genesis_hex_byte(hex[2 * i], hex[2 * i + 1])
+	}
+	testing.expect(t, is_ecash_repurpose_tx(&ECASH_PARAMS, first), "listed txid")
+	testing.expect(t, !is_ecash_repurpose_tx(&MAINNET_PARAMS, first), "Bitcoin never skips scripts for it")
+	other := first
+	other[0] ~= 1
+	testing.expect(t, !is_ecash_repurpose_tx(&ECASH_PARAMS, other), "unlisted txid")
+}

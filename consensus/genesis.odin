@@ -64,6 +64,17 @@ genesis_coinbase_tx :: proc(params: ^Chain_Params, allocator := context.allocato
 	return {}, false
 }
 
+_genesis_hex_byte :: proc "contextless" (hi, lo: u8) -> u8 {
+	n :: proc "contextless" (c: u8) -> u8 {
+		switch c {
+		case '0' ..= '9': return c - '0'
+		case 'a' ..= 'f': return c - 'a' + 10
+		}
+		return 0
+	}
+	return n(hi) << 4 | n(lo)
+}
+
 @(private = "file")
 _genesis_nibble :: proc(c: u8) -> u8 {
 	switch c {

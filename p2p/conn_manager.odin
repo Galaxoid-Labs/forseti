@@ -190,6 +190,7 @@ conn_manager_init :: proc(cm: ^Conn_Manager, cs: ^chain.Chain_State, params: ^co
 	// Set default port based on network.
 	switch params.network_magic {
 	case wire.MAINNET_MAGIC:  cm.default_port = DEFAULT_PORT_MAINNET
+	case wire.ECASH_MAGIC:    cm.default_port = DEFAULT_PORT_ECASH
 	case wire.TESTNET3_MAGIC: cm.default_port = DEFAULT_PORT_TESTNET3
 	case wire.TESTNET4_MAGIC: cm.default_port = DEFAULT_PORT_TESTNET4
 	case wire.SIGNET_MAGIC:   cm.default_port = DEFAULT_PORT_SIGNET
@@ -320,6 +321,9 @@ conn_manager_discover_peers :: proc(cm: ^Conn_Manager) {
 	switch cm.params.network_magic {
 	case wire.MAINNET_MAGIC:
 		s := MAINNET_SEEDS
+		seeds = s[:]
+	case wire.ECASH_MAGIC:
+		s := ECASH_SEEDS
 		seeds = s[:]
 	case wire.TESTNET3_MAGIC:
 		s := TESTNET3_SEEDS

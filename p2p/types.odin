@@ -57,6 +57,16 @@ SIGNET_SEEDS :: [2]string{
 	"seed.dlsouza.lol",
 }
 
+// eCash (ECX) mainnet seeds — ecash-com/bitcoin kernel/chainparams.cpp.
+ECASH_SEEDS :: [5]string{
+	"seed.ecash.ninja",
+	"seed.bip300.xyz",
+	"seed.ecash.drivecha.in",
+	"seed.ecash.zuexeuz.net",
+	"seed.ecash.eu.com",
+}
+
+DEFAULT_PORT_ECASH    :: 8533
 DEFAULT_PORT_MAINNET  :: 8333
 DEFAULT_PORT_TESTNET3 :: 18333
 DEFAULT_PORT_TESTNET4 :: 48333

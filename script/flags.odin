@@ -19,7 +19,14 @@ Verify_Flag :: enum {
 	Discourage_Upgradable_Nops,        // Discourage use of NOPs reserved for upgrades
 	Discourage_Upgradable_Witness,     // Discourage unknown witness versions
 	Taproot,                           // BIP341/342: validate witness v1 (P2TR) spends
+	Ecash,                             // eCash chain: OP_DRIVECHAIN (0xb7) + replay-protection locktime in CLTV
 }
+
+// eCash: a transaction with this nLockTime is neither a height lock nor a
+// time lock as far as OP_CHECKLOCKTIMEVERIFY is concerned (it always fails).
+ECASH_REPLAY_LOCKTIME :: u32(500_000_000 - 2)
+// eCash OP_DRIVECHAIN: the byte Bitcoin calls OP_NOP8.
+OP_DRIVECHAIN_ECASH   :: u8(0xb7)
 
 Verify_Flags :: bit_set[Verify_Flag]
 

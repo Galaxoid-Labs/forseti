@@ -2597,3 +2597,78 @@ _mine_hdr :: proc(hdr: ^wire.Block_Header, params: ^consensus.Chain_Params) {
 	consensus.mine_block(&b, params)
 	hdr^ = b.header
 }
+
+// eCash difficulty over a synthetic header chain with the fork scaled down:
+// fork reset → 288-block damped retargets with shared window endpoints →
+// per-block ASERT. Mirrors the reference's asert_mainnet_activation test.
+@(test)
+test_ecash_next_work_required :: proc(t: ^testing.T) {
+	params := consensus.MAINNET_PARAMS
+	params.ecash_height = 2016
+	params.ecash_fork_bits = 0x1901a6e1
+	params.ecash_asert_height = 2016 + 3 * 288
+	cs: Chain_State
+	cs.params = &params
+
+	N :: 2016 + 3 * 288 + 4
+	entries := make([]Block_Index_Entry, N, context.temp_allocator)
+	spacing := make([]u32, N, context.temp_allocator)
+	for i in 0 ..< N { spacing[i] = 600 }
+	// Second eCash window (blocks 2304..2591) runs at double speed.
+	for i in 2305 ..= 2592 { spacing[i] = 300 }
+	// The last pre-ASERT block arrives 2 days late.
+	spacing[params.ecash_asert_height - 1] = 600 + 172_800
+
+	entries[0] = {height = 0, bits = 0x1d00ffff, timestamp = 1_700_000_000}
+	for h in 1 ..< N {
+		e := &entries[h]
+		e.height = h
+		e.prev = &entries[h - 1]
+		e.timestamp = entries[h - 1].timestamp + spacing[h]
+		e.bits = get_next_work_required(&cs, e.prev, e.timestamp)
+	}
+
+	// Before the fork: Bitcoin's rule (on-schedule → unchanged).
+	testing.expect_value(t, entries[2015].bits, u32(0x1d00ffff))
+	// The fork block carries exactly the fork bits, whatever the retarget says.
+	testing.expect_value(t, entries[2016].bits, u32(0x1901a6e1))
+	// Inside a 288 window nothing changes.
+	testing.expect_value(t, entries[2017].bits, u32(0x1901a6e1))
+	testing.expect_value(t, entries[2303].bits, u32(0x1901a6e1))
+	// First eCash retarget (2304): window is [2016, 2303] — it may not reach
+	// before the fork — 287 intervals on schedule: target * (6T + 287*600) / 7T.
+	want1 := consensus.calculate_next_work_required_ecash(entries[2016].timestamp, entries[2303].timestamp, 0x1901a6e1, &params)
+	testing.expect_value(t, entries[2304].bits, want1)
+	testing.expect(t, entries[2304].bits != 0x1901a6e1, "287 on-time intervals measure slightly fast")
+	// Second retarget (2592): window shares the previous endpoint → [2303, 2591].
+	want2 := consensus.calculate_next_work_required_ecash(entries[2303].timestamp, entries[2591].timestamp, entries[2591].bits, &params)
+	testing.expect_value(t, entries[2592].bits, want2)
+	t_old := consensus.bits_to_target(entries[2591].bits)
+	t_new := consensus.bits_to_target(entries[2592].bits)
+	testing.expect(t, consensus.u256_compare(t_new, t_old) < 0, "blocks came fast → target must drop")
+
+	// ASERT: anchor = last pre-ASERT block; the first ASERT block sees the
+	// anchor 2 days (one half-life) late → exactly double the anchor target.
+	a := params.ecash_asert_height
+	anchor_bits := entries[a - 1].bits
+	doubled := consensus.target_to_bits(consensus.u256_shl(consensus.bits_to_target(anchor_bits), 1))
+	testing.expect_value(t, entries[a].bits, doubled)
+	// One on-time block later it stays doubled.
+	testing.expect_value(t, entries[a + 1].bits, doubled)
+	testing.expect_value(t, entries[a + 2].bits, doubled)
+	// And it does not depend on the candidate's own timestamp.
+	testing.expect_value(t, get_next_work_required(&cs, &entries[a], entries[a].timestamp + 999_999), doubled)
+
+	// A branch with no anchor parent cannot produce valid bits.
+	orphan := Block_Index_Entry{height = a, bits = doubled, timestamp = 1}
+	testing.expect_value(t, get_next_work_required(&cs, &orphan, 2), u32(0))
+
+	// The same heights under plain Bitcoin params: none of it applies.
+	btc := consensus.MAINNET_PARAMS
+	cs.params = &btc
+	btc_2016 := consensus.calculate_next_work_required(entries[0].timestamp, entries[2015].timestamp, 0x1d00ffff, &btc)
+	testing.expect_value(t, get_next_work_required(&cs, &entries[2015], entries[2016].timestamp), btc_2016)
+	testing.expect(t, btc_2016 != 0x1901a6e1, "Bitcoin does not reset difficulty at the fork height")
+	testing.expect_value(t, get_next_work_required(&cs, &entries[2303], 0), entries[2303].bits)
+	testing.expect_value(t, get_next_work_required(&cs, &entries[2879], 0), entries[2879].bits) // no ASERT, no 288 retarget
+}
