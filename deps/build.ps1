@@ -41,11 +41,11 @@ function Import-VsEnvironment {
     if (-not (Get-Command cl -ErrorAction SilentlyContinue)) {
         throw "Could not load the Visual Studio build environment from $vcvars"
     }
-    # clang-cl from the Visual Studio installer, when LLVM is not on PATH.
-    if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
-        $vsLlvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
-        if (Test-Path (Join-Path $vsLlvm 'clang-cl.exe')) { $env:PATH = "$vsLlvm;$env:PATH" }
-    }
+    # Prefer the clang-cl that ships with Visual Studio: the MSVC standard
+    # library refuses a clang older than the one it was released with, and a
+    # separately installed LLVM on PATH is often older.
+    $vsLlvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+    if (Test-Path (Join-Path $vsLlvm 'clang-cl.exe')) { $env:PATH = "$vsLlvm;$env:PATH" }
 }
 
 # Copy the first library under $Dir whose name matches one of $Names.
@@ -94,7 +94,11 @@ Write-Host '=== Building SHA-256 (Bitcoin Core multi-backend) ==='
 $sha     = Join-Path $Deps 'sha256'
 $shaOut  = Join-Path $Build 'sha256'
 New-Item -ItemType Directory -Force -Path $shaOut | Out-Null
-$shaBase = @('/nologo', '/c', '/O2', '/MT', '/EHsc', '/std:c++20', '/DNDEBUG', "/I$sha\include", "/I$sha")
+$shaBase = @('/nologo', '/c', '/O2', '/MT', '/EHsc', '/std:c++20', '/DNDEBUG',
+              # A standalone LLVM may trail the MSVC STL's minimum clang; these
+              # files use only <cstdint>/<cstring>-level headers, so allow it.
+              '/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH',
+              "/I$sha\include", "/I$sha")
 $shaUnits = @(
     @{ File = 'sha256.cpp';           Flags = @('/DENABLE_SSE41', '/DENABLE_AVX2', '/DENABLE_X86_SHANI') },
     @{ File = 'sha256_sse4.cpp';      Flags = @() },
