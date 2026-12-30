@@ -371,6 +371,9 @@ _serve_connection :: proc(data: rawptr) {
 		sent := _send_http_response(client, resp_bytes, want_close || local.stop_requested)
 		if local.stop_requested {
 			// `stop` was called on this connection: reply first (above), then stop.
+			// The flag is what stops the node as a whole (main's wait loop,
+			// the P2P tick, a boot still in progress).
+			chain.request_shutdown()
 			rpc_server_stop(&local)
 			if local.cm != nil {
 				p2p.conn_manager_shutdown(local.cm)

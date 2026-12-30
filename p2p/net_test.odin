@@ -3,7 +3,9 @@ package p2p
 import "core:encoding/hex"
 import "core:fmt"
 import "core:os"
+import "core:sync"
 import "core:testing"
+import "core:time"
 
 import "../chain"
 import "../consensus"
@@ -1393,4 +1395,36 @@ test_discourage_list_is_bounded :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, len(cm.discouraged) <= MAX_DISCOURAGED_ADDRS, "list must stay bounded")
 	testing.expect(t, conn_manager_is_discouraged(&cm, fmt.tprintf("10.%d.%d.%d", 0, (MAX_DISCOURAGED_ADDRS + 499) >> 8 & 255, (MAX_DISCOURAGED_ADDRS + 499) & 255)), "newest entry kept")
+}
+
+// A control request that arrives after (or is still queued when) the P2P
+// thread stops must be answered, not left waiting: submitblock waits on
+// `done` without a timeout.
+@(test)
+test_control_requests_fail_once_p2p_has_stopped :: proc(t: ^testing.T) {
+	cm := new(Conn_Manager)
+	defer free(cm)
+	cm.control_queue = make([dynamic]Control_Request, 0, 4)
+
+	// Queued before the stop.
+	done1: sync.Sema
+	res1: i64
+	conn_manager_control(cm, Control_Request{action = .Submit_Block, done = &done1, result = &res1})
+	w := control_wait_new()
+	conn_manager_control(cm, Control_Request{action = .Prune_Now, wait = w})
+
+	_control_queue_close(cm)
+	testing.expect(t, sync.sema_wait_with_timeout(&done1, time.Second), "queued request is completed on close")
+	testing.expect_value(t, res1, CONTROL_SHUTTING_DOWN)
+	testing.expect(t, sync.sema_wait_with_timeout(&w.done, time.Second), "refcounted waiter is completed on close")
+	testing.expect_value(t, w.result, CONTROL_SHUTTING_DOWN)
+	control_wait_release(w)
+
+	// Sent after the stop.
+	done2: sync.Sema
+	res2: i64
+	conn_manager_control(cm, Control_Request{action = .Submit_Block, done = &done2, result = &res2})
+	testing.expect(t, sync.sema_wait_with_timeout(&done2, time.Second), "late request is completed at once")
+	testing.expect_value(t, res2, CONTROL_SHUTTING_DOWN)
+	testing.expect_value(t, len(cm.control_queue), 0)
 }

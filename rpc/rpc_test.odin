@@ -15,6 +15,8 @@ import "../chain"
 import "../consensus"
 import crypto "../crypto"
 import "../mempool"
+import "../script"
+import "../psbt"
 import "../wire"
 
 // --- Test helpers ---
@@ -3177,4 +3179,91 @@ test_double_prints_like_core :: proc(t: ^testing.T) {
 	f, ok := _double_of(_double(4.656542373906925e-10))
 	testing.expect(t, ok)
 	testing.expect_value(t, f, 4.656542373906925e-10)
+}
+
+// finalizepsbt must verify what it assembles (Core's SignPSBTInput): a wrong
+// signature leaves the input unfinalized instead of yielding complete=true
+// and a transaction that cannot be mined.
+@(test)
+test_finalizepsbt_verifies_signatures :: proc(t: ^testing.T) {
+	srv, cs, mp, params, dir := _make_test_rpc_server(t, "finpsbt", 2)
+	defer _cleanup_test(srv, cs, mp, params, dir)
+	srv._current_id = json.Value(json.Integer(1))
+
+	seckey := [32]u8{0 ..< 32 = 0x42}
+	pub, _ := crypto.pubkey_from_seckey(seckey[:])
+	pkh := crypto.hash160(pub[:])
+
+	spk := make([]byte, 22, context.temp_allocator)
+	spk[1] = 0x14
+	copy(spk[2:], pkh[:])
+	amount := i64(90_000)
+
+	inputs := make([]wire.Tx_In, 1, context.temp_allocator)
+	inputs[0] = wire.Tx_In{sequence = 0xffffffff}
+	inputs[0].previous_output.hash[0] = 7
+	out_spk := make([]byte, 22, context.temp_allocator)
+	out_spk[1] = 0x14
+	outputs := make([]wire.Tx_Out, 1, context.temp_allocator)
+	outputs[0] = wire.Tx_Out{value = 80_000, script_pubkey = out_spk}
+	tx := wire.Tx{version = 2, inputs = inputs, outputs = outputs}
+
+	// BIP143 script code for P2WPKH, signed with SIGHASH_ALL.
+	code := make([]byte, 25, context.temp_allocator)
+	code[0] = 0x76; code[1] = 0xa9; code[2] = 0x14; code[23] = 0x88; code[24] = 0xac
+	copy(code[3:], pkh[:])
+	sighash := script.compute_sighash_witness_v0(&tx, 0, code, amount, 1)
+	der, n, sign_ok := crypto.sign_ecdsa(seckey[:], sighash)
+	testing.expect(t, sign_ok, "sign")
+	sig := make([]byte, n + 1, context.temp_allocator)
+	copy(sig, der[:n])
+	sig[n] = 0x01
+
+	build :: proc(tx: ^wire.Tx, amount: i64, spk: []byte, pub: []byte, sig: []byte) -> json.Value {
+		p := psbt.new_from_tx(tx, context.temp_allocator)
+		w := wire.writer_init(context.temp_allocator)
+		out := wire.Tx_Out{value = amount, script_pubkey = spk}
+		wire.serialize_tx_out(&w, &out)
+		psbt._set_pair(&p.inputs[0], psbt.IN_WITNESS_UTXO, wire.writer_bytes(&w), context.temp_allocator)
+		key := make([]byte, 1 + len(pub), context.temp_allocator)
+		key[0] = psbt.IN_PARTIAL_SIG
+		copy(key[1:], pub)
+		append(&p.inputs[0], psbt.Key_Pair{key = key, value = sig})
+		return _make_params(json.Value(json.String(psbt.serialize_base64(&p, context.temp_allocator))))
+	}
+
+	// A correct signature: complete, with the network transaction.
+	{
+		resp := _handle_finalizepsbt(srv, build(&tx, amount, spk, pub[:], sig))
+		obj, ok := resp.result.(json.Object)
+		testing.expect(t, ok, "result object")
+		if ok {
+			c, _ := obj["complete"].(json.Boolean)
+			testing.expect(t, bool(c), "valid signature finalizes")
+			_, has_hex := obj["hex"]
+			testing.expect(t, has_hex, "complete result carries hex")
+		}
+	}
+	// One flipped byte in the signature: not complete, PSBT handed back with
+	// the partial signature still in it.
+	{
+		bad := make([]byte, len(sig), context.temp_allocator)
+		copy(bad, sig)
+		bad[10] ~= 0x01
+		resp := _handle_finalizepsbt(srv, build(&tx, amount, spk, pub[:], bad))
+		obj, ok := resp.result.(json.Object)
+		testing.expect(t, ok, "result object")
+		if ok {
+			c, _ := obj["complete"].(json.Boolean)
+			testing.expect(t, !bool(c), "wrong signature must not finalize")
+			_, has_hex := obj["hex"]
+			testing.expect(t, !has_hex, "no transaction for an incomplete PSBT")
+			b64, _ := obj["psbt"].(json.String)
+			back, derr := psbt.deserialize_base64(string(b64), context.temp_allocator)
+			testing.expect_value(t, derr, psbt.Error.None)
+			if derr == .None {
+				testing.expect(t, !psbt.is_finalized(&back, 0), "input left unfinalized")
+			}
+		}
+	}
 }

@@ -1,5 +1,6 @@
 package chain
 
+import "base:intrinsics"
 import "core:log"
 import "core:mem"
 import "core:mem/virtual"
@@ -124,6 +125,20 @@ Boot_Target: int
 // Data stays safe: the flush writes the tip marker LAST, so a failed flush never
 // advances meta_tip past unwritten data (recovery rolls back to the old tip).
 Shutdown_Flush_Failed: bool
+
+// Set (atomically) when the node has been asked to stop: by SIGINT/SIGTERM,
+// the `stop` RPC or the dashboard window. It is the ONLY thing a signal
+// handler touches. The P2P tick and main's wait loop act on it; the startup
+// drain below checks it so a stop requested during a long boot is honoured.
+Shutdown_Requested: bool
+
+request_shutdown :: proc "contextless" () {
+	intrinsics.atomic_store(&Shutdown_Requested, true)
+}
+
+shutdown_requested :: proc "contextless" () -> bool {
+	return intrinsics.atomic_load(&Shutdown_Requested)
+}
 
 // Coins-cache budget ceiling during startup recovery (undo rollback AND the
 // pending-block reconnect drain). Both walk thousands of blocks cold and would
@@ -347,6 +362,10 @@ chain_state_init :: proc(cs: ^Chain_State, data_dir: string, params: ^consensus.
 	pending_connected := 0
 	last_logged := start_tip_height
 	for {
+		if shutdown_requested() {
+			log.info("Shutdown requested: leaving the remaining pending blocks for the next start")
+			break
+		}
 		n, cerr := connect_pending_blocks(cs)
 		pending_connected += n
 		tip_hash, tip_height := chain_tip(cs)

@@ -75,11 +75,14 @@ Control_Request :: struct {
 // Submit_Block result codes (negative values are -Chain_Error ordinals).
 SUBMIT_OK :: i64(0)
 SUBMIT_DUPLICATE :: i64(1)
+// The P2P thread has stopped (or never ran): the request was not carried out.
+CONTROL_SHUTTING_DOWN :: i64(-1_000_000)
 
 Conn_Manager :: struct {
 	zmq: ^zmqpkg.Node, // nil unless --zmqpub* configured
 	control_mutex: sync.Mutex,
 	control_queue: [dynamic]Control_Request,
+	control_closed: bool, // under control_mutex: the P2P thread no longer drains the queue
 	ban_mutex:     sync.Mutex,
 	banned:        map[string]i64, // address → banned-until unix ts
 	discouraged:   map[string]i64, // address → avoid-until unix ts (misbehaving peers; in-memory, bounded)
@@ -406,6 +409,11 @@ _on_periodic_timer :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
 	chain.node_lock()
 	defer chain.node_unlock()
 	_drain_control_queue(cm)
+	// A stop requested by a signal or by main: the handler only sets a flag,
+	// this tick is what acts on it (within a second).
+	if chain.shutdown_requested() {
+		cm.shutdown = true
+	}
 	if cm.shutdown {
 		return
 	}
@@ -786,6 +794,7 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 		// Nothing to dial is only fatal if nobody can dial us either.
 		if connected == 0 && len(cm.peers) == 0 && !cm.listening && cm.max_inbound == 0 {
 			log.warn("No peers available. Exiting.")
+			_control_queue_close(cm)
 			sync.mutex_lock(&cm.event_loop_mu)
 			cm.event_loop = nil
 			sync.mutex_unlock(&cm.event_loop_mu)
@@ -801,6 +810,9 @@ conn_manager_run :: proc(cm: ^Conn_Manager) {
 	chain.node_unlock()
 	nbio.run_until(&cm.shutdown)
 	chain.node_lock()
+
+	// Requests still queued (or arriving from now on) get an answer.
+	_control_queue_close(cm)
 
 	// Remember the block-relay peers for the next start.
 	anchors_save(cm)
@@ -866,8 +878,46 @@ _conn_manager_peer_connected :: proc(cm: ^Conn_Manager, peer: ^Peer, arm_recv :=
 // on its periodic tick.
 conn_manager_control :: proc(cm: ^Conn_Manager, req: Control_Request) {
 	sync.mutex_lock(&cm.control_mutex)
+	if cm.control_closed {
+		// Nobody will ever drain this: answer now instead of leaving the
+		// caller (submitblock waits without a timeout) blocked forever.
+		sync.mutex_unlock(&cm.control_mutex)
+		_control_request_fail(req)
+		return
+	}
 	append(&cm.control_queue, req)
 	sync.mutex_unlock(&cm.control_mutex)
+}
+
+// Complete a request that will not be carried out.
+_control_request_fail :: proc(req: Control_Request) {
+	if req.address != "" {
+		delete(req.address)
+	}
+	if req.result != nil {
+		req.result^ = CONTROL_SHUTTING_DOWN
+	}
+	if req.done != nil {
+		sync.sema_post(req.done)
+	}
+	if req.wait != nil {
+		req.wait.result = CONTROL_SHUTTING_DOWN
+		sync.sema_post(&req.wait.done)
+		control_wait_release(req.wait)
+	}
+}
+
+// The P2P thread is leaving: fail everything queued and refuse later requests.
+_control_queue_close :: proc(cm: ^Conn_Manager) {
+	sync.mutex_lock(&cm.control_mutex)
+	cm.control_closed = true
+	pending := cm.control_queue
+	cm.control_queue = nil
+	sync.mutex_unlock(&cm.control_mutex)
+	for req in pending {
+		_control_request_fail(req)
+	}
+	delete(pending)
 }
 
 // --- Misbehaviour: disconnect + discourage (Bitcoin Core's model since 0.20:

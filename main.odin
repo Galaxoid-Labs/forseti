@@ -11,6 +11,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 import "chain"
 import "consensus"
 import "crypto"
@@ -30,6 +31,11 @@ DEFAULT_DATA_DIR :: "/tmp/forseti-data"
 _g_rpc_server: ^rpc.RPC_Server
 _g_esplora_server: ^rpc.Esplora_Server
 _g_conn_manager: ^p2p.Conn_Manager
+
+// Process exit status. Every refusal to start sets it to 1 before returning,
+// so the deferred teardown still runs and scripts/service managers can still
+// tell a failed start from a clean stop (these paths used to exit 0).
+_g_exit_code: int
 
 // True when logging goes to a file (--tui/--daemon): the console loggers still
 // write to os.stdout/os.stderr, but those fds are dup2'd onto <datadir>/debug.log
@@ -67,17 +73,14 @@ _Rpc_Thread_Data :: struct {
 	log_level: log.Level,
 }
 
+// Async-signal-safe: one atomic store and re-arming the default action.
+// (It used to stop the servers from here — taking mutexes and dialing a
+// socket inside a signal handler.) The P2P tick and the wait loop in
+// _node_main act on the flag. A second signal gets the default action, so a
+// node stuck in a long step can still be killed with another Ctrl-C.
 _signal_handler :: proc "c" (sig: posix.Signal) {
-	context = runtime.default_context()
-	if _g_rpc_server != nil {
-		rpc.rpc_server_stop(_g_rpc_server)
-	}
-	if _g_esplora_server != nil {
-		rpc.esplora_server_stop(_g_esplora_server)
-	}
-	if _g_conn_manager != nil {
-		p2p.conn_manager_shutdown(_g_conn_manager)
-	}
+	chain.request_shutdown()
+	posix.signal(sig, auto_cast posix.SIG_DFL)
 }
 
 // Fee-rate flags are decimal BTC/kvB on the command line (Core convention)
@@ -799,8 +802,11 @@ main :: proc() {
 	defer {
 		if chain.Shutdown_Flush_Failed {
 			log.error("Shutdown finished WITH ERRORS: the final UTXO flush failed — the next startup will run crash recovery to reconcile. This was NOT a clean shutdown.")
-		} else {
+		} else if _g_exit_code == 0 {
 			log.info("Shutdown complete.")
+		}
+		if chain.Shutdown_Flush_Failed || _g_exit_code != 0 {
+			os.exit(1)
 		}
 	}
 
@@ -811,6 +817,7 @@ main :: proc() {
 
 	if cfg.gui && cfg.tui {
 		fmt.eprintln("Error: --gui and --tui are mutually exclusive")
+		_g_exit_code = 1
 		return
 	}
 
@@ -821,14 +828,23 @@ main :: proc() {
 	// state) underneath live threads.
 	if cfg.esplora != "" && cfg.esplora != "0" && cfg.esplora != "false" && !cfg.index_addresses {
 		fmt.eprintln("Error: --esplora requires --index-addresses (the scripthash index it serves)")
+		_g_exit_code = 1
+		return
+	}
+	// Core: "acceptnonstdtxn is not currently supported for main chain".
+	if cfg.accept_non_std_txn && (cfg.network == "mainnet" || cfg.network == "ecash") {
+		fmt.eprintln("Error: --acceptnonstdtxn is not supported on the main chain")
+		_g_exit_code = 1
 		return
 	}
 	if cfg.prune_mb > 0 && cfg.txindex {
 		fmt.eprintln("Error: --txindex is incompatible with --prune (the index reads txs from full block files)")
+		_g_exit_code = 1
 		return
 	}
 	if cfg.prune_mb > 0 && cfg.index_addresses {
 		fmt.eprintln("Error: --index-addresses is incompatible with --prune (the index reads txs from full block files)")
+		_g_exit_code = 1
 		return
 	}
 
@@ -837,6 +853,7 @@ main :: proc() {
 	has_pass := len(cfg.rpc_password) > 0
 	if has_user != has_pass {
 		fmt.eprintln("Error: must set both rpcuser and rpcpassword")
+		_g_exit_code = 1
 		return
 	}
 
@@ -847,12 +864,14 @@ main :: proc() {
 	if cfg.daemon {
 		if cfg.gui || cfg.tui {
 			fmt.eprintln("Error: --daemon cannot be combined with --gui or --tui (it detaches from the terminal)")
+			_g_exit_code = 1
 			return
 		}
 		os.make_directory(cfg.data_dir) // so the child can open the log file
 		pid := posix.fork()
 		if pid < 0 {
 			fmt.eprintln("Error: fork() failed, cannot daemonize")
+			_g_exit_code = 1
 			return
 		}
 		if pid > 0 {
@@ -895,6 +914,7 @@ main :: proc() {
 		lock_fd := posix.open(lock_path, {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
 		if lock_fd == -1 {
 			fmt.eprintln("Error: cannot open datadir lock file")
+			_g_exit_code = 1
 			return
 		}
 		lk := posix.flock {
@@ -905,6 +925,7 @@ main :: proc() {
 		}
 		if posix.fcntl(lock_fd, .SETLK, &lk) == -1 {
 			fmt.eprintfln("Error: another forseti instance is already running on %s (datadir is locked)", cfg.data_dir)
+			_g_exit_code = 1
 			return
 		}
 		// Deliberately never closed/unlocked — the OS releases it at process
@@ -929,6 +950,7 @@ main :: proc() {
 			recorded := strings.trim_space(string(existing))
 			if recorded != "" && recorded != network_id {
 				fmt.eprintfln("Error: datadir %s belongs to network '%s', not '%s'. Use a separate --datadir for each network.", cfg.data_dir, recorded, network_id)
+				_g_exit_code = 1
 				return
 			}
 		} else {
@@ -948,12 +970,14 @@ main :: proc() {
 		urandom_handle, urandom_err := os.open("/dev/urandom")
 		if urandom_err != nil {
 			fmt.eprintln("Error: failed to open /dev/urandom for cookie generation")
+			_g_exit_code = 1
 			return
 		}
 		_, read_err := os.read(urandom_handle, random_bytes[:])
 		os.close(urandom_handle)
 		if read_err != nil {
 			fmt.eprintln("Error: failed to read random bytes for cookie generation")
+			_g_exit_code = 1
 			return
 		}
 
@@ -988,6 +1012,7 @@ main :: proc() {
 		if !cookie_written {
 			fmt.eprintln("Error: failed to write cookie file:", cookie_path)
 			delete(cookie_path)
+			_g_exit_code = 1
 			return
 		}
 
@@ -1009,6 +1034,7 @@ main :: proc() {
 		boot := new(gui.Boot)
 		boot.info.network = cfg.network
 		boot.request_shutdown = proc() {
+			chain.request_shutdown()
 			if _g_rpc_server != nil {
 				rpc.rpc_server_stop(_g_rpc_server)
 			}
@@ -1062,9 +1088,15 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 
 	log.infof("Forseti v%s starting...", wire.NODE_VERSION)
 
+	// Graceful shutdown from the first moment: a signal during a long start
+	// (crash recovery, index builds) is honoured at the next safe point.
+	posix.signal(.SIGINT, _signal_handler)
+	posix.signal(.SIGTERM, _signal_handler)
+
 	// Select network params.
 	params, default_rpc_port, params_ok := _select_params(cfg.network)
 	if !params_ok {
+		_g_exit_code = 1
 		return
 	}
 	if cfg.signet_challenge != "" {
@@ -1078,10 +1110,12 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		}
 		if params.signet_challenge_len == 0 {
 			log.error("--signetchallenge only applies to the signet networks")
+			_g_exit_code = 1
 			return
 		}
 		if !hex_ok || !consensus.set_signet_challenge(params, challenge) {
 			log.error("--signetchallenge must be a hex script of 1..128 bytes")
+			_g_exit_code = 1
 			return
 		}
 		log.infof("Custom signet challenge (%d bytes); no DNS seeds — use --connect", len(challenge))
@@ -1201,10 +1235,12 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		}
 
 		if !rpc.rpc_server_configure_network(srv, cfg.rpc_bind, cfg.rpc_allow_ips[:]) {
+			_g_exit_code = 1
 			return
 		}
 		if !rpc.rpc_server_start(srv) {
 			log.errorf("Failed to start RPC server on port %d", rpc_port)
+			_g_exit_code = 1
 			return
 		}
 
@@ -1235,6 +1271,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		if srv != nil {
 			rpc.rpc_server_stop(srv)
 		}
+		_g_exit_code = 1
 		return
 	}
 	defer chain.chain_state_destroy(cs)
@@ -1248,6 +1285,14 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		}
 	}
 
+	// A stop asked for while the chainstate was loading (signal, or the `stop`
+	// RPC — it is answered during warmup): leave now, through the teardown
+	// defers. Nothing else has started yet.
+	if chain.shutdown_requested() {
+		log.info("Shutdown requested during startup.")
+		return
+	}
+
 	// Open BIP 158 filter index if enabled.
 	if bool(cfg.block_filter_index) {
 		fdb := new(storage.Filter_DB)
@@ -1255,6 +1300,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		if fdb_err != .None {
 			log.errorf("Failed to open filter index: %v", fdb_err)
 			free(fdb)
+			_g_exit_code = 1
 			return
 		}
 		fdb^ = fdb_result
@@ -1267,6 +1313,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		chain.Boot_Stage = "Building compact block filter index"
 		if !chain.blockfilter_index_catchup(cs) {
 			log.error("Compact block filter index could not be built (block or undo data missing — was this datadir pruned before the index was enabled?). Start without --blockfilterindex, or resync with it enabled.")
+			_g_exit_code = 1
 			return
 		}
 		chain.Boot_Stage = ""
@@ -1277,6 +1324,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	if cfg.txindex {
 		if cfg.prune_mb > 0 {
 			log.error("--txindex is incompatible with --prune (the index reads txs from full block files)")
+			_g_exit_code = 1
 			return
 		}
 		tdb := new(storage.Tx_Index_DB)
@@ -1284,6 +1332,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		if tdb_err != .None {
 			log.errorf("Failed to open tx index: %v", tdb_err)
 			free(tdb)
+			_g_exit_code = 1
 			return
 		}
 		tdb^ = tdb_result
@@ -1291,6 +1340,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		chain.Boot_Stage = "Building transaction index"
 		if !chain.tx_index_catchup(cs) {
 			log.error("Transaction index could not be built (missing block data)")
+			_g_exit_code = 1
 			return
 		}
 		chain.Boot_Stage = ""
@@ -1302,12 +1352,14 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		ix, ix_ok := chain.coin_stats_index_open(cfg.data_dir)
 		if !ix_ok {
 			log.error("Failed to open the coin statistics index")
+			_g_exit_code = 1
 			return
 		}
 		cs.coin_stats = ix
 		chain.Boot_Stage = "Building coin statistics index"
 		if !chain.coin_stats_index_catchup(cs) {
 			log.error("Coin statistics index could not be built (block data missing — pruned before the index was enabled?)")
+			_g_exit_code = 1
 			return
 		}
 		chain.Boot_Stage = ""
@@ -1319,6 +1371,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	if cfg.index_addresses {
 		if cfg.prune_mb > 0 {
 			log.error("--index-addresses is incompatible with --prune (the index reads txs from full block files)")
+			_g_exit_code = 1
 			return
 		}
 		adb := new(storage.Addr_Index_DB)
@@ -1326,6 +1379,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		if adb_err != .None {
 			log.errorf("Failed to open address index: %v", adb_err)
 			free(adb)
+			_g_exit_code = 1
 			return
 		}
 		adb^ = adb_result
@@ -1333,6 +1387,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		chain.Boot_Stage = "Building address index"
 		if !chain.addr_index_catchup(cs) {
 			log.error("Address index could not be built (missing block/undo data)")
+			_g_exit_code = 1
 			return
 		}
 		chain.Boot_Stage = ""
@@ -1352,12 +1407,6 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	if cfg.check_utxo {
 		ok := chain.check_utxo_consistency(cs)
 		os.exit(ok ? 0 : 1)
-	}
-
-	// Core: "acceptnonstdtxn is not currently supported for main chain".
-	if cfg.accept_non_std_txn && (cfg.network == "mainnet" || cfg.network == "ecash") {
-		log.error("--acceptnonstdtxn is not supported on the main chain")
-		os.exit(1)
 	}
 
 	// Initialize mempool with config from CLI/config file.
@@ -1428,6 +1477,10 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 
 	// Initialize P2P connection manager (unless --no-p2p).
 	cm: ^p2p.Conn_Manager
+	if chain.shutdown_requested() {
+		log.info("Shutdown requested during startup.")
+		return
+	}
 	p2p_thread: ^thread.Thread
 
 	if !cfg.no_p2p {
@@ -1445,6 +1498,7 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 			cm.v2_transport_enabled = cfg.v2_transport
 			if cfg.proxy != "" {
 				if !p2p.conn_manager_set_proxy(cm, cfg.proxy) {
+					_g_exit_code = 1
 					return
 				}
 				if cfg.listen {
@@ -1628,10 +1682,6 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		rpc.rpc_server_set_ready(srv)
 	}
 
-	// Register signal handlers for graceful shutdown.
-	posix.signal(.SIGINT, _signal_handler)
-	posix.signal(.SIGTERM, _signal_handler)
-
 	if !cfg.server && cfg.no_p2p {
 		log.info("Node ready (no RPC, no P2P). Nothing to do.")
 		return
@@ -1678,8 +1728,28 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 		boot.ready = true
 	}
 
+	// Wait until a stop is requested (signal, `stop` RPC, dashboard) or the
+	// thread that keeps the node alive ends by itself. This loop is what turns
+	// the flag into a shutdown; the P2P tick does the same for its own loop.
+	for !chain.shutdown_requested() {
+		if p2p_thread != nil {
+			if thread.is_done(p2p_thread) { break }
+		} else if rpc_thread == nil || thread.is_done(rpc_thread) {
+			break
+		}
+		time.sleep(100 * time.Millisecond)
+	}
+	if srv != nil {
+		rpc.rpc_server_stop(srv)
+	}
+	if esrv != nil {
+		rpc.esplora_server_stop(esrv)
+	}
+	if cm != nil {
+		p2p.conn_manager_shutdown(cm)
+	}
+
 	// Wait for threads to finish.
-	// If P2P is running, wait for it first (signal handler will stop both).
 	if p2p_thread != nil {
 		thread.join(p2p_thread)
 		// P2P done — also stop RPC + Esplora.

@@ -5,6 +5,7 @@ import "core:fmt"
 
 import "../chain"
 import "../psbt"
+import "../script"
 import "../wire"
 
 // Non-wallet PSBT RPCs (BIP174), mirroring Bitcoin Core's rawtransactions
@@ -219,7 +220,57 @@ _handle_finalizepsbt :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	}
 	extract := _get_bool_param(params, 1, true)
 
-	complete := psbt.finalize(&p, context.temp_allocator)
+	// A second, untouched copy: the UTXOs (finalizing sheds input data) and
+	// the state to fall back to for an input that does not verify.
+	orig, _, _ := _parse_psbt_b64(srv, params, 0)
+	n := len(p.inputs)
+	utxos := make([]wire.Tx_Out, n, context.temp_allocator)
+	have := make([]bool, n, context.temp_allocator)
+	all_have := true
+	for i in 0 ..< n {
+		utxos[i], have[i] = _psbt_checked_utxo(&orig, i)
+		all_have &&= have[i]
+	}
+
+	psbt.finalize(&p, context.temp_allocator)
+
+	// Core finalizes by producing a signature and VERIFYING the script
+	// (SignPSBTInput): an input whose signatures are wrong is left as it was.
+	// Assembling without checking reported complete=true and handed back a
+	// transaction no node would accept.
+	{
+		tx, _ := psbt.extract(&p, context.temp_allocator)
+		cache: script.Sighash_Cache
+		for i in 0 ..< n {
+			if !psbt.is_finalized(&p, i) || psbt.is_finalized(&orig, i) {
+				continue
+			}
+			ok := have[i]
+			if ok && script.classify_script(utxos[i].script_pubkey) == .P2TR {
+				ok = all_have // the taproot sighash commits to every spent output
+			}
+			if ok {
+				verifier := script.Script_Verifier {
+					tx            = &tx,
+					input_idx     = i,
+					amount        = utxos[i].value,
+					flags         = script.STANDARD_FLAGS,
+					spent_outputs = utxos,
+					sighash_cache = &cache,
+				}
+				witness: [][]byte
+				if i < len(tx.witness) { witness = tx.witness[i] }
+				ok = script.verify_script(&verifier, tx.inputs[i].script_sig, utxos[i].script_pubkey, witness) == .None
+			}
+			if !ok {
+				p.inputs[i] = orig.inputs[i]
+			}
+		}
+	}
+	complete := true
+	for i in 0 ..< n {
+		complete &&= psbt.is_finalized(&p, i)
+	}
 
 	obj := make(json.Object, 2, context.temp_allocator)
 	if complete && extract {
@@ -232,6 +283,20 @@ _handle_finalizepsbt :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	}
 	obj["complete"] = json.Value(json.Boolean(complete))
 	return _make_result(json.Value(obj), srv._current_id)
+}
+
+// The output an input spends, as the PSBT records it. A non-witness UTXO must
+// be the transaction the input actually points at (Core: "Non-witness UTXO
+// does not match outpoint hash") — otherwise it proves nothing.
+_psbt_checked_utxo :: proc(p: ^psbt.PSBT, i: int) -> (out: wire.Tx_Out, ok: bool) {
+	if nwu, has := psbt.map_find(p.inputs[i], psbt.IN_NON_WITNESS_UTXO); has {
+		r := wire.reader_init(nwu.value)
+		prev, err := wire.deserialize_tx(&r, context.temp_allocator)
+		if err != nil || wire.tx_id(&prev) != p.tx.inputs[i].previous_output.hash {
+			return {}, false
+		}
+	}
+	return psbt.input_utxo(p, i, context.temp_allocator)
 }
 
 // --- analyzepsbt ---

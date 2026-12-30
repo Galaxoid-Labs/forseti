@@ -4559,6 +4559,8 @@ _submit_result_to_response :: proc(srv: ^RPC_Server, res: i64) -> RPC_Response {
 		return _make_result(json.Value(json.Null(nil)), srv._current_id)
 	case res == p2p.SUBMIT_DUPLICATE:
 		return _make_result(json.Value(json.String("duplicate")), srv._current_id)
+	case res == p2p.CONTROL_SHUTTING_DOWN:
+		return _make_error(.Misc_Error, "Node is shutting down", srv._current_id)
 	case:
 		cerr := chain.Chain_Error(-res)
 		return _make_result(json.Value(json.String(fmt.tprintf("rejected: %v", cerr))), srv._current_id)
@@ -4604,6 +4606,9 @@ _handle_submitheader :: proc(srv: ^RPC_Server, params: json.Value) -> RPC_Respon
 	res := _submit_via_control(srv, &block, .Submit_Header)
 	if res == p2p.SUBMIT_OK || res == p2p.SUBMIT_DUPLICATE {
 		return _make_result(json.Value(json.Null(nil)), srv._current_id)
+	}
+	if res == p2p.CONTROL_SHUTTING_DOWN {
+		return _make_error(.Misc_Error, "Node is shutting down", srv._current_id)
 	}
 	cerr := chain.Chain_Error(-res)
 	if cerr == .Invalid_Prev_Block {
