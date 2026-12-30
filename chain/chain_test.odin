@@ -2528,3 +2528,72 @@ test_blockfilter_index_catchup_matches_live :: proc(t: ^testing.T) {
 	tip_hdr_a, _ := storage.filter_db_get_header(a.filter_db, a.active_chain[103])
 	testing.expect(t, tip_hdr == tip_hdr_a, "tip filter header")
 }
+
+// A header batch is "invalid" (proof the sender is misbehaving) only for what
+// no honest node would send. Unknown parents, duplicates and timestamps in our
+// future must NOT count — punishing those would cut us off from honest peers.
+@(test)
+test_header_batch_reports_only_provable_misbehaviour :: proc(t: ^testing.T) {
+	context.logger = log.nil_logger()
+	dir := strings.clone(make_test_dir("hdr_misbehave"))
+	defer delete(dir)
+	defer remove_test_dir(dir)
+	params := consensus.REGTEST_PARAMS
+	params.assumevalid_height = 1_000_000
+	cs: Chain_State
+	testing.expect_value(t, chain_state_init(&cs, dir, &params), Chain_Error.None)
+	defer chain_state_destroy(&cs)
+
+	prev := HASH_ZERO
+	last: wire.Block_Header
+	for h in 0 ..< 12 {
+		b := make_chain_block(h, prev, &params)
+		testing.expect_value(t, accept_block(&cs, &b), Chain_Error.None)
+		prev = wire.block_header_hash(&b.header)
+		last = b.header
+	}
+
+	good := make_chain_block(12, prev, &params).header
+	{ // honest: a valid new header, then the same one again (duplicate)
+		n, _, invalid := accept_block_headers_batch(&cs, {good})
+		testing.expect(t, n == 1 && !invalid, "valid header")
+		n, _, invalid = accept_block_headers_batch(&cs, {good})
+		testing.expect(t, n == 0 && !invalid, "duplicate is not misbehaviour")
+	}
+	{ // honest: parent we have never heard of
+		orphan := good
+		orphan.prev_hash[5] ~= 0xFF
+		_mine_hdr(&orphan, &params)
+		_, _, invalid := accept_block_headers_batch(&cs, {orphan})
+		testing.expect(t, !invalid, "unknown parent is not misbehaviour")
+	}
+	{ // honest (maybe our clock is wrong): three hours in the future
+		future := good
+		future.timestamp = u32(time.to_unix_seconds(time.now())) + 3 * 3600
+		_mine_hdr(&future, &params)
+		n, _, invalid := accept_block_headers_batch(&cs, {future})
+		testing.expect(t, n == 0 && !invalid, "future timestamp is rejected but not misbehaviour")
+	}
+	{ // misbehaviour: timestamp at/below median-time-past
+		old := good
+		old.timestamp = last.timestamp - 100_000
+		_mine_hdr(&old, &params)
+		n, _, invalid := accept_block_headers_batch(&cs, {old})
+		testing.expect(t, n == 0 && invalid, "time-too-old header is misbehaviour")
+	}
+	{ // misbehaviour: wrong difficulty bits
+		bits := good
+		bits.timestamp += 1
+		bits.bits = 0x207ffffe
+		_mine_hdr(&bits, &params)
+		n, _, invalid := accept_block_headers_batch(&cs, {bits})
+		testing.expect(t, n == 0 && invalid, "wrong difficulty is misbehaviour")
+	}
+}
+
+@(private = "file")
+_mine_hdr :: proc(hdr: ^wire.Block_Header, params: ^consensus.Chain_Params) {
+	b := wire.Block{header = hdr^}
+	consensus.mine_block(&b, params)
+	hdr^ = b.header
+}

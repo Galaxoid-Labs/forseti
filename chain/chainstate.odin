@@ -1233,11 +1233,17 @@ accept_block_header :: proc(cs: ^Chain_State, header: ^wire.Block_Header) -> (^B
 
 // Accept a batch of block headers in a single atomic WriteBatch.
 // Returns the number accepted and the best new header height.
-accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Header) -> (accepted: int, best_height: int) {
+// `invalid` reports that the batch contained a header NO honest node would
+// send: one whose proof of work, difficulty bits, median-time-past, timewarp
+// or version breaks consensus. It is deliberately not set for things an honest
+// peer can do — an unknown parent, a duplicate, a timestamp too far in OUR
+// future (our clock may be the wrong one), or a child of a block we marked
+// failed — so the caller can treat it as proof of misbehaviour.
+accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Header) -> (accepted: int, best_height: int, invalid: bool) {
 	best_height = cs.block_index.best_header != nil ? cs.block_index.best_header.height : -1
 
 	if len(headers) == 0 {
-		return 0, best_height
+		return 0, best_height, false
 	}
 
 	batch := storage.ldb_batch_create()
@@ -1256,6 +1262,7 @@ accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Heade
 		cerr := consensus.check_block_header(&hdr, cs.params)
 		if cerr != .None {
 			log.warnf("Header PoW reject at batch idx %d: %v", i, cerr)
+			invalid = true
 			continue
 		}
 
@@ -1277,10 +1284,15 @@ accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Heade
 			expected_bits := get_next_work_required(cs, batch_parent, hdr.timestamp)
 			if hdr.bits != expected_bits {
 				log.warnf("Bad difficulty at height %d: expected %08x, got %08x", parent_height + 1, expected_bits, hdr.bits)
+				invalid = true
 				continue
 			}
 			if herr := contextual_check_header(cs, &hdr, batch_parent); herr != .None {
 				log.warnf("Header at height %d rejected: %v", parent_height + 1, herr)
+				#partial switch herr {
+				case .Time_Too_Old, .Time_Warp, .Bad_Version:
+					invalid = true
+				}
 				continue
 			}
 		}
@@ -1304,11 +1316,11 @@ accept_block_headers_batch :: proc(cs: ^Chain_State, headers: []wire.Block_Heade
 		cerr := storage.ldb_batch_write(cs.store.index_db, cs.store.sync_opts, batch)
 		if cerr != .None {
 			log.errorf("Failed to commit header batch: %v", cerr)
-			return 0, best_height
+			return 0, best_height, invalid
 		}
 	}
 
-	return accepted, best_height
+	return accepted, best_height, invalid
 }
 
 // Accept a full block: accept header, store block data, connect to chain.

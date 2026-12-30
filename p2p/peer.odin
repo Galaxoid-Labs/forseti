@@ -74,6 +74,11 @@ peer_start_connect :: proc(cm: ^Conn_Manager, address: string, port: int, peer_i
 	if !cm.network_active || conn_manager_is_banned(cm, address) {
 		return
 	}
+	// An address that recently sent us provably invalid data is not dialed
+	// again for a day — unless the operator asked for it by name.
+	if conn_type != .Manual && conn_manager_is_discouraged(cm, address) {
+		return
+	}
 	// Never open a second connection to an address we're already dialing or
 	// connected to (the addr manager selects randomly and can return the
 	// same address to different dial paths in one tick). Manual connections

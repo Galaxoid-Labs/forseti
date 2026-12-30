@@ -81,6 +81,7 @@ Conn_Manager :: struct {
 	control_queue: [dynamic]Control_Request,
 	ban_mutex:     sync.Mutex,
 	banned:        map[string]i64, // address → banned-until unix ts
+	discouraged:   map[string]i64, // address → avoid-until unix ts (misbehaving peers; in-memory, bounded)
 	added_mutex:   sync.Mutex,
 	added_nodes:   [dynamic]string, // addnode add list (heap clones)
 	network_active: bool, // setnetworkactive; connects/reconnects gated
@@ -199,6 +200,7 @@ conn_manager_init :: proc(cm: ^Conn_Manager, cs: ^chain.Chain_State, params: ^co
 	cm.peers = make(map[Peer_Id]^Peer, 256)
 	cm.control_queue = make([dynamic]Control_Request, 0, 4)
 	cm.banned = make(map[string]i64)
+	cm.discouraged = make(map[string]i64)
 	cm.added_nodes = make([dynamic]string, 0, 4)
 	cm.network_active = true
 	cm.zombie_peers = make([dynamic]^Peer, 0, 8)
@@ -661,7 +663,7 @@ _on_accept :: proc(op: ^nbio.Operation, cm: ^Conn_Manager) {
 	}
 	peer.port = ep.port
 
-	if !cm.network_active || conn_manager_is_banned(cm, peer.address) {
+	if !cm.network_active || conn_manager_is_banned(cm, peer.address) || conn_manager_is_discouraged(cm, peer.address) {
 		tcp.close(peer.socket)
 		_peer_free(peer)
 		return
@@ -846,6 +848,66 @@ conn_manager_control :: proc(cm: ^Conn_Manager, req: Control_Request) {
 	sync.mutex_lock(&cm.control_mutex)
 	append(&cm.control_queue, req)
 	sync.mutex_unlock(&cm.control_mutex)
+}
+
+// --- Misbehaviour: disconnect + discourage (Bitcoin Core's model since 0.20:
+// no scores — a peer that sends something provably invalid is dropped and its
+// address avoided for a day). ---
+
+DISCOURAGE_SECS        :: 24 * 60 * 60
+MAX_DISCOURAGED_ADDRS  :: 10_000 // bounded: an attacker with many addresses must not grow it forever
+
+// Drop a peer that sent provably invalid data and avoid its address for
+// DISCOURAGE_SECS. Manual (--connect / addnode) peers are disconnected but
+// never discouraged: the operator chose them. In-memory only — a restart
+// clears it, so a mistake here can never isolate a node for long.
+conn_manager_misbehaving :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, reason: string) {
+	peer, found := cm.peers[peer_id]
+	if !found {
+		return
+	}
+	log.warnf("Peer %d (%s) misbehaving: %s — disconnecting", peer_id, peer.address, reason)
+	if peer.conn_type != .Manual {
+		conn_manager_discourage(cm, peer.address)
+	}
+	sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
+	conn_manager_remove_peer(cm, peer_id)
+}
+
+conn_manager_discourage :: proc(cm: ^Conn_Manager, address: string) {
+	if len(address) == 0 || address == "unknown" {
+		return
+	}
+	now := time.to_unix_seconds(time.now())
+	sync.mutex_lock(&cm.ban_mutex)
+	defer sync.mutex_unlock(&cm.ban_mutex)
+	if address in cm.discouraged {
+		cm.discouraged[address] = now + DISCOURAGE_SECS
+		return
+	}
+	if len(cm.discouraged) >= MAX_DISCOURAGED_ADDRS {
+		// Drop expired entries; if every entry is live, drop the one that expires first.
+		oldest_key: string
+		oldest_until := max(i64)
+		expired := make([dynamic]string, 0, 16, context.temp_allocator)
+		for k, until in cm.discouraged {
+			if until <= now { append(&expired, k) }
+			if until < oldest_until { oldest_until = until; oldest_key = k }
+		}
+		if len(expired) == 0 { append(&expired, oldest_key) }
+		for k in expired {
+			delete_key(&cm.discouraged, k)
+			delete(k)
+		}
+	}
+	cm.discouraged[strings.clone(address)] = now + DISCOURAGE_SECS
+}
+
+conn_manager_is_discouraged :: proc(cm: ^Conn_Manager, address: string) -> bool {
+	sync.mutex_lock(&cm.ban_mutex)
+	defer sync.mutex_unlock(&cm.ban_mutex)
+	until, found := cm.discouraged[address]
+	return found && time.to_unix_seconds(time.now()) < until
 }
 
 conn_manager_is_banned :: proc(cm: ^Conn_Manager, address: string) -> bool {
@@ -1281,7 +1343,9 @@ _conn_manager_handle_headers :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payloa
 	}
 
 	log.debugf("Received %d headers from peer %d", len(hdrs_msg.headers), peer_id)
-	sync_handle_headers(&cm.sync_mgr, peer_id, hdrs_msg.headers, &cm.peers)
+	if !sync_handle_headers(&cm.sync_mgr, peer_id, hdrs_msg.headers, &cm.peers) {
+		conn_manager_misbehaving(cm, peer_id, "sent a consensus-invalid header")
+	}
 }
 
 _conn_manager_handle_block :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload: []byte) {
@@ -1295,8 +1359,7 @@ _conn_manager_handle_block :: proc(cm: ^Conn_Manager, peer_id: Peer_Id, payload:
 	if !sync_handle_block(&cm.sync_mgr, peer_id, &block, &cm.peers) {
 		// The transactions do not belong to the header: mutated or stripped.
 		// Nothing was staged; the block is requeued for another peer.
-		sync_handle_disconnect(&cm.sync_mgr, peer_id, &cm.peers)
-		conn_manager_remove_peer(cm, peer_id)
+		conn_manager_misbehaving(cm, peer_id, "sent a block whose transactions do not match its header")
 	}
 }
 

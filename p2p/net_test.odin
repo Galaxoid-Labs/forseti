@@ -1364,3 +1364,33 @@ test_compact_clone_is_independent :: proc(t: ^testing.T) {
 	testing.expect_value(t, clone.witness[0][0][0], u8(0xBB))
 	testing.expect_value(t, clone.outputs[0].script_pubkey[0], u8(0xCC))
 }
+
+// Discouraged addresses: remembered, bounded, and never the placeholder.
+@(test)
+test_discourage_list_is_bounded :: proc(t: ^testing.T) {
+	cm: Conn_Manager
+	cm.discouraged = make(map[string]i64)
+	defer {
+		for k in cm.discouraged { delete(k) }
+		delete(cm.discouraged)
+	}
+	conn_manager_discourage(&cm, "unknown")
+	conn_manager_discourage(&cm, "")
+	testing.expect_value(t, len(cm.discouraged), 0)
+
+	conn_manager_discourage(&cm, "203.0.113.7")
+	conn_manager_discourage(&cm, "203.0.113.7") // refresh, not a second entry
+	testing.expect_value(t, len(cm.discouraged), 1)
+	testing.expect(t, conn_manager_is_discouraged(&cm, "203.0.113.7"), "remembered")
+	testing.expect(t, !conn_manager_is_discouraged(&cm, "203.0.113.8"), "others unaffected")
+
+	// An expired entry no longer counts.
+	cm.discouraged["203.0.113.7"] = 1
+	testing.expect(t, !conn_manager_is_discouraged(&cm, "203.0.113.7"), "expired")
+
+	for i in 0 ..< MAX_DISCOURAGED_ADDRS + 500 {
+		conn_manager_discourage(&cm, fmt.tprintf("10.%d.%d.%d", i >> 16 & 255, i >> 8 & 255, i & 255))
+	}
+	testing.expect(t, len(cm.discouraged) <= MAX_DISCOURAGED_ADDRS, "list must stay bounded")
+	testing.expect(t, conn_manager_is_discouraged(&cm, fmt.tprintf("10.%d.%d.%d", 0, (MAX_DISCOURAGED_ADDRS + 499) >> 8 & 255, (MAX_DISCOURAGED_ADDRS + 499) & 255)), "newest entry kept")
+}

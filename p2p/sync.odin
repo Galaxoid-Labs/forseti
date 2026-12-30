@@ -177,11 +177,17 @@ sync_start_header_sync :: proc(sm: ^Sync_Manager, peers: ^map[Peer_Id]^Peer) -> 
 }
 
 // Process a batch of headers from a peer.
-sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire.Block_Header, peers: ^map[Peer_Id]^Peer) {
-	accepted, best_h := chain.accept_block_headers_batch(sm.chain, headers)
+// Returns false if the batch held a consensus-invalid header (see
+// chain.accept_block_headers_batch) — the sender is misbehaving.
+sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire.Block_Header, peers: ^map[Peer_Id]^Peer) -> (ok: bool) {
+	accepted, best_h, invalid := chain.accept_block_headers_batch(sm.chain, headers)
 	if best_h > sm.best_header_height {
-		sm.best_header_height = best_h
+		sm.best_header_height = best_h // valid headers ahead of the bad one still count
 	}
+	if invalid {
+		return false
+	}
+	ok = true
 
 	sm.headers_received += accepted
 
@@ -270,6 +276,7 @@ sync_handle_headers :: proc(sm: ^Sync_Manager, peer_id: Peer_Id, headers: []wire
 			}
 		}
 	}
+	return
 }
 
 // Does this block BODY actually belong to its header? The block hash commits
