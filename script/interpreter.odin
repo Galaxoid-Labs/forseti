@@ -38,6 +38,8 @@ Script_Error :: enum {
 	// Script policy
 	Sig_Push_Only,
 	Clean_Stack,
+	Op_Codeseparator,
+	Sig_Find_And_Delete,
 	// Witness errors
 	Witness_Program_Empty,
 	Witness_Program_Mismatch,
@@ -225,7 +227,9 @@ verify_script :: proc(
 
 	// Phase 4: SegWit evaluation (before P2SH so P2SH-wrapped witness works)
 	wit_version, wit_program, is_wit := is_witness_program(script_pubkey)
+	had_witness := false
 	if .Witness in flags && is_wit {
+		had_witness = true
 		// Direct witness program
 		if len(script_sig) != 0 { return .Witness_Malleated }
 		err = verify_witness_program(verifier, witness, wit_version, wit_program)
@@ -256,6 +260,7 @@ verify_script :: proc(
 		if .Witness in flags {
 			wit_ver, wit_prog, is_p2sh_wit := is_witness_program(serialized_script)
 			if is_p2sh_wit {
+				had_witness = true
 				// scriptSig must be exactly a single push of the witness program
 				if !_is_single_push(script_sig, serialized_script) {
 					return .Witness_Malleated_P2SH
@@ -272,11 +277,11 @@ verify_script :: proc(
 		stack = stack_copy
 	}
 
-	// Witness: fail if witness data present but no witness program was matched
-	if .Witness in flags && !is_wit && !has_p2sh {
-		if witness != nil && len(witness) > 0 {
-			return .Witness_Unexpected
-		}
+	// Witness data with no witness program executed (Core: !hadWitness). This
+	// includes a P2SH spend whose redeem script is not a witness program — it
+	// used to be let through.
+	if .Witness in flags && !had_witness && len(witness) > 0 {
+		return .Witness_Unexpected
 	}
 
 	// Clean stack check
@@ -463,6 +468,11 @@ execute_script :: proc(
 			n := int(op)
 			if pos + n > len(script) { return .Script_Too_Large }
 			if executing {
+				// Core's CheckMinimalPush: a single byte 1..16 or 0x81 has its
+				// own opcode. (Only pushes that execute are checked.)
+				if require_minimal && n == 1 && ((script[pos] >= 1 && script[pos] <= 16) || script[pos] == 0x81) {
+					return .Minimal_Data
+				}
 				stack_push(stack, script[pos:pos + n])
 			}
 			pos += n
@@ -479,7 +489,7 @@ execute_script :: proc(
 			n := int(script[pos])
 			pos += 1
 			if pos + n > len(script) { return .Script_Too_Large }
-			if require_minimal && n <= 0x4b {
+			if executing && require_minimal && n <= 0x4b {
 				return .Minimal_Data
 			}
 			if executing { stack_push(stack, script[pos:pos + n]) }
@@ -494,7 +504,7 @@ execute_script :: proc(
 			// not the branch executes (SCRIPT_ERR_PUSH_SIZE), in every script
 			// version. Only PUSHDATA2/4 can encode one.
 			if n > MAX_SCRIPT_ELEMENT_SIZE { return .Push_Size }
-			if require_minimal && n <= 0xff {
+			if executing && require_minimal && n <= 0xff {
 				return .Minimal_Data
 			}
 			if executing { stack_push(stack, script[pos:pos + n]) }
@@ -506,7 +516,7 @@ execute_script :: proc(
 			pos += 4
 			if n < 0 || pos + n > len(script) { return .Script_Too_Large }
 			if n > MAX_SCRIPT_ELEMENT_SIZE { return .Push_Size }
-			if require_minimal && n <= 0xffff {
+			if executing && require_minimal && n <= 0xffff {
 				return .Minimal_Data
 			}
 			if executing { stack_push(stack, script[pos:pos + n]) }
@@ -529,6 +539,12 @@ execute_script :: proc(
 		// Disabled opcodes always fail (even in non-executing branches)
 		if is_disabled_opcode(op) {
 			return .Disabled_Opcode
+		}
+
+		// Core: with CONST_SCRIPTCODE, OP_CODESEPARATOR in a pre-segwit script
+		// fails even in an unexecuted branch.
+		if Opcode(op) == .OP_CODESEPARATOR && exec_mode == .Legacy && !is_witness && .Const_Script_Code in flags {
+			return .Op_Codeseparator
 		}
 
 		// Count non-push opcodes (tapscript uses sigops budget instead)
@@ -833,31 +849,22 @@ execute_script :: proc(
 				// Tapscript Schnorr CHECKSIG (BIP342)
 				success = _tapscript_checksig(verifier, pubkey_data, sig_data, tapleaf_hash, codesep_pos, sigops_budget) or_return
 			} else {
-				// Legacy/SegWit v0 ECDSA CHECKSIG
+				// Legacy/SegWit v0 ECDSA CHECKSIG (Core's EvalChecksigPreTapscript)
+				if e := _check_signature_encoding(sig_data, flags); e != nil { return e }
+				if e := _check_pubkey_encoding(pubkey_data, flags, is_witness); e != nil { return e }
+
 				if len(sig_data) > 0 {
 					hash_type := u32(sig_data[len(sig_data) - 1])
 					sig_bytes := sig_data[:len(sig_data) - 1]
 
-					if .DER_Sig in flags {
-						if !is_valid_signature_encoding(sig_data) {
-							return .Sig_DER
-						}
-					}
-					if .Low_S in flags {
-						if !_check_low_s(sig_bytes) {
-							return .Sig_High_S
-						}
-					}
-					if .Strict_Enc in flags {
-						if !check_pubkey_encoding(pubkey_data, flags) {
-							return .Pub_Key_Type
-						}
-					}
-
 					sub_script := script[code_sep_pos:]
 					// FindAndDelete: remove signature from subscript for legacy sighash
 					if !is_witness {
+						before := len(sub_script)
 						sub_script = _find_and_delete(sub_script, sig_data)
+						if len(sub_script) != before && .Const_Script_Code in flags {
+							return .Sig_Find_And_Delete
+						}
 					}
 					sighash: Hash256
 					if is_witness {
@@ -867,12 +874,6 @@ execute_script :: proc(
 					}
 
 					success = crypto.verify_ecdsa(pubkey_data, sig_bytes, sighash)
-				} else {
-					if .Strict_Enc in flags {
-						if !check_pubkey_encoding(pubkey_data, flags) {
-							return .Pub_Key_Type
-						}
-					}
 				}
 
 				if !success && .Null_Fail in flags && len(sig_data) > 0 {
@@ -951,61 +952,47 @@ execute_script :: proc(
 			// Bitcoin Core does this before the verification loop.
 			if !is_witness {
 				for si in 0 ..< int(n_sigs) {
+					before := len(sub_script)
 					sub_script = _find_and_delete(sub_script, sigs[si])
+					if len(sub_script) != before && .Const_Script_Code in flags {
+						return .Sig_Find_And_Delete
+					}
 				}
 			}
 
+			// Core's loop, kept in its order: the encoding of a signature and
+			// of a key is checked only when that pair is actually reached, and
+			// the loop stops as soon as more signatures than keys remain. A
+			// malformed signature or key that Core never reaches must not fail
+			// the script (the opcode then just pushes false).
 			success := true
-			key_idx := 0
-			for sig_idx in 0 ..< int(n_sigs) {
-				sig := sigs[sig_idx]
-				if len(sig) == 0 {
-					success = false
-					break
-				}
+			isig, ikey := 0, 0
+			sigs_left, keys_left := int(n_sigs), int(n_keys)
+			for success && sigs_left > 0 {
+				sig := sigs[isig]
+				pubkey := pubkeys[ikey]
 
-				hash_type := u32(sig[len(sig) - 1])
-				sig_bytes := sig[:len(sig) - 1]
+				if e := _check_signature_encoding(sig, flags); e != nil { return e }
+				if e := _check_pubkey_encoding(pubkey, flags, is_witness); e != nil { return e }
 
-				if .DER_Sig in flags {
-					if !is_valid_signature_encoding(sig) {
-						return .Sig_DER
-					}
-				}
-				if .Low_S in flags {
-					if !_check_low_s(sig_bytes) {
-						return .Sig_High_S
-					}
-				}
-
-				found := false
-				for key_idx < int(n_keys) {
-					pubkey := pubkeys[key_idx]
-					key_idx += 1
-
-					if .Strict_Enc in flags {
-						if !check_pubkey_encoding(pubkey, flags) {
-							return .Pub_Key_Type
-						}
-					}
-
+				ok := false
+				if len(sig) > 0 {
+					hash_type := u32(sig[len(sig) - 1])
 					sighash: Hash256
 					if is_witness {
 						sighash = compute_sighash_witness_v0(verifier.tx, verifier.input_idx, sub_script, verifier.amount, hash_type, verifier.sighash_cache)
 					} else {
 						sighash = compute_sighash_legacy(verifier.tx, verifier.input_idx, sub_script, hash_type)
 					}
-
-					if crypto.verify_ecdsa(pubkey, sig_bytes, sighash) {
-						found = true
-						break
-					}
+					ok = crypto.verify_ecdsa(pubkey, sig[:len(sig) - 1], sighash)
 				}
-
-				if !found {
-					success = false
-					break
+				if ok {
+					isig += 1
+					sigs_left -= 1
 				}
+				ikey += 1
+				keys_left -= 1
+				if sigs_left > keys_left { success = false }
 			}
 
 			if !success && .Null_Fail in flags {
@@ -1435,6 +1422,35 @@ check_pubkey_encoding :: proc(pubkey: []byte, flags: Verify_Flags) -> bool {
 	}
 
 	return false
+}
+
+// Core's CheckSignatureEncoding. An empty signature is always acceptable here
+// (it simply fails to verify).
+_check_signature_encoding :: proc(sig: []byte, flags: Verify_Flags) -> Script_Error {
+	if len(sig) == 0 { return nil }
+	if .DER_Sig in flags || .Low_S in flags || .Strict_Enc in flags {
+		if !is_valid_signature_encoding(sig) { return .Sig_DER }
+	}
+	if .Low_S in flags {
+		if !_check_low_s(sig[:len(sig) - 1]) { return .Sig_High_S }
+	}
+	if .Strict_Enc in flags {
+		// IsDefinedHashtypeSignature
+		ht := sig[len(sig) - 1] &~ 0x80
+		if ht < 1 || ht > 3 { return .Sig_Hash_Type }
+	}
+	return nil
+}
+
+// Core's CheckPubKeyEncoding.
+_check_pubkey_encoding :: proc(pubkey: []byte, flags: Verify_Flags, is_witness: bool) -> Script_Error {
+	if .Strict_Enc in flags && !check_pubkey_encoding(pubkey, flags) {
+		return .Pub_Key_Type
+	}
+	if .Witness_Pub_Key_Compressed in flags && is_witness && !_is_compressed_pubkey(pubkey) {
+		return .Witness_Pub_Key_Compressed
+	}
+	return nil
 }
 
 _is_compressed_pubkey :: proc(pubkey: []byte) -> bool {

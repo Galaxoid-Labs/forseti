@@ -890,3 +890,55 @@ test_muhash_finalize_speed :: proc(t: ^testing.T) {
 	log.infof("muhash: insert + remove + finalize = %v", per)
 	testing.expect(t, per < 5 * time.Millisecond, "finalize should not need an exponentiation")
 }
+
+// Pre-BIP66 blocks carry signatures only Core's lax parser accepts. Re-encode
+// a good signature the ways that parser tolerates and check it still verifies.
+@(test)
+test_verify_ecdsa_lax_der_forms :: proc(t: ^testing.T) {
+	init_secp256k1()
+	defer destroy_secp256k1()
+
+	seckey := [32]u8{0 ..< 32 = 0x11}
+	msg: Hash256
+	for i in 0 ..< 32 { msg[i] = u8(i * 7 + 1) }
+	der, n, ok := sign_ecdsa(seckey[:], msg)
+	testing.expect(t, ok, "sign")
+	pub, pok := pubkey_from_seckey(seckey[:])
+	testing.expect(t, pok, "pubkey")
+	sig := der[:n]
+	testing.expect(t, verify_ecdsa(pub[:], sig, msg), "strict form verifies")
+
+	// 30 LL 02 rl R 02 sl S
+	rl := int(sig[3])
+	r := sig[4:4 + rl]
+	sl := int(sig[5 + rl])
+	s := sig[6 + rl:6 + rl + sl]
+
+	build :: proc(seq_len: []u8, r_len: []u8, r: []u8, s_len: []u8, s: []u8, tail: []u8) -> []u8 {
+		out := make([dynamic]u8, context.temp_allocator)
+		append(&out, 0x30); append(&out, ..seq_len)
+		append(&out, 0x02); append(&out, ..r_len); append(&out, ..r)
+		append(&out, 0x02); append(&out, ..s_len); append(&out, ..s)
+		append(&out, ..tail)
+		return out[:]
+	}
+	total := u8(4 + rl + sl)
+
+	// long-form integer lengths (0x81 n, and 0x82 00 n with a padded length)
+	testing.expect(t, verify_ecdsa(pub[:], build({total + 2}, {0x81, u8(rl)}, r, {0x81, u8(sl)}, s, nil), msg), "long-form integer lengths")
+	testing.expect(t, verify_ecdsa(pub[:], build({total}, {0x82, 0x00, u8(rl)}, r, {u8(sl)}, s, nil), msg), "padded long-form R length")
+	// long-form sequence length, wrong sequence length, trailing garbage
+	testing.expect(t, verify_ecdsa(pub[:], build({0x81, total}, {u8(rl)}, r, {u8(sl)}, s, nil), msg), "long-form sequence length")
+	testing.expect(t, verify_ecdsa(pub[:], build({0x05}, {u8(rl)}, r, {u8(sl)}, s, {0xde, 0xad}), msg), "wrong sequence length + garbage")
+	// extra leading zeroes on R
+	rz := make([]u8, rl + 3, context.temp_allocator)
+	copy(rz[3:], r)
+	testing.expect(t, verify_ecdsa(pub[:], build({total + 3}, {u8(rl + 3)}, rz, {u8(sl)}, s, nil), msg), "zero-padded R")
+
+	// still refused: 4+ length bytes, truncated S, wrong tag
+	testing.expect(t, !verify_ecdsa(pub[:], build({total}, {0x84, 0x01, 0, 0, u8(rl)}, r, {u8(sl)}, s, nil), msg), "4-byte length refused")
+	testing.expect(t, !verify_ecdsa(pub[:], build({total}, {u8(rl)}, r, {u8(sl + 1)}, s, nil), msg), "truncated S refused")
+	bad := build({total}, {u8(rl)}, r, {u8(sl)}, s, nil)
+	bad[0] = 0x31
+	testing.expect(t, !verify_ecdsa(pub[:], bad, msg), "wrong tag refused")
+}

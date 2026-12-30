@@ -282,58 +282,61 @@ verify_seckey :: proc(seckey: []u8) -> bool {
 	return secp256k1_ec_seckey_verify(ctx, raw_data(seckey)) == 1
 }
 
-// Lax DER signature parser — extracts R and S into 32-byte-each compact form.
-// Handles non-minimal encodings (extra leading zeros, etc.) that strict DER rejects.
-// Based on Bitcoin Core's ecdsa_signature_parse_der_lax (contrib/lax_der_parsing.c).
+// Lax DER signature parser — a line port of Bitcoin Core's
+// ecdsa_signature_parse_der_lax (src/pubkey.cpp). Pre-BIP66 blocks contain
+// signatures only this parser accepts: long-form lengths (also for the two
+// integers), padding, garbage after S. `ok` is false only where Core returns 0;
+// an R or S wider than 32 bytes yields the all-zero signature (which never
+// verifies), exactly like Core's overflow path.
 _parse_sig_der_lax :: proc(input: []u8) -> (compact: [64]u8, ok: bool) {
-	if len(input) < 6 { return {}, false } // Minimum: 30 LL 02 01 RR 02 01 SS
-
+	n := len(input)
 	pos := 0
 
-	// Sequence tag
-	if input[pos] != 0x30 { return {}, false }
+	// Sequence tag byte
+	if pos == n || input[pos] != 0x30 { return {}, false }
 	pos += 1
 
-	// Sequence length — skip (lax: don't validate against actual remaining bytes)
-	if input[pos] & 0x80 != 0 {
-		// Long form length encoding
-		n_bytes := int(input[pos] & 0x7F)
-		pos += 1 + n_bytes
-	} else {
-		pos += 1
+	// Sequence length bytes (value ignored)
+	if pos == n { return {}, false }
+	lenbyte := int(input[pos]); pos += 1
+	if lenbyte & 0x80 != 0 {
+		lenbyte -= 0x80
+		if lenbyte > n - pos { return {}, false }
+		pos += lenbyte
 	}
 
-	// R INTEGER
-	if pos >= len(input) || input[pos] != 0x02 { return {}, false }
-	pos += 1
-	if pos >= len(input) { return {}, false }
-	r_len := int(input[pos])
-	pos += 1
-	if r_len == 0 || pos + r_len > len(input) { return {}, false }
-	r_data := input[pos:pos + r_len]
-	pos += r_len
+	read_int :: proc(input: []u8, pos: ^int) -> (start, length: int, ok: bool) {
+		n := len(input)
+		if pos^ == n || input[pos^] != 0x02 { return 0, 0, false }
+		pos^ += 1
+		if pos^ == n { return 0, 0, false }
+		lenbyte := int(input[pos^]); pos^ += 1
+		ilen: int
+		if lenbyte & 0x80 != 0 {
+			lenbyte -= 0x80
+			if lenbyte > n - pos^ { return 0, 0, false }
+			for lenbyte > 0 && input[pos^] == 0 { pos^ += 1; lenbyte -= 1 }
+			if lenbyte >= 4 { return 0, 0, false }
+			for lenbyte > 0 { ilen = (ilen << 8) + int(input[pos^]); pos^ += 1; lenbyte -= 1 }
+		} else {
+			ilen = lenbyte
+		}
+		if ilen > n - pos^ { return 0, 0, false }
+		start = pos^
+		pos^ += ilen
+		return start, ilen, true
+	}
 
-	// S INTEGER
-	if pos >= len(input) || input[pos] != 0x02 { return {}, false }
-	pos += 1
-	if pos >= len(input) { return {}, false }
-	s_len := int(input[pos])
-	pos += 1
-	if s_len == 0 || pos + s_len > len(input) { return {}, false }
-	s_data := input[pos:pos + s_len]
+	rpos, rlen := read_int(input, &pos) or_return
+	spos, slen := read_int(input, &pos) or_return
 
-	// Strip leading zeros from R, right-align into first 32 bytes
-	for len(r_data) > 1 && r_data[0] == 0 { r_data = r_data[1:] }
-	if len(r_data) > 32 { return {}, false }
-	r_offset := 32 - len(r_data)
-	for i in 0 ..< len(r_data) { compact[r_offset + i] = r_data[i] }
+	// Ignore leading zeroes
+	for rlen > 0 && input[rpos] == 0 { rlen -= 1; rpos += 1 }
+	for slen > 0 && input[spos] == 0 { slen -= 1; spos += 1 }
 
-	// Strip leading zeros from S, right-align into second 32 bytes
-	for len(s_data) > 1 && s_data[0] == 0 { s_data = s_data[1:] }
-	if len(s_data) > 32 { return {}, false }
-	s_offset := 32 - len(s_data)
-	for i in 0 ..< len(s_data) { compact[32 + s_offset + i] = s_data[i] }
-
+	if rlen > 32 || slen > 32 { return {}, true } // overflow: zero signature
+	copy(compact[32 - rlen:32], input[rpos:rpos + rlen])
+	copy(compact[64 - slen:64], input[spos:spos + slen])
 	return compact, true
 }
 
