@@ -1,6 +1,7 @@
 package chain
 
 import "core:log"
+import "core:mem/virtual"
 import "../consensus"
 import "../storage"
 import "../wire"
@@ -224,21 +225,47 @@ invalidate_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_
 	on_active := target.height < len(cs.active_chain) && cs.active_chain[target.height] == target.hash
 	disconnected := 0
 	if on_active {
+		// A deep rollback (dumptxoutset rolls back tens of thousands of
+		// blocks) must not grow without bound: each block's scratch memory
+		// lives in an arena that is emptied per block — the caller's temp
+		// allocator is not ours to reset — and the coins cache, which gains
+		// an entry for every coin restored or removed, is flushed whenever
+		// it passes its budget. (Before this, rolling signet back 105,000
+		// blocks held 93 million cache entries and 12 GB.) A flush in the
+		// middle is safe: disconnect_block persists each block's index
+		// change, so the tip marker and the index agree at every step.
+		scratch: virtual.Arena
+		if aerr := virtual.arena_init_growing(&scratch); aerr != nil {
+			return .Storage_Error
+		}
+		defer virtual.arena_destroy(&scratch)
 		for len(cs.active_chain) - 1 >= target.height {
 			entry, found := cs.block_index.entries[cs.active_chain[len(cs.active_chain) - 1]]
 			if !found {
 				return .Invalid_Prev_Block
 			}
-			block, rerr := _read_block_from_disk(cs, entry)
-			if rerr != .None {
-				log.errorf("invalidateblock: cannot read block %d to disconnect it: %v", entry.height, rerr)
-				return rerr
+			{
+				context.temp_allocator = virtual.arena_allocator(&scratch)
+				block, rerr := _read_block_from_disk(cs, entry)
+				if rerr != .None {
+					log.errorf("invalidateblock: cannot read block %d to disconnect it: %v", entry.height, rerr)
+					return rerr
+				}
+				if derr := disconnect_block(cs, &block, entry); derr != .None {
+					log.errorf("invalidateblock: disconnect failed at height %d: %v", entry.height, derr)
+					return derr
+				}
+				if coins_cache_should_flush(&cs.coins) {
+					if !flush_chainstate(cs) {
+						return .Storage_Error
+					}
+				}
 			}
-			if derr := disconnect_block(cs, &block, entry); derr != .None {
-				log.errorf("invalidateblock: disconnect failed at height %d: %v", entry.height, derr)
-				return derr
-			}
+			virtual.arena_free_all(&scratch)
 			disconnected += 1
+			if disconnected % 5000 == 0 {
+				log.infof("invalidateblock: %d block(s) disconnected, now at height %d", disconnected, len(cs.active_chain) - 1)
+			}
 		}
 	}
 
@@ -266,6 +293,12 @@ invalidate_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_
 		n, cerr := connect_pending_blocks(cs)
 		if n == 0 || cerr != .None {
 			break
+		}
+		// Reconnecting a long branch: keep the coins cache within budget.
+		if coins_cache_should_flush(&cs.coins) {
+			if !flush_chainstate(cs) {
+				break
+			}
 		}
 	}
 	if on_active {
@@ -310,6 +343,12 @@ reconsider_block :: proc(cs: ^Chain_State, target: ^Block_Index_Entry) -> Chain_
 		n, cerr := connect_pending_blocks(cs)
 		if n == 0 || cerr != .None {
 			break
+		}
+		// Reconnecting a long branch: keep the coins cache within budget.
+		if coins_cache_should_flush(&cs.coins) {
+			if !flush_chainstate(cs) {
+				break
+			}
 		}
 	}
 	return .None
