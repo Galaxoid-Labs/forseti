@@ -1,8 +1,11 @@
 # Building
 
-Prebuilt binaries for macOS arm64 and Linux x64/arm64 are attached to
-[GitHub Releases](../../../releases) — built by `.github/workflows/release.yml`
-(`-o:speed`, full test suite as a gate, SHA256SUMS included). Tagging `v*`
+Prebuilt binaries for macOS arm64, Linux x64/arm64 and Windows x64 are
+attached to [GitHub Releases](../../../releases) — built by
+`.github/workflows/release.yml` (`-o:speed`; the full test suite and an
+end-to-end regtest smoke test, `contrib/smoke-test.sh`, as gates; SHA256SUMS
+included). There is no macOS x64 build: Odin publishes no prebuilt toolchain
+for it. Tagging `v*`
 publishes a release; the workflow can also be dispatched manually as a dry run.
 
 ## Dependencies
@@ -47,22 +50,71 @@ make gui     # Build the standalone dashboard client (forseti-gui)
 
 The binary is output as `forseti` in the project root.
 
+## Windows
+
+> **Status:** the Windows port type-checks and every package compiles for
+> Windows, but it has not yet been built and run on a Windows machine — see
+> [todo.md](todo.md).
+
+Windows x64 builds with PowerShell scripts instead of the Makefile.
+
+**Needs:**
+- [Odin](https://odin-lang.org/) on `PATH`
+- Visual Studio 2022 or later with the "Desktop development with C++"
+  workload (compiler, `cmake`, `ninja`)
+- `clang-cl` — LLVM on `PATH`, or the "C++ Clang tools for Windows"
+  component of Visual Studio. The SHA-256 backends use GCC-style inline
+  assembly, which the Microsoft compiler does not accept
+- `git`
+
+```powershell
+git clone --recursive https://github.com/Galaxoid-Labs/forseti.git
+cd forseti
+
+.\build.ps1          # C/C++ libraries + forseti.exe
+.\build.ps1 gui      # forseti-gui.exe
+.\build.ps1 all      # both
+.\build.ps1 test     # every test package
+```
+
+If PowerShell refuses to run the script, start it as
+`powershell -ExecutionPolicy Bypass -File build.ps1`.
+
+`deps\build.ps1` finds Visual Studio by itself (no developer prompt needed),
+builds every library against the static C runtime into `deps\lib\`, and
+clones Zstd and RocksDB on first run. RocksDB takes several minutes; it is
+skipped once `deps\lib\rocksdb.lib` exists.
+
+**What is different on Windows:**
+- The default data directory is `%LOCALAPPDATA%\Forseti`.
+- No `--tui` and no `--wizard` (both need ncurses) — use `--gui`, or
+  `forseti-gui` from another machine, and write `forseti.conf` by hand from
+  `contrib/forseti.conf.sample`.
+- No `--daemon` (no `fork`). Run it under a service manager, or
+  `start /b forseti.exe ... > debug.log 2>&1`.
+- The `.cookie` file has no mode bits; it inherits the data directory's
+  access list.
+
+The platform-specific code is in `platform_posix.odin` /
+`platform_windows.odin` (daemon, data-directory lock, cookie file, random
+bytes), `rpc/poll_*.odin`, `crypto/rand_*.odin` and `tui/tui_windows.odin`.
+
 
 ## Testing
 
 ```bash
-make test         # all 378 tests across 13 packages
+make test         # all 485 tests across 13 packages
 ```
 
 | Package | Tests | | Package | Tests |
 |---|---|---|---|---|
-| crypto | 41 | | mempool | 36 |
-| wire | 45 | | rpc | 59 |
-| script | 54 | | zmq | 1 |
-| consensus | 23 | | drivechain | 11 |
-| storage | 19 | | descriptor | 5 |
-| chain | 35 | | | |
-| p2p | 36 | | | |
+| crypto | 47 | | mempool | 48 |
+| wire | 48 | | rpc | 83 |
+| script | 60 | | zmq | 3 |
+| consensus | 36 | | drivechain | 12 |
+| storage | 25 | | psbt | 9 |
+| chain | 61 | | descriptor | 5 |
+| p2p | 48 | | | |
 
 Script tests have a known flaky secp256k1 thread-safety issue under parallel
 test threads — use `odin test script -define:ODIN_TEST_THREADS=1` if they crash.
