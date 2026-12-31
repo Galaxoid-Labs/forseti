@@ -26,7 +26,9 @@ estimator_save :: proc(est: ^Fee_Estimator, data_dir: string) -> bool {
 		log.warnf("Failed to open %s for writing: %v", tmp_path, ferr)
 		return false
 	}
-	defer os.close(fd)
+	// Closed before the rename below: Windows refuses to rename an open file.
+	closed := false
+	defer if !closed { os.close(fd) }
 
 	n := len(est.buckets)
 	if !_write_u64le(fd, FEE_ESTIMATES_VERSION) { return false }
@@ -46,6 +48,8 @@ estimator_save :: proc(est: ^Fee_Estimator, data_dir: string) -> bool {
 		}
 	}
 
+	os.close(fd)
+	closed = true
 	if os.rename(tmp_path, final_path) != nil {
 		log.warnf("Failed to rename fee_estimates.dat.tmp")
 		return false
