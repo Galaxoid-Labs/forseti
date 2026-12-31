@@ -95,7 +95,8 @@ cd forseti && make
 
 `--gui` opens the dashboard window; use `--tui` for the terminal one, or
 neither to log to the console. Give each network its own `--datadir` — the
-default, `/tmp/forseti-data`, does not survive a reboot. Stop the node with
+default is `~/.forseti` (`%LOCALAPPDATA%\Forseti` on Windows), which is
+also where `--wizard` writes `forseti.conf`. Stop the node with
 Ctrl-C or the `stop` RPC and let it finish flushing:
 
 ```bash

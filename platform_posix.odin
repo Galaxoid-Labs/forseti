@@ -10,7 +10,8 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 
-DEFAULT_DATA_DIR :: "/tmp/forseti-data"
+// Used only when $HOME is unset.
+FALLBACK_DATA_DIR :: "/tmp/forseti-data"
 
 // --daemon needs fork(); the in-process --tui needs the log moved to a file.
 PLATFORM_HAS_DAEMON :: true
@@ -22,8 +23,14 @@ Datadir_Lock :: enum {
 	Held, // another instance has it
 }
 
+// ~/.forseti (Bitcoin Core uses ~/.bitcoin) — the directory --wizard proposes,
+// so a conf written there is picked up by a plain `forseti`.
 _default_data_dir :: proc() -> string {
-	return DEFAULT_DATA_DIR
+	home := os.get_env("HOME", context.allocator)
+	if home == "" {
+		return FALLBACK_DATA_DIR
+	}
+	return fmt.aprintf("%s/.forseti", home)
 }
 
 _home_dir :: proc() -> string {

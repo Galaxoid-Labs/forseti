@@ -4,7 +4,7 @@ The node exposes a JSON-RPC 1.0 interface over HTTP with authentication. By defa
 
 ```bash
 # Using curl with cookie auth (default)
-curl -s -u "$(cat /tmp/forseti-data/.cookie)" \
+curl -s -u "$(cat ~/.forseti/.cookie)" \
      --data '{"method":"getblockchaininfo","params":[],"id":1}' \
      http://127.0.0.1:18443/
 

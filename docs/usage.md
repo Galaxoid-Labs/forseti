@@ -155,12 +155,13 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 |------|-------------|---------|
 | `--network=<name>` | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`, `ecash` (the ECX hard fork of Bitcoin: P2P 8533, RPC 8532; needs its own datadir), or `ecash-signet` (the public eCash Signet — a custom Bitcoin signet, P2P 38333, RPC 38332; pair with `--drivechain`) — see `docs/plans/ecash-network.md` | `regtest` |
 | `--signetchallenge=<hex>` | Custom signet challenge script for the signet networks. No seeds: `--connect` the nodes. `51` (OP_TRUE) needs no block signatures and enables the `generate*` RPCs | network default |
+| `--conf=<path>` | Config file to read instead of `<datadir>/forseti.conf`. A relative path is looked up in the data directory, then the working directory; a file given here must exist. It may set `datadir` | `<datadir>/forseti.conf` |
 | `--wizard` | Interactive first-run setup: write a `forseti.conf`, then exit (see above) | — |
 | `--daemon` | Run in the background: fork, detach from the terminal, log to `<datadir>/debug.log`. Prints the PID and exits. Mutually exclusive with `--gui`/`--tui` | foreground |
 | `--gui` | GUI dashboard window (raylib; node stays headless without it) | headless |
 | `--tui` | Terminal dashboard (ncurses, SSH-friendly; `q` quits gracefully) | headless |
 | `--prune=<MB>` | Delete old block files, keep blk+rev usage under target (min 550, 0=off). Pruned nodes advertise `NODE_NETWORK_LIMITED` only | 0 (keep all) |
-| `--datadir=<path>` | Data directory for blocks, index, UTXO database | `/tmp/forseti-data` |
+| `--datadir=<path>` | Data directory for blocks, index, UTXO database | `~/.forseti` (`%LOCALAPPDATA%\Forseti` on Windows) |
 | `--rpcport=<port>` | JSON-RPC port | Network default |
 | `--rpcuser=<user>` | RPC auth username | Cookie auth |
 | `--rpcpassword=<pass>` | RPC auth password (must set both user and password) | Cookie auth |
@@ -216,7 +217,7 @@ ps aux | grep forseti | grep -v grep | awk '{print "CPU: "$3"% MEM: "$4"% RSS: "
 
 ### Config File
 
-The node reads an optional `forseti.conf` from the data directory (`<datadir>/forseti.conf`). The format mirrors Bitcoin Core's `bitcoin.conf` — INI-style with `#` comments and `[section]` network overrides.
+The node reads an optional `forseti.conf` from the data directory (`<datadir>/forseti.conf`). With no `--datadir` that is `~/.forseti/forseti.conf` (`%LOCALAPPDATA%\Forseti\forseti.conf` on Windows) — where `--wizard` writes it by default. `--conf=<path>` reads a file from anywhere else; such a file can carry a `datadir=` line. The format mirrors Bitcoin Core's `bitcoin.conf` — INI-style with `#` comments and `[section]` network overrides.
 
 **Precedence:** CLI flags > config file > defaults
 

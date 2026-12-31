@@ -7,6 +7,7 @@ import ini "core:encoding/ini"
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
@@ -81,7 +82,8 @@ Filter_Index_Flag :: distinct bool
 CLI_Config :: struct {
 	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, ecash (the ECX fork of Bitcoin; use a separate datadir), or ecash-signet (the public eCash Signet: a custom Bitcoin signet, pair with --drivechain) (default: regtest)."`,
 	signet_challenge: string `args:"name=signetchallenge" usage:"Signet challenge script (hex) for a custom signet; for --network=signet or ecash-signet. Custom signets have no seeds: use --connect."`,
-	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data; %LOCALAPPDATA%\\Forseti on Windows)."`,
+	data_dir: string `args:"name=datadir" usage:"Data directory (default: ~/.forseti; %LOCALAPPDATA%\\Forseti on Windows)."`,
+	conf:     string `args:"name=conf" usage:"Config file to read (default: <datadir>/forseti.conf). A relative path is looked up in the data directory, then in the working directory. The file may set datadir."`,
 
 	// RPC
 	rpc_port:     int    `args:"name=rpcport" usage:"RPC port (default: network-appropriate)."`,
@@ -814,7 +816,18 @@ main :: proc() {
 	cfg.data_dir = _expand_home(cfg.data_dir)
 
 	// Load config file (CLI flags take precedence).
-	_load_config_file(fmt.tprintf("%s/forseti.conf", cfg.data_dir), &cfg, cli_seen)
+	conf_path := fmt.tprintf("%s/forseti.conf", cfg.data_dir)
+	if cfg.conf != "" {
+		// Core's -conf: an explicit file must exist, and it may name the datadir.
+		conf_path = _resolve_conf_path(cfg.conf, cfg.data_dir)
+		if !os.is_file(conf_path) {
+			fmt.eprintfln("Error: config file not found: %s", conf_path)
+			_g_exit_code = 1
+			return
+		}
+	}
+	_load_config_file(conf_path, &cfg, cli_seen)
+	cfg.data_dir = _expand_home(cfg.data_dir) // the file may have set it
 	_resolve_relay_defaults(&cfg)
 
 	if cfg.gui && cfg.tui {
@@ -1758,6 +1771,21 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 	log.info("Shutting down...")
 }
 
+
+// --conf=<path>: absolute paths are used as given; a relative one is taken
+// from the data directory (as bitcoind does), or from the working directory
+// when it is not there.
+_resolve_conf_path :: proc(conf: string, data_dir: string) -> string {
+	path := _expand_home(conf)
+	if filepath.is_abs(path) {
+		return path
+	}
+	in_datadir := fmt.aprintf("%s/%s", data_dir, path)
+	if os.is_file(in_datadir) || !os.is_file(path) {
+		return in_datadir
+	}
+	return path
+}
 
 // A leading "~" or "~/" becomes $HOME (bitcoind does the same for -datadir).
 _expand_home :: proc(path: string) -> string {

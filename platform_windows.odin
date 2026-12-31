@@ -7,7 +7,6 @@ import "core:fmt"
 import "core:os"
 import win "core:sys/windows"
 
-DEFAULT_DATA_DIR :: "%LOCALAPPDATA%\\Forseti"
 
 // No fork(), and no way to move a running process's log off the console:
 // --daemon and the in-process --tui are refused. (--wizard and
