@@ -10,7 +10,18 @@ import "core:log"
 // scripthash index (see docs/plans/addrindex-rocksdb.md). The C API mirrors
 // LevelDB's leveldb_* almost 1:1; the differences are the block-based table
 // options (cache/filter live on a table-options object) and the extra tuning.
-foreign import rocksdb_lib "../deps/lib/librocksdb.a"
+when ODIN_OS == .Windows {
+	// RocksDB's own Windows port needs shlwapi + rpcrt4; zstd is its
+	// compression backend (built by deps/build.ps1).
+	foreign import rocksdb_lib {
+		"../deps/lib/rocksdb.lib",
+		"../deps/lib/zstd.lib",
+		"system:shlwapi.lib",
+		"system:rpcrt4.lib",
+	}
+} else {
+	foreign import rocksdb_lib "../deps/lib/librocksdb.a"
+}
 
 RDB              :: distinct rawptr // rocksdb_t*
 RDB_Options      :: distinct rawptr

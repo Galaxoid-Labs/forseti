@@ -1,0 +1,6 @@
+# Test vectors are compared byte for byte and shell scripts run under bash on
+# every platform: never convert their line endings (Git for Windows would
+# otherwise check them out as CRLF).
+**/testdata/** -text
+*.sh text eol=lf
+*.odin text eol=lf

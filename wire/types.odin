@@ -17,7 +17,7 @@ REGTEST_MAGIC  :: u32(0xDAB5BFFA)
 
 PROTOCOL_VERSION :: u32(70016)
 
-NODE_VERSION    :: "0.2.0"
+NODE_VERSION    :: "0.3.0"
 NODE_USER_AGENT :: "/Forseti:" + NODE_VERSION + "/"
 
 // On the eCash network the user agent leads with "eCash": eCash tooling — the

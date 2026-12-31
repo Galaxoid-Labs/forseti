@@ -21,7 +21,7 @@ import "core:mem"
 
 make_test_dir :: proc(name: string) -> string {
 	rng := rand.uint64()
-	path := fmt.tprintf("/tmp/forseti_chain_%s_%x", name, rng)
+	path := fmt.tprintf("%s/forseti_chain_%s_%x", _tmp_dir(), name, rng)
 	os.make_directory(path)
 	return path
 }
@@ -1047,6 +1047,10 @@ test_prune_block_files :: proc(t: ^testing.T) {
 	}
 	cs.block_db.files.current_file = 1
 	cs.undo_files.current_file = 1
+	// A real rollover closes the file it leaves; Windows cannot delete a file
+	// that is still open.
+	storage.flat_file_close(&cs.block_db.files)
+	storage.flat_file_close(&cs.undo_files)
 
 	// prune_height = min(399-288, flushed=399) = 111 > file 0 max (100) → prunable.
 	blk0 := fmt.tprintf("%s/blocks/blk00000.dat", dir)
@@ -3413,5 +3417,15 @@ test_connect_genesis_gives_a_fresh_node_a_tip :: proc(t: ^testing.T) {
 		_, h := chain_tip(&cs)
 		testing.expect_value(t, h, 1)
 		testing.expect(t, cs.active_chain[0] == cs.block_index.genesis.hash)
+	}
+}
+
+// Where tests put their scratch directories.
+_tmp_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		dir, _ := os.temp_directory(context.temp_allocator)
+		return dir
+	} else {
+		return "/tmp"
 	}
 }

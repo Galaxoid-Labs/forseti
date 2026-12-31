@@ -7,7 +7,6 @@ import "core:fmt"
 import "core:log"
 import "core:strconv"
 import "core:strings"
-import "core:sys/posix"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -479,13 +478,7 @@ _Http_Head :: struct {
 // than SO_RCVTIMEO so the limit can differ per phase of the same socket.
 _recv_timed :: proc(socket: tcp.TCP_Socket, dst: []byte, wait_ms: int) -> (n: int, ok: bool) {
 	if wait_ms >= 0 {
-		pfd := posix.pollfd{fd = posix.FD(socket), events = {.IN}}
-		for {
-			r := posix.poll(&pfd, 1, i32(wait_ms))
-			if r > 0 { break }
-			if r == 0 { return 0, false } // timed out
-			if posix.errno() != .EINTR { return 0, false }
-		}
+		if !_wait_readable(socket, wait_ms) { return 0, false }
 	}
 	got, err := tcp.recv_tcp(socket, dst)
 	if err != nil || got == 0 {

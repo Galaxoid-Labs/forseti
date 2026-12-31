@@ -27,6 +27,11 @@ belongs in the commit and in the relevant doc).
 - **BIP324 v2 transport on Linux.** One report of the v2 transport pinning a
   core during initial sync on Linux (io_uring). Later fixes may have removed
   it; unconfirmed. Workaround: `--v2transport=0`.
+- **Windows, interactive use.** The release workflow builds Windows x64,
+  passes every test package and runs the regtest smoke test there. Not yet
+  tried on a Windows machine: a real network sync (the IOCP event loop under
+  load), `--gui`, and the PDCurses-backed `--wizard` and `forseti-gui --tui`
+  (colors, line drawing, keys, resize).
 - **The deployed nodes run old binaries.** The two long-running mainnet
   nodes predate the December audit fixes and need redeploying.
 

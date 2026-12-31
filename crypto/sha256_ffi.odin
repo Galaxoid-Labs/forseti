@@ -3,7 +3,11 @@ package btccrypto
 // FFI bindings to Bitcoin Core's multi-backend SHA-256.
 // Runtime-selects the best implementation: SHA-NI > AVX2 > SSE4.1 > ARM SHA > generic.
 
-foreign import sha256_lib "../deps/lib/libsha256.a"
+when ODIN_OS == .Windows {
+	foreign import sha256_lib "../deps/lib/sha256.lib"
+} else {
+	foreign import sha256_lib "../deps/lib/libsha256.a"
+}
 
 Sha256_Ctx :: struct {
 	s:     [8]u32,

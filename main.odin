@@ -25,8 +25,6 @@ import "rpc"
 import "storage"
 import "wire"
 
-DEFAULT_DATA_DIR :: "/tmp/forseti-data"
-
 // Global pointers for signal handler (C-calling-convention, no closures).
 _g_rpc_server: ^rpc.RPC_Server
 _g_esplora_server: ^rpc.Esplora_Server
@@ -52,20 +50,6 @@ _make_logger :: proc(level: log.Level) -> log.Logger {
 	opts: log.Options = {.Level, .Date, .Time}
 	if !_g_log_to_file { opts += {.Terminal_Color} }
 	return log.create_console_logger(level, opts)
-}
-
-// Redirect the stdout+stderr fds onto <datadir>/debug.log (append) at the OS
-// level so every thread's console-logger output lands in the file. Returns
-// false if the file could not be opened.
-_redirect_stdio_to_log :: proc(data_dir: string) -> bool {
-	os.make_directory(data_dir)
-	path := fmt.ctprintf("%s/debug.log", data_dir)
-	fd := posix.open(path, {.WRONLY, .CREAT, .APPEND}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
-	if fd < 0 { return false }
-	posix.dup2(fd, posix.STDOUT_FILENO)
-	posix.dup2(fd, posix.STDERR_FILENO)
-	if i32(fd) > 2 { posix.close(fd) }
-	return true
 }
 
 _Rpc_Thread_Data :: struct {
@@ -97,7 +81,7 @@ Filter_Index_Flag :: distinct bool
 CLI_Config :: struct {
 	network:  string `args:"name=network" usage:"Network: mainnet, testnet3, testnet4, signet, regtest, ecash (the ECX fork of Bitcoin; use a separate datadir), or ecash-signet (the public eCash Signet: a custom Bitcoin signet, pair with --drivechain) (default: regtest)."`,
 	signet_challenge: string `args:"name=signetchallenge" usage:"Signet challenge script (hex) for a custom signet; for --network=signet or ecash-signet. Custom signets have no seeds: use --connect."`,
-	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data)."`,
+	data_dir: string `args:"name=datadir" usage:"Data directory (default: /tmp/forseti-data; %LOCALAPPDATA%\\Forseti on Windows)."`,
 
 	// RPC
 	rpc_port:     int    `args:"name=rpcport" usage:"RPC port (default: network-appropriate)."`,
@@ -223,7 +207,7 @@ _resolve_relay_defaults :: proc(cfg: ^CLI_Config) {
 _parse_cli :: proc() -> (cfg: CLI_Config, cli_seen: map[string]bool) {
 	cfg = CLI_Config {
 		network                  = "regtest",
-		data_dir                 = DEFAULT_DATA_DIR,
+		data_dir                 = _default_data_dir(),
 		mempool_fullrbf          = true,
 		db_cache_mb              = 450,
 		prevout_fetch_threads    = -1, // auto (independent of --par)
@@ -886,25 +870,16 @@ main :: proc() {
 			return
 		}
 		os.make_directory(cfg.data_dir) // so the child can open the log file
-		pid := posix.fork()
-		if pid < 0 {
-			fmt.eprintln("Error: fork() failed, cannot daemonize")
+		if !_daemonize(cfg.data_dir) {
 			_g_exit_code = 1
 			return
 		}
-		if pid > 0 {
-			// Parent: report where the node went and exit immediately.
-			fmt.printfln("forseti started in the background (PID %d)", pid)
-			fmt.printfln("Logging to %s/debug.log", cfg.data_dir)
-			fmt.printfln("Stop it with:  kill %d   (or the `stop` RPC)", pid)
-			os.exit(0)
-		}
-		// Child: session leader, stdin → /dev/null (terminal released), then
-		// stdout+stderr → debug.log below.
-		posix.setsid()
-		if devnull := posix.open("/dev/null", {}); devnull >= 0 { // {} = O_RDONLY
-			posix.dup2(devnull, posix.STDIN_FILENO)
-			if i32(devnull) > 2 { posix.close(devnull) }
+	}
+	when !PLATFORM_HAS_TUI {
+		if cfg.tui {
+			fmt.eprintln("Error: --tui inside the node is not available on Windows (its log cannot be moved off the console). Use --gui, or run `forseti-gui --tui --connect=...` in a second window.")
+			_g_exit_code = 1
+			return
 		}
 	}
 
@@ -927,27 +902,16 @@ main :: proc() {
 	// instance on the same datadir refuses instantly instead of racing the
 	// first (two GUI windows on one datadir, 2026-07-06).
 	os.make_directory(cfg.data_dir)
-	{
-		lock_path := fmt.ctprintf("%s/.lock", cfg.data_dir)
-		lock_fd := posix.open(lock_path, {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
-		if lock_fd == -1 {
-			fmt.eprintln("Error: cannot open datadir lock file")
-			_g_exit_code = 1
-			return
-		}
-		lk := posix.flock {
-			l_type   = .WRLCK,
-			l_whence = c.short(posix.Whence.SET),
-			l_start  = 0,
-			l_len    = 0, // whole file
-		}
-		if posix.fcntl(lock_fd, .SETLK, &lk) == -1 {
-			fmt.eprintfln("Error: another forseti instance is already running on %s (datadir is locked)", cfg.data_dir)
-			_g_exit_code = 1
-			return
-		}
-		// Deliberately never closed/unlocked — the OS releases it at process
-		// exit, however the process ends.
+	switch _lock_datadir(cfg.data_dir) {
+	case .Ok:
+	case .Cannot_Open:
+		fmt.eprintln("Error: cannot open datadir lock file")
+		_g_exit_code = 1
+		return
+	case .Held:
+		fmt.eprintfln("Error: another forseti instance is already running on %s (datadir is locked)", cfg.data_dir)
+		_g_exit_code = 1
+		return
 	}
 
 	// Network marker. eCash shares Bitcoin's genesis block and its whole
@@ -983,17 +947,9 @@ main :: proc() {
 		os.make_directory(cfg.data_dir)
 		cookie_path = fmt.aprintf("%s/.cookie", cfg.data_dir)
 
-		// Read 32 random bytes from /dev/urandom → 64 hex chars.
+		// 32 random bytes from the OS → 64 hex chars.
 		random_bytes: [32]byte
-		urandom_handle, urandom_err := os.open("/dev/urandom")
-		if urandom_err != nil {
-			fmt.eprintln("Error: failed to open /dev/urandom for cookie generation")
-			_g_exit_code = 1
-			return
-		}
-		_, read_err := os.read(urandom_handle, random_bytes[:])
-		os.close(urandom_handle)
-		if read_err != nil {
+		if !_random_bytes(random_bytes[:]) {
 			fmt.eprintln("Error: failed to read random bytes for cookie generation")
 			_g_exit_code = 1
 			return
@@ -1013,20 +969,8 @@ main :: proc() {
 		cookie_content := fmt.aprintf("__cookie__:%s", cookie_hex)
 		defer delete(cookie_content)
 
-		// Owner-only (0600), like bitcoind. It was created with the default
-		// mode (0644): any local user could read the RPC credential and drive
-		// the node (stop, pruneblockchain, sendrawtransaction...).
-		cookie_written := false
-		{
-			cpath := strings.clone_to_cstring(cookie_path, context.temp_allocator)
-			cfd := posix.open(cpath, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
-			if cfd >= 0 {
-				posix.fchmod(cfd, {.IRUSR, .IWUSR}) // an existing file keeps its old mode otherwise
-				n := posix.write(cfd, raw_data(cookie_content), len(cookie_content))
-				cookie_written = n == len(cookie_content)
-				posix.close(cfd)
-			}
-		}
+		// Owner-only, like bitcoind (see _write_private_file).
+		cookie_written := _write_private_file(cookie_path, cookie_content)
 		if !cookie_written {
 			fmt.eprintln("Error: failed to write cookie file:", cookie_path)
 			delete(cookie_path)
@@ -1817,10 +1761,10 @@ _node_main :: proc(cfg: ^CLI_Config, log_level: log.Level, boot: ^gui.Boot) {
 
 // A leading "~" or "~/" becomes $HOME (bitcoind does the same for -datadir).
 _expand_home :: proc(path: string) -> string {
-	if path != "~" && !strings.has_prefix(path, "~/") {
+	if path != "~" && !strings.has_prefix(path, "~/") && !strings.has_prefix(path, "~\\") {
 		return path
 	}
-	home := os.get_env("HOME", context.temp_allocator)
+	home := _home_dir()
 	if home == "" {
 		return path
 	}

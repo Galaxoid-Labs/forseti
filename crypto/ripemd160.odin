@@ -2,7 +2,11 @@ package btccrypto
 
 import "core:c"
 
-foreign import ripemd160_lib "../deps/lib/libripemd160.a"
+when ODIN_OS == .Windows {
+	foreign import ripemd160_lib "../deps/lib/ripemd160.lib"
+} else {
+	foreign import ripemd160_lib "../deps/lib/libripemd160.a"
+}
 
 RIPEMD160_DIGEST_SIZE :: 20
 

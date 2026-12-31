@@ -14,7 +14,7 @@ import "core:testing"
 
 _make_test_dir :: proc(name: string) -> string {
 	rng := rand.uint64()
-	path := fmt.tprintf("/tmp/forseti_mempool_%s_%x", name, rng)
+	path := fmt.tprintf("%s/forseti_mempool_%s_%x", _tmp_dir(), name, rng)
 	os.make_directory(path)
 	return path
 }
@@ -1794,4 +1794,14 @@ test_ecash_drivechain_output_is_standard_only_on_ecash :: proc(t: ^testing.T) {
 	spent := []wire.Tx_Out{{value = 50_000, script_pubkey = spk}}
 	testing.expect(t, !check_inputs_standard(&tx, spent))
 	testing.expect(t, check_inputs_standard(&tx, spent, true))
+}
+
+// Where tests put their scratch directories.
+_tmp_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		dir, _ := os.temp_directory(context.temp_allocator)
+		return dir
+	} else {
+		return "/tmp"
+	}
 }

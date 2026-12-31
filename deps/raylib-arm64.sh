@@ -17,6 +17,12 @@ command -v odin >/dev/null || { echo "raylib-arm64: odin not on PATH, skipping";
 VENDOR="$(odin root)/vendor/raylib/linux"
 [ -d "$VENDOR" ] || { echo "raylib-arm64: vendor dir $VENDOR missing, skipping"; exit 0; }
 
+# Odin dev-2026-11 and later ship arm64 raylib themselves (vendor/raylib/linux-arm64).
+if [ -d "$(odin root)/vendor/raylib/linux-arm64" ]; then
+    echo "raylib-arm64: this Odin ships arm64 raylib, skipping"
+    exit 0
+fi
+
 # Already arm64? Then nothing to do.
 if readelf -h "$VENDOR/libraylib.a" 2>/dev/null | grep -q AArch64; then
     echo "raylib-arm64: vendor libs already arm64, skipping"

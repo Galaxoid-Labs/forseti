@@ -14,7 +14,6 @@ package mempool
 import "core:fmt"
 import "core:log"
 import "core:os"
-import "core:sys/posix"
 
 FEE_ESTIMATES_VERSION :: u64(1)
 
@@ -27,7 +26,9 @@ estimator_save :: proc(est: ^Fee_Estimator, data_dir: string) -> bool {
 		log.warnf("Failed to open %s for writing: %v", tmp_path, ferr)
 		return false
 	}
-	defer os.close(fd)
+	// Closed before the rename below: Windows refuses to rename an open file.
+	closed := false
+	defer if !closed { os.close(fd) }
 
 	n := len(est.buckets)
 	if !_write_u64le(fd, FEE_ESTIMATES_VERSION) { return false }
@@ -47,9 +48,9 @@ estimator_save :: proc(est: ^Fee_Estimator, data_dir: string) -> bool {
 		}
 	}
 
-	tmp_cstr := fmt.ctprintf("%s", tmp_path)
-	final_cstr := fmt.ctprintf("%s", final_path)
-	if posix.rename(tmp_cstr, final_cstr) != 0 {
+	os.close(fd)
+	closed = true
+	if os.rename(tmp_path, final_path) != nil {
 		log.warnf("Failed to rename fee_estimates.dat.tmp")
 		return false
 	}

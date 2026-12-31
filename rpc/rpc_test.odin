@@ -23,7 +23,7 @@ import "../wire"
 
 _make_test_dir :: proc(name: string) -> string {
 	rng := rand.uint64()
-	path := fmt.tprintf("/tmp/forseti_rpc_%s_%x", name, rng)
+	path := fmt.tprintf("%s/forseti_rpc_%s_%x", _tmp_dir(), name, rng)
 	os.make_directory(path)
 	return path
 }
@@ -3441,4 +3441,14 @@ test_named_params_fill_the_options_object :: proc(t: ^testing.T) {
 
 	_, msg = _positional_params("dumptxoutset", parse(`{"path":"u.dat","bogus":7}`))
 	testing.expect_value(t, msg, "Unknown named parameter bogus")
+}
+
+// Where tests put their scratch directories.
+_tmp_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		dir, _ := os.temp_directory(context.temp_allocator)
+		return dir
+	} else {
+		return "/tmp"
+	}
 }

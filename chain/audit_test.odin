@@ -8,7 +8,11 @@ import "core:os"
 import "core:strconv"
 import "core:testing"
 
-foreign import leveldb "../deps/lib/libleveldb.a"
+when ODIN_OS == .Windows {
+	foreign import leveldb "../deps/lib/leveldb.lib"
+} else {
+	foreign import leveldb "../deps/lib/libleveldb.a"
+}
 
 // Ground-truth audit of a REAL datadir's chainstate: scans the DB, decodes each
 // UTXO's height + is_coinbase + amount, and buckets the total amount by coin

@@ -5,7 +5,6 @@ import "core:log"
 import "core:math/rand"
 import "core:os"
 import "core:slice"
-import "core:sys/posix"
 import "core:time"
 import "../wire"
 
@@ -140,9 +139,7 @@ mempool_save :: proc(mp: ^Mempool, data_dir: string) -> bool {
 	}
 
 	// Atomic rename for crash safety.
-	tmp_cstr := fmt.ctprintf("%s", tmp_path)
-	final_cstr := fmt.ctprintf("%s", final_path)
-	if posix.rename(tmp_cstr, final_cstr) != 0 {
+	if os.rename(tmp_path, final_path) != nil {
 		log.warnf("Failed to rename mempool.dat.new to mempool.dat")
 		return false
 	}
