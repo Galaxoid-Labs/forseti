@@ -201,7 +201,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag with a hyphen (v0.3.0-rc1) is published as a pre-release.
+          PRERELEASE=""
+          case "$GITHUB_REF_NAME" in *-*) PRERELEASE="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/forseti-*.tar.gz dist/forseti-*.zip dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "forseti $GITHUB_REF_NAME" \
-            --generate-notes
+            --generate-notes $PRERELEASE

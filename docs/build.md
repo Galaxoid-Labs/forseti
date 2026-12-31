@@ -19,7 +19,7 @@ publishes a release; the workflow can also be dispatched manually as a dry run.
 - `cmake` (for building RocksDB — the `--index-addresses` engine): `apt install cmake` / `dnf install cmake` / `brew install cmake`
 - **zstd** dev headers + lib (RocksDB's compression backend): `apt install libzstd-dev` / `dnf install libzstd-devel` / `brew install zstd`
 - **ncurses** (for the `--tui` terminal dashboard) — ships with macOS; on Linux install the dev package for the linker symlink: `apt install libncurses-dev` / `dnf install ncurses-devel`
-- **GUI (`--gui` / `forseti-gui`)** — raylib ships inside the Odin toolchain (`vendor:raylib`), nothing to install on macOS; on Linux the prebuilt raylib links against system X11/GL: `apt install libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev`. Headless builds/servers can skip this: the node runs fully without either dashboard, and `--tui` needs only ncurses. **Linux arm64:** Odin's vendored Linux raylib libs are x64-only — build raylib 5.5 + raygui 4.0 from source and replace `$(odin root)/vendor/raylib/linux/lib{raylib,raygui}.a` (see the "Build arm64 raylib/raygui vendor libs" step in `.github/workflows/release.yml` for the exact recipe)
+- **GUI (`--gui` / `forseti-gui`)** — raylib ships inside the Odin toolchain (`vendor:raylib`), nothing to install on macOS; on Linux the prebuilt raylib links against system X11/GL: `apt install libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev`. Headless builds/servers can skip this: the node runs fully without either dashboard, and `--tui` needs only ncurses. **Linux raygui:** Odin dev-2026-11 and later ship no raygui library for Linux; `make deps` builds it (`deps/raygui-linux.sh`, raygui 5.0 against raylib 6.2) into `deps/lib/`. On older Odin releases the arm64 raylib/raygui are built by `deps/raylib-arm64.sh` instead.
 
 **C/C++ libraries (built automatically):**
 - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) v0.7.1 — git submodule, built with schnorrsig + recovery + extrakeys + ellswift modules
@@ -52,9 +52,11 @@ The binary is output as `forseti` in the project root.
 
 ## Windows
 
-> **Status:** the Windows port type-checks and every package compiles for
-> Windows, but it has not yet been built and run on a Windows machine — see
-> [todo.md](todo.md).
+> **Status:** built and tested by the release workflow on a GitHub Windows
+> runner (Visual Studio 18): every test package passes and the smoke test
+> starts the node on regtest, mines, restarts and stops it. The interactive
+> parts (`--wizard`, `forseti-gui --tui`, `--gui`) and a real sync have not
+> been tried on Windows yet — see [todo.md](todo.md).
 
 Windows x64 builds with PowerShell scripts instead of the Makefile.
 
@@ -82,8 +84,18 @@ If PowerShell refuses to run the script, start it as
 
 `deps\build.ps1` finds Visual Studio by itself (no developer prompt needed),
 builds every library against the static C runtime into `deps\lib\`, and
-clones Zstd and RocksDB on first run. RocksDB takes several minutes; it is
-skipped once `deps\lib\rocksdb.lib` exists.
+clones Zstd, RocksDB and PDCurses on first run. RocksDB takes several
+minutes; it is skipped once `deps\lib\rocksdb.lib` exists.
+
+It also **replaces `vendor\raylib\windows\raylib.lib` inside your Odin
+installation** (the original is kept next to it as `raylib.lib.orig`): the
+one Odin ships uses the DLL C runtime, which cannot be mixed with the static
+runtime the other libraries use, so raylib 6.2 is rebuilt against the static
+one. The binaries are linked with `lld-link` (ships with Odin) and need no
+Visual C++ redistributable.
+
+Git must check the repository out with LF line endings for the test vectors
+(`.gitattributes` takes care of it).
 
 **What is different on Windows:**
 - The default data directory is `%LOCALAPPDATA%\Forseti`.

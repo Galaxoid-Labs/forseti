@@ -27,14 +27,11 @@ belongs in the commit and in the relevant doc).
 - **BIP324 v2 transport on Linux.** One report of the v2 transport pinning a
   core during initial sync on Linux (io_uring). Later fixes may have removed
   it; unconfirmed. Workaround: `--v2transport=0`.
-- **Windows.** The port (`build.ps1`, `deps/build.ps1`, the Windows job in
-  the release workflow) type-checks and compiles for Windows from macOS, but
-  has not been built, tested or run on a Windows machine. First thing to
-  check: a dry run of the release workflow (`gh workflow run release.yml`).
-  Unknowns: the C/C++ library build under MSVC/clang-cl, the event loop
-  (IOCP) under real load, file handling in the test suites, and the
-  PDCurses-backed wizard and `forseti-gui --tui` (colors, line drawing, keys,
-  resize) in a real console.
+- **Windows, interactive use.** The release workflow builds Windows x64,
+  passes every test package and runs the regtest smoke test there. Not yet
+  tried on a Windows machine: a real network sync (the IOCP event loop under
+  load), `--gui`, and the PDCurses-backed `--wizard` and `forseti-gui --tui`
+  (colors, line drawing, keys, resize).
 - **The deployed nodes run old binaries.** The two long-running mainnet
   nodes predate the December audit fixes and need redeploying.
 
