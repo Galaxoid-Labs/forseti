@@ -23,25 +23,14 @@ function Invoke-Odin {
     }
 }
 
-# Link an executable. Odin's default Windows linker is radlink; if that fails,
-# show what it was given and fall back to lld-link (ships with Odin).
+# Link an executable. Odin's raylib binding passes /NODEFAULTLIB:libcmt (its
+# stock raylib.lib wants the DLL C runtime), which removes the static runtime
+# from the whole link. Everything here, including the raylib that
+# deps\build.ps1 rebuilds, uses the static runtime, so name it explicitly.
 function Build-Exe {
     param([string]$Package, [string]$Out)
-    & odin build $Package "-out:$Out" -o:speed
-    if ($LASTEXITCODE -eq 0) { return }
-    Write-Host "=== default linker failed for $Out (exit $LASTEXITCODE); diagnostics ==="
-    Write-Host "VCToolsInstallDir = $env:VCToolsInstallDir"
-    Write-Host "LIB = $env:LIB"
-    foreach ($d in ($env:LIB -split ';' | Where-Object { $_ })) {
-        foreach ($n in 'libcmt.lib', 'libvcruntime.lib', 'libcpmt.lib', 'libucrt.lib') {
-            if (Test-Path (Join-Path $d $n)) { Write-Host "  found $n in $d" }
-        }
-    }
-    & odin build $Package "-out:$Out" -o:speed -show-system-calls 2>&1 |
-        Select-String -Pattern 'radlink|lld-link|link\.exe' | Select-Object -First 3 |
-        ForEach-Object { Write-Host $_.Line.Substring(0, [Math]::Min(6000, $_.Line.Length)) }
-    Write-Host '=== retrying with -linker:lld ==='
-    Invoke-Odin @('build', $Package, "-out:$Out", '-o:speed', '-linker:lld')
+    Invoke-Odin @('build', $Package, "-out:$Out", '-o:speed',
+                  '-extra-linker-flags:libcmt.lib libvcruntime.lib')
 }
 
 function Build-Deps {
