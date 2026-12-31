@@ -55,10 +55,14 @@ switch ($Task) {
         Build-Deps
         $out = Join-Path $PSScriptRoot 'deps\build-windows\tests'
         New-Item -ItemType Directory -Force -Path $out | Out-Null
+        # Run every package, then fail: one run shows every failure.
+        $failed = @()
         foreach ($pkg in 'crypto', 'wire', 'script', 'consensus', 'storage', 'chain', 'p2p',
                          'mempool', 'rpc', 'zmq', 'drivechain', 'descriptor', 'psbt', 'tui') {
             Write-Host "=== odin test $pkg ==="
-            Invoke-Odin @('test', $pkg, "-out:$out\$pkg.exe", '-define:ODIN_TEST_THREADS=1', '-linker:lld')
+            & odin test $pkg "-out:$out\$pkg.exe" '-define:ODIN_TEST_THREADS=1' '-linker:lld'
+            if ($LASTEXITCODE -ne 0) { $failed += $pkg }
         }
+        if ($failed.Count -gt 0) { throw "test packages failed: $($failed -join ', ')" }
     }
 }

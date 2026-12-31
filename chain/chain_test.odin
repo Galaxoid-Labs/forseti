@@ -1047,6 +1047,10 @@ test_prune_block_files :: proc(t: ^testing.T) {
 	}
 	cs.block_db.files.current_file = 1
 	cs.undo_files.current_file = 1
+	// A real rollover closes the file it leaves; Windows cannot delete a file
+	// that is still open.
+	storage.flat_file_close(&cs.block_db.files)
+	storage.flat_file_close(&cs.undo_files)
 
 	// prune_height = min(399-288, flushed=399) = 111 > file 0 max (100) → prunable.
 	blk0 := fmt.tprintf("%s/blocks/blk00000.dat", dir)
