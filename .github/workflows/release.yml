@@ -71,7 +71,8 @@ jobs:
 
       # RocksDB takes most of the build time and only changes with its tag.
       - name: Cache RocksDB
-        uses: actions/cache@v6
+        id: rocksdb-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             deps/lib/librocksdb.a
@@ -121,6 +122,17 @@ jobs:
       - name: Build (deps + node + dashboard client, Windows)
         if: runner.os == 'Windows'
         run: .\build.ps1 all
+
+      # Saved even when a later step fails, so a rerun skips the long build.
+      - name: Save RocksDB cache
+        if: always() && steps.rocksdb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            deps/lib/librocksdb.a
+            deps/lib/rocksdb.lib
+            deps/lib/zstd.lib
+          key: ${{ env.ROCKSDB_CACHE }}-${{ matrix.target }}
 
       - name: Run test suite
         if: runner.os != 'Windows'

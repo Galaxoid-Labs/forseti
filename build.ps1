@@ -23,6 +23,27 @@ function Invoke-Odin {
     }
 }
 
+# Link an executable. Odin's default Windows linker is radlink; if that fails,
+# show what it was given and fall back to lld-link (ships with Odin).
+function Build-Exe {
+    param([string]$Package, [string]$Out)
+    & odin build $Package "-out:$Out" -o:speed
+    if ($LASTEXITCODE -eq 0) { return }
+    Write-Host "=== default linker failed for $Out (exit $LASTEXITCODE); diagnostics ==="
+    Write-Host "VCToolsInstallDir = $env:VCToolsInstallDir"
+    Write-Host "LIB = $env:LIB"
+    foreach ($d in ($env:LIB -split ';' | Where-Object { $_ })) {
+        foreach ($n in 'libcmt.lib', 'libvcruntime.lib', 'libcpmt.lib', 'libucrt.lib') {
+            if (Test-Path (Join-Path $d $n)) { Write-Host "  found $n in $d" }
+        }
+    }
+    & odin build $Package "-out:$Out" -o:speed -show-system-calls 2>&1 |
+        Select-String -Pattern 'radlink|lld-link|link\.exe' | Select-Object -First 3 |
+        ForEach-Object { Write-Host $_.Line.Substring(0, [Math]::Min(6000, $_.Line.Length)) }
+    Write-Host '=== retrying with -linker:lld ==='
+    Invoke-Odin @('build', $Package, "-out:$Out", '-o:speed', '-linker:lld')
+}
+
 function Build-Deps {
     & git submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) { throw 'git submodule update failed' }
@@ -31,12 +52,12 @@ function Build-Deps {
 
 switch ($Task) {
     'deps'  { Build-Deps }
-    'build' { Build-Deps; Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed') }
-    'gui'   { Build-Deps; Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed') }
+    'build' { Build-Deps; Build-Exe '.' 'forseti.exe' }
+    'gui'   { Build-Deps; Build-Exe 'guiapp' 'forseti-gui.exe' }
     'all'   {
         Build-Deps
-        Invoke-Odin @('build', '.', '-out:forseti.exe', '-o:speed')
-        Invoke-Odin @('build', 'guiapp', '-out:forseti-gui.exe', '-o:speed')
+        Build-Exe '.' 'forseti.exe'
+        Build-Exe 'guiapp' 'forseti-gui.exe'
     }
     'test'  {
         Build-Deps
