@@ -29,7 +29,7 @@ actually vary per user, then does the setup for you:
 5. **RPC auth** — cookie file (default) or an explicit user/password
 6. **Review** — confirm and write; an **Advanced** screen here toggles
    `server`, `listen`, `v2transport`, `txindex`, `blockfilterindex`,
-   `coinstatsindex`, `rest`, `drivechain` (enforce; not on Bitcoin mainnet),
+   `coinstatsindex`, `rest`, `drivechain` (enforce; listed only for `ecash` and `ecash-signet`),
    `mempoolfullrbf`, `persistmempool`, `peerbloomfilters`, and `blocksonly`
 
 Navigate with the arrow keys, `Space` toggles checkboxes, `←/→` move between

@@ -48,7 +48,7 @@ Wiz_State :: struct {
 	adv_blockfilter: bool, // BIP157/158 compact block filters
 	adv_coinstats:   bool, // coin statistics index (gettxoutsetinfo for any height)
 	adv_rest:        bool, // Core-style REST interface on the RPC port
-	adv_drivechain:  bool, // BIP300/301 enforcement (not on Bitcoin mainnet)
+	adv_drivechain:  bool, // BIP300/301 enforcement (offered on the eCash networks only)
 	adv_indexaddr:   bool, // scripthash (address) index — wallet backend
 	adv_esplora:     bool, // Esplora REST server (needs the address index)
 	adv_fullrbf:     bool, // full replace-by-fee
@@ -422,6 +422,12 @@ _step_review :: proc(st: ^Wiz_State, step, total: int) -> Wiz_Action {
 	}
 }
 
+// BIP300/301 is offered only where it is in use: eCash and eCash Signet. (The
+// --drivechain flag itself still works on other test networks.)
+_wiz_offers_drivechain :: proc(network: string) -> bool {
+	return network == "ecash" || network == "ecash-signet"
+}
+
 // Compact one-line summary of toggles that differ from the defaults.
 _advanced_summary :: proc(st: ^Wiz_State) -> string {
 	changes := make([dynamic]string, 0, 4, context.temp_allocator)
@@ -432,7 +438,7 @@ _advanced_summary :: proc(st: ^Wiz_State) -> string {
 	if st.adv_blockfilter { append(&changes, "cfilters") }
 	if st.adv_coinstats  { append(&changes, "coinstats") }
 	if st.adv_rest       { append(&changes, "REST") }
-	if st.adv_drivechain { append(&changes, "drivechain") }
+	if st.adv_drivechain && _wiz_offers_drivechain(st.network) { append(&changes, "drivechain") }
 	if st.adv_indexaddr  { append(&changes, "addrindex") }
 	if st.adv_esplora    { append(&changes, "esplora") }
 	if !st.adv_fullrbf   { append(&changes, "no fullrbf") }
@@ -448,7 +454,7 @@ _advanced_summary :: proc(st: ^Wiz_State) -> string {
 // review screen when finished. Not a numbered step.
 _advanced_screen :: proc(st: ^Wiz_State) {
 	Toggle :: struct { label: string, on: ^bool }
-	toggles := []Toggle{
+	all_toggles := []Toggle{
 		{"RPC server (bitcoin-cli / electrs)",       &st.adv_server},
 		{"Accept inbound connections",               &st.adv_listen},
 		{"v2 encrypted transport (BIP324)",          &st.adv_v2},
@@ -464,6 +470,12 @@ _advanced_screen :: proc(st: ^Wiz_State) {
 		{"Peer bloom filters (BIP37)",               &st.adv_bloom},
 		{"Blocks-only (no transaction relay)",       &st.adv_blocksonly},
 		{"OP_RETURN relay: Core v30 permissive",     &st.adv_datacarrier_v30},
+	}
+	// Drivechain is an eCash feature: the toggle only exists on those networks.
+	toggles := make([dynamic]Toggle, 0, len(all_toggles), context.temp_allocator)
+	for t in all_toggles {
+		if t.on == &st.adv_drivechain && !_wiz_offers_drivechain(st.network) { continue }
+		append(&toggles, t)
 	}
 	cur := 0
 	top := 0 // first visible toggle: the list scrolls when the terminal is short
@@ -512,11 +524,6 @@ _advanced_screen :: proc(st: ^Wiz_State) {
 					continue
 				}
 				if !turning_on { st.adv_esplora = false } // Esplora depends on the index
-			case &st.adv_drivechain:
-				if turning_on && st.network == "mainnet" {
-					_err_flash("BIP300/301 never activates on Bitcoin mainnet")
-					continue
-				}
 			case &st.adv_rest:
 				if turning_on && !st.adv_server {
 					_err_flash("REST is served by the RPC server, which is off")
@@ -762,7 +769,7 @@ _write_config :: proc(st: ^Wiz_State) -> (string, bool) {
 	if st.adv_blockfilter { strings.write_string(&b, "blockfilterindex=1\n") }
 	if st.adv_coinstats  { strings.write_string(&b, "coinstatsindex=1\n") }
 	if st.adv_rest       { strings.write_string(&b, "rest=1\n") }
-	if st.adv_drivechain && st.network != "mainnet" { strings.write_string(&b, "drivechain=enforce\n") }
+	if st.adv_drivechain && _wiz_offers_drivechain(st.network) { strings.write_string(&b, "drivechain=enforce\n") }
 	if st.adv_indexaddr  { strings.write_string(&b, "index-addresses=1\n") }
 	if st.adv_esplora    { strings.write_string(&b, "esplora=1\n") }
 	if !st.adv_fullrbf   { strings.write_string(&b, "mempoolfullrbf=0\n") }
