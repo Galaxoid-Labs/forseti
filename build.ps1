@@ -29,7 +29,10 @@ function Invoke-Odin {
 # deps\build.ps1 rebuilds, uses the static runtime, so name it explicitly.
 function Build-Exe {
     param([string]$Package, [string]$Out)
-    Invoke-Odin @('build', $Package, "-out:$Out", '-o:speed',
+    # -linker:lld (lld-link ships with Odin): the default radlink rejects the
+    # duplicate C++ COMDATs (std::exception's deleting destructor in a
+    # clang-cl object and in libvcruntime) that link.exe and lld-link fold.
+    Invoke-Odin @('build', $Package, "-out:$Out", '-o:speed', '-linker:lld',
                   '-extra-linker-flags:libcmt.lib libvcruntime.lib')
 }
 
@@ -55,7 +58,7 @@ switch ($Task) {
         foreach ($pkg in 'crypto', 'wire', 'script', 'consensus', 'storage', 'chain', 'p2p',
                          'mempool', 'rpc', 'zmq', 'drivechain', 'descriptor', 'psbt', 'tui') {
             Write-Host "=== odin test $pkg ==="
-            Invoke-Odin @('test', $pkg, "-out:$out\$pkg.exe", '-define:ODIN_TEST_THREADS=1')
+            Invoke-Odin @('test', $pkg, "-out:$out\$pkg.exe", '-define:ODIN_TEST_THREADS=1', '-linker:lld')
         }
     }
 }
